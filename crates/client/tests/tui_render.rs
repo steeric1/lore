@@ -921,17 +921,18 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
     assert_rounded_box_color(&help_buf, help_modal, Color::Cyan, "help modal");
     app.show_help = false;
 
-    // Thread View loading fallback has focused rounded Cyan border.
+    // Thread View loading fallback has muted rounded DarkGray border (no cyan highlight).
     let mut loading_app = App::new(Some(sample_git_ctx()), Some(99));
     let loading_buf = render_to_buffer(&mut loading_app, &mut cache, 80, 24);
     assert_rounded_box_color(
         &loading_buf,
         Rect::new(0, 1, 80, 22),
-        Color::Cyan,
+        Color::DarkGray,
         "loading thread",
     );
 
-    // Loaded Thread View at 80x24 and 140x36: Discussion focused (Cyan), metadata muted (DarkGray).
+    // Loaded Thread View at 80x24 and 140x36: borderless metadata + DarkGray bottom separator,
+    // muted rounded "Body" and "1 reply" cards, zero cyan borders, no "Discussion".
     let mut thread_app = App::new(Some(sample_git_ctx()), Some(42));
     let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
         user: "alice".into(),
@@ -944,34 +945,109 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
     });
     for (w, h) in [(80, 24), (140, 36)] {
         let buf = render_to_buffer(&mut thread_app, &mut cache, w, h);
-        // Header is row 0, footer is row h-1. Metadata is title + info (+ own timestamp line
-        // when it does not fit inline: 80 cols) + tags + 2 borders = 6 rows at 80 cols, 5 at 140.
+        // Header is row 0, footer is row h-1. Metadata is 1 blank top row + title + info (+ own
+        // timestamp line when it does not fit inline: 80 cols) + tags + 1 bottom separator
+        // = 6 rows at 80, 5 at 140.
         let meta_h: u16 = if w < 100 { 6 } else { 5 };
-        let meta_rect = Rect::new(0, 1, w, meta_h);
-        let feed_rect = Rect::new(0, 1 + meta_h, w, h - 2 - meta_h);
-        assert_rounded_box_color(
-            &buf,
-            meta_rect,
-            Color::DarkGray,
-            &format!("thread meta {w}x{h}"),
+        let sep_y = meta_h;
+        let full_text = buffer_text(&buf);
+        assert!(
+            !full_text.contains("Discussion"),
+            "Thread View must not contain 'Discussion' at {w}x{h}"
         );
-        assert_rounded_box_color(
-            &buf,
-            feed_rect,
-            Color::Cyan,
-            &format!("thread discussion {w}x{h}"),
+        let row1 = row_text(&buf, 1);
+        assert!(
+            row1.trim().is_empty(),
+            "expected 1 empty line above metadata at {w}x{h}, got {row1:?}"
         );
+        let row2 = row_text(&buf, 2);
+        assert!(
+            !row2.contains('╭'),
+            "metadata row 2 must not have a top border at {w}x{h}: {row2:?}"
+        );
+        assert!(
+            row2.contains("#42 Retry loop drops backoff"),
+            "metadata row 2 missing title at {w}x{h}: {row2:?}"
+        );
+        // Full-width DarkGray horizontal separator directly below metadata.
+        for x in 0..w {
+            let cell = &buf[(x, sep_y)];
+            assert_eq!(
+                cell.symbol(),
+                "─",
+                "separator ({x},{sep_y}) at {w}x{h} expected '─', got {:?}",
+                cell.symbol()
+            );
+            assert_eq!(
+                cell.fg,
+                Color::DarkGray,
+                "separator ({x},{sep_y}) at {w}x{h} expected DarkGray, got {:?}",
+                cell.fg
+            );
+        }
+        // Zero cyan borders anywhere in the Thread View body area (rows 1..h-1).
+        for y in 1..h - 1 {
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                if matches!(cell.symbol(), "╭" | "╮" | "╰" | "╯" | "│") {
+                    assert_ne!(
+                        cell.fg,
+                        Color::Cyan,
+                        "unexpected cyan border at ({x},{y}) in {w}x{h}"
+                    );
+                }
+            }
+        }
+        // "Body" card top border sits directly below the separator; right corner shifts left 1 col
+        // when the feed overflows and displays a vertical scrollbar at x = w - 1.
+        let card_right = if thread_app
+            .thread
+            .as_ref()
+            .is_some_and(|t| t.total_lines > t.viewport_height)
+        {
+            w - 2
+        } else {
+            w - 1
+        };
+        let body_y = sep_y + 1;
+        assert!(
+            !row_text(&buf, body_y).contains("Body"),
+            "Body card top border must not contain a 'Body' heading at {w}x{h}: {:?}",
+            row_text(&buf, body_y)
+        );
+        assert_eq!(buf[(0, body_y)].symbol(), "╭");
+        assert_eq!(buf[(0, body_y)].fg, Color::DarkGray);
+        for x in 1..card_right {
+            assert_eq!(
+                buf[(x, body_y)].symbol(),
+                "─",
+                "Body card top border ({x},{body_y}) at {w}x{h} expected '─', got {:?}",
+                buf[(x, body_y)].symbol()
+            );
+            assert_eq!(buf[(x, body_y)].fg, Color::DarkGray);
+        }
+        assert_eq!(buf[(card_right, body_y)].symbol(), "╮");
+        assert_eq!(buf[(card_right, body_y)].fg, Color::DarkGray);
+
+        // "1 reply" card top border uses muted Gray title and DarkGray corners.
+        let reply_y = (body_y + 1..h - 1)
+            .find(|&y| row_text(&buf, y).contains("1 reply"))
+            .unwrap_or_else(|| panic!("missing '1 reply' card at {w}x{h}:\n{full_text}"));
         assert_substr_style(
             &buf,
-            feed_rect.y,
-            "Discussion",
-            Color::Cyan,
-            true,
-            &format!("thread discussion title {w}x{h}"),
+            reply_y,
+            "1 reply",
+            Color::Gray,
+            false,
+            &format!("thread replies title {w}x{h}"),
         );
+        assert_eq!(buf[(0, reply_y)].symbol(), "╭");
+        assert_eq!(buf[(0, reply_y)].fg, Color::DarkGray);
+        assert_eq!(buf[(card_right, reply_y)].symbol(), "╮");
+        assert_eq!(buf[(card_right, reply_y)].fg, Color::DarkGray);
     }
 
-    // Edit Picker overlay: rounded Yellow border, background Thread pane dimmed.
+    // Edit Picker overlay: rounded Yellow border, background Thread separator/cards stay DarkGray.
     thread_app.edit_picker = Some(EditPickerState {
         targets: vec![EditTarget {
             label: "Item #42: Retry loop drops backoff".into(),
@@ -987,12 +1063,10 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
         selected: 0,
     });
     let picker_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
-    assert_rounded_box_color(
-        &picker_buf,
-        Rect::new(0, 7, 80, 16),
-        Color::DarkGray,
-        "thread behind edit picker",
-    );
+    assert_eq!(picker_buf[(0, 6)].symbol(), "─");
+    assert_eq!(picker_buf[(0, 6)].fg, Color::DarkGray);
+    assert_eq!(picker_buf[(0, 7)].symbol(), "╭");
+    assert_eq!(picker_buf[(0, 7)].fg, Color::DarkGray);
     let picker_modal = Rect::new((80 - 72) / 2, (24 - 6) / 2, 72, 6);
     assert_rounded_box_color(
         &picker_buf,
@@ -1002,7 +1076,7 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
     );
     thread_app.edit_picker = None;
 
-    // Draft Recovery overlay: rounded Red border, background Thread pane dimmed.
+    // Draft Recovery overlay: rounded Red border, background Thread separator/cards stay DarkGray.
     thread_app.draft_recovery = Some(PendingDraft {
         kind: DraftKind::Reply {
             item_id: 42,
@@ -1013,12 +1087,10 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
         error_message: "file not found".into(),
     });
     let recovery_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
-    assert_rounded_box_color(
-        &recovery_buf,
-        Rect::new(0, 7, 80, 16),
-        Color::DarkGray,
-        "thread behind draft recovery",
-    );
+    assert_eq!(recovery_buf[(0, 6)].symbol(), "─");
+    assert_eq!(recovery_buf[(0, 6)].fg, Color::DarkGray);
+    assert_eq!(recovery_buf[(0, 7)].symbol(), "╭");
+    assert_eq!(recovery_buf[(0, 7)].fg, Color::DarkGray);
     let recovery_modal = Rect::new((80 - 76) / 2, (24 - 12) / 2, 76, 12);
     assert_rounded_box_color(
         &recovery_buf,
@@ -1032,7 +1104,21 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
 fn comment_dividers_span_inner_width_and_recalculate_on_resize() {
     let mut cache = ThreadRenderCache::default();
 
-    // Full Thread View: narrow 80x36 -> inner width 78, minus 1 scrollbar col = 77.
+    // Full Thread View with 2 replies: inter-reply divider spans exact card inner width
+    // (card_w - 4) and recalculates cleanly on resize; no leading divider before first reply.
+    let mut two_replies = sample_thread_detail();
+    two_replies.commit_links.clear();
+    two_replies.comments.push(CommentDetail {
+        comment: Comment {
+            id: 11,
+            item_id: 42,
+            author: "carol".to_string(),
+            body: "Second reply.".to_string(),
+            created_at: "2026-12-25T11:10:00Z".to_string(),
+            updated_at: "2026-12-25T11:10:00Z".to_string(),
+        },
+        code_refs: vec![],
+    });
     let mut thread_app = App::new(Some(sample_git_ctx()), Some(42));
     let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
         user: "alice".into(),
@@ -1041,28 +1127,43 @@ fn comment_dividers_span_inner_width_and_recalculate_on_resize() {
     let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
         seq: 1,
         target: LoadTarget::ThreadView,
-        detail: sample_thread_detail(),
+        detail: two_replies,
     });
 
+    // At 80x36 (non-overflowing): card_w = 80, inner_w = 76 inside columns 2..78.
     let narrow_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 36);
-    let narrow_feed_inner = Rect::new(1, 7, 78, 27);
-    let (narrow_y, narrow_run) =
-        find_divider_row(&narrow_buf, narrow_feed_inner).expect("narrow thread divider");
-    assert_eq!(narrow_run, 77, "expected 77 '─' chars at 80 cols");
+    let narrow_replies_y = (0..36u16)
+        .find(|&y| row_text(&narrow_buf, y).contains("2 replies"))
+        .expect("narrow 2 replies header");
     assert!(
-        row_slice(&narrow_buf, narrow_y + 1, 1, 79).contains("bob"),
-        "comment author 'bob' should immediately follow divider without wrapping"
+        row_slice(&narrow_buf, narrow_replies_y + 1, 2, 78).contains("bob"),
+        "first reply 'bob' should immediately follow '2 replies' top border without a divider"
+    );
+    let narrow_card_inner = Rect::new(2, narrow_replies_y + 1, 76, 35 - (narrow_replies_y + 1));
+    let (narrow_y, narrow_run) =
+        find_divider_row(&narrow_buf, narrow_card_inner).expect("narrow thread divider");
+    assert_eq!(narrow_run, 76, "expected 76 '─' chars at 80 cols");
+    assert!(
+        row_slice(&narrow_buf, narrow_y + 1, 2, 78).contains("carol"),
+        "second reply author 'carol' should immediately follow divider without wrapping"
     );
 
-    // Resize to wide 140x36 reusing the same cache -> inner width 138, minus 1 scrollbar = 137.
+    // Resize to wide 140x36 reusing the same cache -> card_w = 140, inner_w = 136 inside 2..138.
     let wide_buf = render_to_buffer(&mut thread_app, &mut cache, 140, 36);
-    let wide_feed_inner = Rect::new(1, 7, 138, 27);
-    let (wide_y, wide_run) =
-        find_divider_row(&wide_buf, wide_feed_inner).expect("wide thread divider");
-    assert_eq!(wide_run, 137, "expected 137 '─' chars at 140 cols");
+    let wide_replies_y = (0..36u16)
+        .find(|&y| row_text(&wide_buf, y).contains("2 replies"))
+        .expect("wide 2 replies header");
     assert!(
-        row_slice(&wide_buf, wide_y + 1, 1, 139).contains("bob"),
-        "comment author 'bob' should immediately follow resized divider without wrapping"
+        row_slice(&wide_buf, wide_replies_y + 1, 2, 138).contains("bob"),
+        "first reply 'bob' should immediately follow resized '2 replies' top border"
+    );
+    let wide_card_inner = Rect::new(2, wide_replies_y + 1, 136, 35 - (wide_replies_y + 1));
+    let (wide_y, wide_run) =
+        find_divider_row(&wide_buf, wide_card_inner).expect("wide thread divider");
+    assert_eq!(wide_run, 136, "expected 136 '─' chars at 140 cols");
+    assert!(
+        row_slice(&wide_buf, wide_y + 1, 2, 138).contains("carol"),
+        "second reply author 'carol' should immediately follow resized divider without wrapping"
     );
 
     // Wide split-pane Preview pane (140x36): reserves 1 column for scrollbar -> preview_rect.width - 3.
@@ -1960,12 +2061,17 @@ fn search_highlights_list_preview_thread_auto_jump_and_exit() {
         detail: tall,
     });
 
-    // First frame auto-jumps straight to Match 1 with orange active highlight and (1/4).
+    // First frame auto-jumps straight to Match 1 with orange active highlight and (1/4)
+    // pinned on the metadata bottom separator.
     let thread_buf = render_to_buffer(&mut app, &mut cache, 100, 20);
     let thread_text = buffer_text(&thread_buf);
     assert!(
-        thread_text.contains("Discussion · /backoff (1/4)"),
-        "expected active match counter in Discussion title, got:\n{thread_text}"
+        !thread_text.contains("Discussion"),
+        "Thread View must not contain 'Discussion', got:\n{thread_text}"
+    );
+    assert!(
+        thread_text.contains("/backoff (1/4)"),
+        "expected active match counter on separator badge, got:\n{thread_text}"
     );
     assert!(
         app.thread.as_ref().unwrap().scroll > 0,
@@ -1997,7 +2103,7 @@ fn search_highlights_list_preview_thread_auto_jump_and_exit() {
     // Step forward with `n` -> (2/4).
     let _ = app.handle_key(key(KeyCode::Char('n')));
     let step_buf = render_to_buffer(&mut app, &mut cache, 100, 20);
-    assert!(buffer_text(&step_buf).contains("Discussion · /backoff (2/4)"));
+    assert!(buffer_text(&step_buf).contains("/backoff (2/4)"));
 
     // Local `/` find sets Find: prompt and `q` clears local find before leaving thread.
     let _ = app.handle_key(key(KeyCode::Char('/')));
@@ -2011,7 +2117,7 @@ fn search_highlights_list_preview_thread_auto_jump_and_exit() {
     app.status = None;
     let local_buf = render_to_buffer(&mut app, &mut cache, 140, 20);
     let local_text = buffer_text(&local_buf);
-    assert!(local_text.contains("Discussion · /\"Filler line 01\" (1/1)"));
+    assert!(local_text.contains("/\"Filler line 01\" (1/1)"));
     assert!(local_text.contains("q/Esc:clear find"));
 
     // `q` clears local find without leaving Thread View.
@@ -2039,8 +2145,8 @@ fn thread_view_highlights_wrapped_quoted_phrase_as_single_match() {
     detail.code_refs.clear();
     detail.comments.clear();
     detail.commit_links.clear();
-    // Place "alpha beta" right across the wrap boundary of width 47 (50 cols - 2 border - 1 scrollbar).
-    detail.item.body = "0123456789 0123456789 0123456789 0123456 alpha beta end".into();
+    // Place "alpha beta" right across the wrap boundary of width 46 (50 cols - 4 card padding/border).
+    detail.item.body = "0123456789 0123456789 0123456789 012345 alpha beta end".into();
 
     let conn_reqs = app.handle_worker_event(WorkerEvent::Connected {
         user: "alice".into(),
@@ -2086,7 +2192,7 @@ fn thread_view_highlights_wrapped_quoted_phrase_as_single_match() {
 }
 
 /// Opens the Thread View for `detail` and returns the text rows of the metadata block
-/// (everything between the header row and the "Discussion" pane).
+/// (everything between the header row and the horizontal separator).
 fn thread_meta_rows(detail: ThreadDetail, width: u16, height: u16) -> Vec<String> {
     let mut app = App::new(Some(sample_git_ctx()), Some(42));
     let mut cache = ThreadRenderCache::default();
@@ -2101,11 +2207,10 @@ fn thread_meta_rows(detail: ThreadDetail, width: u16, height: u16) -> Vec<String
     });
     let buf = render_to_buffer(&mut app, &mut cache, width, height);
     let rows: Vec<String> = (0..buf.area.height).map(|y| row_text(&buf, y)).collect();
-    let discussion_y = rows
-        .iter()
-        .position(|r| r.contains("Discussion"))
-        .expect("discussion pane title");
-    rows[1..discussion_y].to_vec()
+    let sep_y = (1..rows.len())
+        .find(|&y| !rows[y].is_empty() && rows[y].chars().all(|c| c == '─'))
+        .expect("metadata bottom separator row");
+    rows[1..sep_y].to_vec()
 }
 
 #[test]
@@ -2452,4 +2557,139 @@ fn footer_dynamic_pin_status_and_conditional_ref_hints() {
     let footer = row_text(&buf, 35);
     assert!(footer.contains("[/]:refs"), "footer={footer:?}");
     assert!(footer.contains("o:open ref"), "footer={footer:?}");
+}
+
+#[test]
+fn thread_view_body_and_replies_cards_scroll_together_and_handle_overflow() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use std::time::Instant;
+
+    let mut cache = ThreadRenderCache::default();
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+
+    // 0 replies heading + "(no replies)" placeholder.
+    let mut d0 = sample_thread_detail();
+    d0.comments.clear();
+    d0.commit_links.clear();
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: d0,
+    });
+    let buf0 = render_to_buffer(&mut app, &mut cache, 90, 30);
+    let t0 = buffer_text(&buf0);
+    assert!(t0.contains("0 replies"), "missing '0 replies':\n{t0}");
+    assert!(t0.contains("(no replies)"), "missing '(no replies)':\n{t0}");
+    assert!(!t0.contains("Discussion"));
+
+    // 1 reply heading.
+    let d1 = sample_thread_detail();
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 2,
+        target: LoadTarget::ThreadView,
+        detail: d1,
+    });
+    let buf1 = render_to_buffer(&mut app, &mut cache, 90, 30);
+    assert!(buffer_text(&buf1).contains("1 reply"));
+
+    // 2 replies heading.
+    let mut d2 = sample_thread_detail();
+    d2.comments.push(CommentDetail {
+        comment: Comment {
+            id: 11,
+            item_id: 42,
+            author: "carol".into(),
+            body: "Second reply.".into(),
+            created_at: "2026-12-25T11:15:00Z".into(),
+            updated_at: "2026-12-25T11:15:00Z".into(),
+        },
+        code_refs: vec![],
+    });
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 3,
+        target: LoadTarget::ThreadView,
+        detail: d2,
+    });
+    let buf2 = render_to_buffer(&mut app, &mut cache, 90, 30);
+    assert!(buffer_text(&buf2).contains("2 replies"));
+
+    // Overflowing body + reply: scroll seamlessly from Body into Replies in one scroll buffer,
+    // and confirm scrollbar occupies rightmost col (w-1) leaving card border '│' at w-2 intact.
+    let mut long = sample_thread_detail();
+    long.code_refs.clear();
+    long.commit_links.clear();
+    long.item.body = (1..=15)
+        .map(|i| format!("BODY_LINE_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    long.comments[0].comment.body = "REPLY_BOTTOM_MARKER".into();
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 4,
+        target: LoadTarget::ThreadView,
+        detail: long,
+    });
+    let w = 90u16;
+    let h = 20u16;
+    let top_buf = render_to_buffer(&mut app, &mut cache, w, h);
+    let top_text = buffer_text(&top_buf);
+    let feed_area = app.thread.as_ref().unwrap().feed_area.unwrap();
+    assert!(!top_text.contains("╭ Body "));
+    assert!(
+        row_text(&top_buf, feed_area.y).starts_with("╭───"),
+        "expected plain Body card top border at row {}, got {:?}",
+        feed_area.y,
+        row_text(&top_buf, feed_area.y)
+    );
+    assert!(top_text.contains("BODY_LINE_01"));
+    assert!(!top_text.contains("REPLY_BOTTOM_MARKER"));
+
+    // Scrollbar in column w-1; card border '│' intact in column w-2.
+    let has_scrollbar = (feed_area.y..feed_area.y + feed_area.height).any(|y| {
+        let sym = top_buf[(w - 1, y)].symbol();
+        sym == "█" || sym == "│" || sym == "║"
+    });
+    assert!(
+        has_scrollbar,
+        "expected vertical scrollbar at col {}",
+        w - 1
+    );
+    let has_intact_card_border = (feed_area.y + 1..feed_area.y + feed_area.height)
+        .any(|y| top_buf[(w - 2, y)].symbol() == "│" && top_buf[(w - 2, y)].fg == Color::DarkGray);
+    assert!(
+        has_intact_card_border,
+        "expected intact DarkGray card right border at col {}",
+        w - 2
+    );
+
+    // Scroll down via `j` and mouse wheel until reaching the reply card.
+    for _ in 0..25 {
+        let _ = app.handle_key(key(KeyCode::Char('j')));
+    }
+    let _ = app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: feed_area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        Instant::now(),
+    );
+    let bottom_buf = render_to_buffer(&mut app, &mut cache, w, h);
+    let bottom_text = buffer_text(&bottom_buf);
+    assert!(
+        !bottom_text.contains("BODY_LINE_01"),
+        "expected top of Body card to scroll off-screen"
+    );
+    assert!(
+        bottom_text.contains("1 reply"),
+        "expected '1 reply' card to scroll into view:\n{bottom_text}"
+    );
+    assert!(
+        bottom_text.contains("REPLY_BOTTOM_MARKER"),
+        "expected reply body to scroll into view:\n{bottom_text}"
+    );
 }

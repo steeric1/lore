@@ -7,7 +7,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use unicode_width::UnicodeWidthChar;
@@ -697,10 +697,8 @@ fn draw_thread_view(
         return;
     };
 
-    let focused = !has_active_modal(app);
-
     let Some(detail) = thread.detail.clone() else {
-        let block = pane_block(format!(" Thread #{} ", thread.item_id), focused);
+        let block = pane_block(format!(" Thread #{} ", thread.item_id), false);
         let msg = if thread.loading || matches!(app.connection, ConnectionState::Connecting) {
             format!("Loading thread #{}…", thread.item_id)
         } else {
@@ -731,15 +729,10 @@ fn draw_thread_view(
     let [meta_area, feed_area] =
         Layout::vertical([Constraint::Length(meta_height), Constraint::Min(1)]).areas(area);
 
-    let meta_block = pane_block(format!(" #{} ", detail.item.id), false);
-    frame.render_widget(Paragraph::new(meta_lines).block(meta_block), meta_area);
-
-    let feed_inner = Block::default().borders(Borders::ALL).inner(feed_area);
-    // Reserve 1 column for scrollbar when overflowing.
-    let content_width = feed_inner.width.saturating_sub(1);
     let mut rendered = cache.get_or_render_thread(
         &detail,
-        content_width,
+        feed_area.width,
+        feed_area.height,
         thread_focused_ref,
         &thread_stale_badges,
         thread_stale_rev,
@@ -755,7 +748,8 @@ fn draw_thread_view(
     if clamped_active != thread_active_match {
         rendered = cache.get_or_render_thread(
             &detail,
-            content_width,
+            feed_area.width,
+            feed_area.height,
             thread_focused_ref,
             &thread_stale_badges,
             thread_stale_rev,
@@ -765,7 +759,7 @@ fn draw_thread_view(
         );
     }
     let total_lines = u16::try_from(rendered.lines.len()).unwrap_or(u16::MAX);
-    let viewport_height = feed_inner.height;
+    let viewport_height = feed_area.height;
     let ref_spans = rendered.ref_spans.clone();
     let match_spans = rendered.match_spans.clone();
     let lines = rendered.lines.clone();
@@ -788,13 +782,25 @@ fn draw_thread_view(
         0
     };
 
-    let base_title = if thread_loading {
-        "Discussion (refreshing…)"
-    } else {
-        "Discussion"
-    };
-    let feed_title = match &active_search {
-        Some(q) if !search_terms.is_empty() => {
+    let mut meta_block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(MUTED_BORDER_COLOR))
+        .padding(Padding::new(1, 1, 1, 0));
+    let has_search_badge = active_search.is_some() && !search_terms.is_empty();
+    if thread_loading || has_search_badge {
+        let mut badge_spans = vec![Span::raw(" ")];
+        if thread_loading {
+            badge_spans.push(Span::styled(
+                "refreshing…",
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        if let Some(q) = &active_search
+            && !search_terms.is_empty()
+        {
+            if thread_loading {
+                badge_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            }
             let suffix = if !match_spans.is_empty() {
                 match clamped_active {
                     Some(i) => format!("({}/{})", i + 1, match_spans.len()),
@@ -814,29 +820,42 @@ fn draw_thread_view(
             } else {
                 "(no matches)".to_string()
             };
-            format!(" {base_title} · /{q} {suffix} ")
+            badge_spans.push(Span::styled(
+                format!("/{q}"),
+                Style::default().fg(Color::LightGreen),
+            ));
+            badge_spans.push(Span::styled(
+                format!(" {suffix}"),
+                Style::default().fg(Color::Gray),
+            ));
         }
-        _ => format!(" {base_title} "),
-    };
-    frame.render_widget(pane_block(feed_title, focused), feed_area);
+        badge_spans.push(Span::raw(" "));
+        meta_block = meta_block.title_bottom(Line::from(badge_spans).right_aligned());
+    }
+    frame.render_widget(Paragraph::new(meta_lines).block(meta_block), meta_area);
 
+    let overflows = total_lines > viewport_height;
     let text_area = Rect {
-        width: content_width,
-        ..feed_inner
+        width: if overflows {
+            feed_area.width.saturating_sub(1)
+        } else {
+            feed_area.width
+        },
+        ..feed_area
     };
     frame.render_widget(
         Paragraph::new(Text::from(lines)).scroll((scroll, 0)),
         text_area,
     );
 
-    if total_lines > viewport_height {
+    if overflows {
         let mut sb_state =
             ScrollbarState::new(usize::from(total_lines.saturating_sub(viewport_height)))
                 .position(usize::from(scroll));
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
             .end_symbol(None);
-        frame.render_stateful_widget(scrollbar, feed_inner, &mut sb_state);
+        frame.render_stateful_widget(scrollbar, feed_area, &mut sb_state);
     }
 }
 

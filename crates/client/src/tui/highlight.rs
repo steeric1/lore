@@ -30,7 +30,66 @@ use crate::format::format_relative_time;
 use crate::tui::search::SearchHighlighter;
 
 const HIGHLIGHT_LINE_BG: Color = Color::Rgb(42, 48, 66);
+const CARD_BORDER_STYLE: Style = Style::new().fg(Color::DarkGray);
+const CARD_TITLE_STYLE: Style = Style::new().fg(Color::Gray);
 const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadLayout {
+    Flat,
+    Cards,
+}
+
+fn replies_card_title(reply_count: usize) -> String {
+    if reply_count == 1 {
+        " 1 reply ".to_string()
+    } else {
+        format!(" {reply_count} replies ")
+    }
+}
+
+fn card_top_border(title: Option<&str>, card_w: usize) -> Line<'static> {
+    let inner_budget = card_w.saturating_sub(2);
+    let Some(title) = title else {
+        return Line::from(Span::styled(
+            format!("╭{}╮", "─".repeat(inner_budget)),
+            CARD_BORDER_STYLE,
+        ));
+    };
+    let (title_clipped, title_w) = truncate_to_width(title, inner_budget);
+    let fill_len = inner_budget.saturating_sub(title_w);
+    Line::from(vec![
+        Span::styled("╭", CARD_BORDER_STYLE),
+        Span::styled(title_clipped, CARD_TITLE_STYLE),
+        Span::styled("─".repeat(fill_len), CARD_BORDER_STYLE),
+        Span::styled("╮", CARD_BORDER_STYLE),
+    ])
+}
+
+fn card_bottom_border(card_w: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(card_w.saturating_sub(2))),
+        CARD_BORDER_STYLE,
+    ))
+}
+
+fn frame_lines_in_card(lines: &mut [Line<'static>], inner_w: usize) {
+    for line in lines {
+        let spans = std::mem::take(&mut line.spans);
+        let base_style = line.style;
+        line.style = Style::default();
+        line.alignment = None;
+        let (mut fitted, used) = clip_spans_to_width(spans, inner_w, base_style);
+        if used < inner_w {
+            fitted.push(Span::raw(" ".repeat(inner_w - used)));
+        }
+        let mut framed = Vec::with_capacity(fitted.len() + 2);
+        framed.push(Span::styled("│ ", CARD_BORDER_STYLE));
+        framed.extend(fitted);
+        framed.push(Span::styled(" │", CARD_BORDER_STYLE));
+        line.spans = framed;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum SyntaxHint {
@@ -1088,6 +1147,7 @@ pub fn build_rendered_thread(
         None,
         None,
         None,
+        ThreadLayout::Flat,
     )
 }
 
@@ -1111,6 +1171,7 @@ pub fn build_rendered_thread_with_search(
         None,
         search_query,
         active_match,
+        ThreadLayout::Flat,
     )
 }
 
@@ -1124,37 +1185,8 @@ fn build_rendered_thread_with_snippets(
     mut snippets: Option<&mut SnippetHighlightStore>,
     search_query: Option<&str>,
     active_match: Option<usize>,
+    layout: ThreadLayout,
 ) -> RenderedThread {
-    let w = usize::from(width.max(20));
-    let mut lines = Vec::new();
-    let mut ref_spans = Vec::new();
-    let mut ref_cursor = 0usize;
-    let mut search = search_query
-        .map(|q| SearchHighlighter::new(q, active_match))
-        .filter(SearchHighlighter::has_terms);
-
-    push_body_with_refs(
-        &mut lines,
-        &mut ref_spans,
-        &detail.item.body,
-        &detail.code_refs,
-        w,
-        focused_ref,
-        stale_badges,
-        &mut ref_cursor,
-        snippets.as_deref_mut(),
-        search.as_mut(),
-    );
-
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "(no description)",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        )));
-    }
-
     enum Event<'a> {
         Comment(&'a lore_protocol::CommentDetail),
         Commit(&'a lore_protocol::CommitLink),
@@ -1169,80 +1201,215 @@ fn build_rendered_thread_with_snippets(
     }
     events.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-    if !events.is_empty() {
-        let rule = "─".repeat(usize::from(width));
-        for (_, _, _, event) in events {
-            lines.push(Line::raw(String::new()));
-            match event {
-                Event::Comment(c) => {
-                    let rel = format_relative_time(&c.comment.created_at, now);
-                    lines.push(Line::from(Span::styled(
-                        rule.clone(),
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                    let author_style = Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD);
-                    let author_spans = if let Some(sh) = search.as_mut() {
-                        let row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-                        sh.highlight_spans_on_row(
-                            vec![Span::styled(c.comment.author.clone(), author_style)],
-                            row,
-                        )
-                    } else {
-                        vec![Span::styled(c.comment.author.clone(), author_style)]
-                    };
-                    let mut header_spans = author_spans;
-                    header_spans.push(Span::styled(
-                        format!("  ·  {rel}"),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                    lines.push(Line::from(header_spans));
-                    push_body_with_refs(
-                        &mut lines,
-                        &mut ref_spans,
-                        &c.comment.body,
-                        &c.code_refs,
-                        w,
-                        focused_ref,
-                        stale_badges,
-                        &mut ref_cursor,
-                        snippets.as_deref_mut(),
-                        search.as_mut(),
-                    );
-                }
-                Event::Commit(link) => {
-                    let short = &link.commit_sha[..link.commit_sha.len().min(7)];
-                    let (action_label, color) = match link.action {
-                        CommitAction::Fixes => ("fixes", Color::Green),
-                        CommitAction::Refs => ("refs", Color::Cyan),
-                    };
-                    let prefix = "● commit ";
-                    let raw = Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(color)),
-                        Span::styled(
-                            short.to_string(),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" by {} ({action_label}) — {}", link.author, link.summary),
-                            Style::default().fg(Color::Gray),
-                        ),
-                    ]);
-                    if let Some(sh) = search.as_mut() {
-                        sh.highlight_and_wrap_line_skip_prefix(
-                            raw,
-                            w,
-                            prefix.chars().count(),
-                            &mut lines,
-                        );
-                    } else {
-                        lines.extend(wrap_styled_line(raw, w));
+    let mut lines = Vec::new();
+    let mut ref_spans = Vec::new();
+    let mut ref_cursor = 0usize;
+    let mut search = search_query
+        .map(|q| SearchHighlighter::new(q, active_match))
+        .filter(SearchHighlighter::has_terms);
+
+    let push_commit_event = |link: &lore_protocol::CommitLink,
+                             w: usize,
+                             search: &mut Option<SearchHighlighter>,
+                             lines: &mut Vec<Line<'static>>| {
+        let short = &link.commit_sha[..link.commit_sha.len().min(7)];
+        let (action_label, color) = match link.action {
+            CommitAction::Fixes => ("fixes", Color::Green),
+            CommitAction::Refs => ("refs", Color::Cyan),
+        };
+        let prefix = "● commit ";
+        let raw = Line::from(vec![
+            Span::styled(prefix, Style::default().fg(color)),
+            Span::styled(
+                short.to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" by {} ({action_label}) — {}", link.author, link.summary),
+                Style::default().fg(Color::Gray),
+            ),
+        ]);
+        if let Some(sh) = search.as_mut() {
+            sh.highlight_and_wrap_line_skip_prefix(raw, w, prefix.chars().count(), lines);
+        } else {
+            lines.extend(wrap_styled_line(raw, w));
+        }
+    };
+
+    match layout {
+        ThreadLayout::Flat => {
+            let w = usize::from(width.max(20));
+
+            push_body_with_refs(
+                &mut lines,
+                &mut ref_spans,
+                &detail.item.body,
+                &detail.code_refs,
+                w,
+                focused_ref,
+                stale_badges,
+                &mut ref_cursor,
+                snippets.as_deref_mut(),
+                search.as_mut(),
+            );
+
+            if lines.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "(no description)",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+            }
+
+            if !events.is_empty() {
+                let rule = "─".repeat(usize::from(width));
+                for (_, _, _, event) in events {
+                    lines.push(Line::raw(String::new()));
+                    match event {
+                        Event::Comment(c) => {
+                            let rel = format_relative_time(&c.comment.created_at, now);
+                            lines.push(Line::from(Span::styled(
+                                rule.clone(),
+                                Style::default().fg(Color::DarkGray),
+                            )));
+                            let author_style = Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD);
+                            let author_spans = if let Some(sh) = search.as_mut() {
+                                let row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+                                sh.highlight_spans_on_row(
+                                    vec![Span::styled(c.comment.author.clone(), author_style)],
+                                    row,
+                                )
+                            } else {
+                                vec![Span::styled(c.comment.author.clone(), author_style)]
+                            };
+                            let mut header_spans = author_spans;
+                            header_spans.push(Span::styled(
+                                format!("  ·  {rel}"),
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                            lines.push(Line::from(header_spans));
+                            push_body_with_refs(
+                                &mut lines,
+                                &mut ref_spans,
+                                &c.comment.body,
+                                &c.code_refs,
+                                w,
+                                focused_ref,
+                                stale_badges,
+                                &mut ref_cursor,
+                                snippets.as_deref_mut(),
+                                search.as_mut(),
+                            );
+                        }
+                        Event::Commit(link) => {
+                            push_commit_event(link, w, &mut search, &mut lines);
+                        }
                     }
                 }
             }
+        }
+        ThreadLayout::Cards => {
+            let card_w = usize::from(width.max(6));
+            let inner_w = card_w.saturating_sub(4).max(1);
+
+            // Body card
+            lines.push(card_top_border(None, card_w));
+            let body_start = lines.len();
+            push_body_with_refs(
+                &mut lines,
+                &mut ref_spans,
+                &detail.item.body,
+                &detail.code_refs,
+                inner_w,
+                focused_ref,
+                stale_badges,
+                &mut ref_cursor,
+                snippets.as_deref_mut(),
+                search.as_mut(),
+            );
+            if lines.len() == body_start {
+                lines.push(Line::from(Span::styled(
+                    "(no description)",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+            }
+            frame_lines_in_card(&mut lines[body_start..], inner_w);
+            lines.push(card_bottom_border(card_w));
+
+            // Replies card
+            lines.push(card_top_border(
+                Some(&replies_card_title(detail.comments.len())),
+                card_w,
+            ));
+            let replies_start = lines.len();
+            if events.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "(no replies)",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+            } else {
+                let rule = "─".repeat(inner_w);
+                for (event_idx, (_, _, _, event)) in events.into_iter().enumerate() {
+                    if event_idx > 0 {
+                        lines.push(Line::raw(String::new()));
+                    }
+                    match event {
+                        Event::Comment(c) => {
+                            if event_idx > 0 {
+                                lines.push(Line::from(Span::styled(
+                                    rule.clone(),
+                                    Style::default().fg(Color::DarkGray),
+                                )));
+                            }
+                            let rel = format_relative_time(&c.comment.created_at, now);
+                            let author_style = Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD);
+                            let author_spans = if let Some(sh) = search.as_mut() {
+                                let row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+                                sh.highlight_spans_on_row(
+                                    vec![Span::styled(c.comment.author.clone(), author_style)],
+                                    row,
+                                )
+                            } else {
+                                vec![Span::styled(c.comment.author.clone(), author_style)]
+                            };
+                            let mut header_spans = author_spans;
+                            header_spans.push(Span::styled(
+                                format!("  ·  {rel}"),
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                            lines.push(Line::from(header_spans));
+                            push_body_with_refs(
+                                &mut lines,
+                                &mut ref_spans,
+                                &c.comment.body,
+                                &c.code_refs,
+                                inner_w,
+                                focused_ref,
+                                stale_badges,
+                                &mut ref_cursor,
+                                snippets.as_deref_mut(),
+                                search.as_mut(),
+                            );
+                        }
+                        Event::Commit(link) => {
+                            push_commit_event(link, inner_w, &mut search, &mut lines);
+                        }
+                    }
+                }
+            }
+            frame_lines_in_card(&mut lines[replies_start..], inner_w);
+            lines.push(card_bottom_border(card_w));
         }
     }
 
@@ -1308,6 +1475,7 @@ struct CacheKey {
     search_query: Option<String>,
     active_match: Option<usize>,
     width: u16,
+    viewport_height: u16,
 }
 
 /// Caches the most recently rendered thread so idle/scroll frames avoid re-highlighting.
@@ -1344,6 +1512,7 @@ impl ThreadRenderCache {
         &mut self,
         detail: &ThreadDetail,
         width: u16,
+        viewport_height: u16,
         focused_ref: Option<usize>,
         stale_badges: &HashMap<i64, String>,
         stale_rev: u64,
@@ -1365,9 +1534,10 @@ impl ThreadRenderCache {
             search_query: normalized_query.map(str::to_string),
             active_match: normalized_active,
             width,
+            viewport_height,
         };
         if self.thread_key.as_ref() != Some(&key) || self.thread_val.is_none() {
-            self.thread_val = Some(build_rendered_thread_with_snippets(
+            let mut rendered = build_rendered_thread_with_snippets(
                 detail,
                 width,
                 focused_ref,
@@ -1376,7 +1546,22 @@ impl ThreadRenderCache {
                 Some(&mut self.snippets),
                 normalized_query,
                 normalized_active,
-            ));
+                ThreadLayout::Cards,
+            );
+            if rendered.lines.len() > usize::from(viewport_height) && width > 1 {
+                rendered = build_rendered_thread_with_snippets(
+                    detail,
+                    width - 1,
+                    focused_ref,
+                    stale_badges,
+                    now,
+                    Some(&mut self.snippets),
+                    normalized_query,
+                    normalized_active,
+                    ThreadLayout::Cards,
+                );
+            }
+            self.thread_val = Some(rendered);
             self.thread_key = Some(key);
         }
         self.thread_val.as_ref().expect("just populated")
@@ -1404,6 +1589,7 @@ impl ThreadRenderCache {
             search_query: normalized_query.map(str::to_string),
             active_match: None,
             width,
+            viewport_height: 0,
         };
         if self.preview_key.as_ref() != Some(&key) || self.preview_val.is_none() {
             self.preview_val = Some(build_rendered_thread_with_snippets(
@@ -1415,6 +1601,7 @@ impl ThreadRenderCache {
                 Some(&mut self.snippets),
                 normalized_query,
                 None,
+                ThreadLayout::Flat,
             ));
             self.preview_key = Some(key);
         }
@@ -1658,6 +1845,7 @@ Outro";
             let rendered = cache.get_or_render_thread(
                 &detail,
                 72,
+                100,
                 Some(0),
                 &HashMap::new(),
                 0,
@@ -1689,8 +1877,17 @@ Outro";
         }
         assert!(upgraded, "expected background highlight worker to finish");
 
-        let rendered =
-            cache.get_or_render_thread(&detail, 72, Some(0), &HashMap::new(), 0, None, None, now);
+        let rendered = cache.get_or_render_thread(
+            &detail,
+            72,
+            100,
+            Some(0),
+            &HashMap::new(),
+            0,
+            None,
+            None,
+            now,
+        );
         assert_eq!(rendered.ref_spans, initial_spans);
         assert_eq!(rendered.lines.len(), initial_len);
 
@@ -1717,16 +1914,56 @@ Outro";
         let detail = sample_thread_with_rust_ref();
         let mut sync_cache = ThreadRenderCache::default();
 
-        sync_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
-        sync_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, None, None, now);
+        sync_cache.get_or_render_thread(
+            &detail,
+            72,
+            100,
+            None,
+            &HashMap::new(),
+            0,
+            None,
+            None,
+            now,
+        );
+        sync_cache.get_or_render_thread(
+            &detail,
+            90,
+            100,
+            Some(0),
+            &HashMap::new(),
+            1,
+            None,
+            None,
+            now,
+        );
         sync_cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, None, now);
 
         assert_eq!(sync_cache.snippets.cache.len(), 1);
         assert_eq!(sync_cache.snippets.order.len(), 1);
 
         let mut async_cache = ThreadRenderCache::with_background_highlighter();
-        async_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
-        async_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, None, None, now);
+        async_cache.get_or_render_thread(
+            &detail,
+            72,
+            100,
+            None,
+            &HashMap::new(),
+            0,
+            None,
+            None,
+            now,
+        );
+        async_cache.get_or_render_thread(
+            &detail,
+            90,
+            100,
+            Some(0),
+            &HashMap::new(),
+            1,
+            None,
+            None,
+            now,
+        );
         assert!(async_cache.snippets.in_flight.len() <= 1);
     }
 
@@ -1822,7 +2059,7 @@ Outro";
 
         let t1 = render_text(
             &cache
-                .get_or_render_thread(&detail, 72, None, &badges, 0, None, None, now)
+                .get_or_render_thread(&detail, 72, 100, None, &badges, 0, None, None, now)
                 .lines,
         );
         let p1 = render_text(
@@ -1839,7 +2076,7 @@ Outro";
         detail.comments[0].comment.body = "Edited reply v2".into();
         let t2 = render_text(
             &cache
-                .get_or_render_thread(&detail, 72, None, &badges, 0, None, None, now)
+                .get_or_render_thread(&detail, 72, 100, None, &badges, 0, None, None, now)
                 .lines,
         );
         let p2 = render_text(
@@ -1856,7 +2093,7 @@ Outro";
         detail.item.body = "Edited body v2".into();
         let t3 = render_text(
             &cache
-                .get_or_render_thread(&detail, 72, None, &badges, 0, None, None, now)
+                .get_or_render_thread(&detail, 72, 100, None, &badges, 0, None, None, now)
                 .lines,
         );
         let p3 = render_text(
@@ -2132,8 +2369,17 @@ explicit plain text
 
         let mut cache = ThreadRenderCache::with_background_highlighter();
         let initial_len = {
-            let rendered =
-                cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
+            let rendered = cache.get_or_render_thread(
+                &detail,
+                72,
+                100,
+                None,
+                &HashMap::new(),
+                0,
+                None,
+                None,
+                now,
+            );
             let fn_line = rendered
                 .lines
                 .iter()
@@ -2158,7 +2404,7 @@ explicit plain text
         assert!(upgraded, "expected background highlight worker to finish");
 
         let rendered =
-            cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
+            cache.get_or_render_thread(&detail, 72, 100, None, &HashMap::new(), 0, None, None, now);
         assert_eq!(rendered.lines.len(), initial_len);
         let fn_line = rendered
             .lines
@@ -2171,7 +2417,17 @@ explicit plain text
         );
 
         // Width/focus/preview re-renders reuse the single cached entry.
-        cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, None, None, now);
+        cache.get_or_render_thread(
+            &detail,
+            90,
+            100,
+            Some(0),
+            &HashMap::new(),
+            1,
+            None,
+            None,
+            now,
+        );
         cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, None, now);
         assert_eq!(cache.snippets.cache.len(), 1);
     }
@@ -2300,6 +2556,202 @@ explicit plain text
             commit_rendered.match_spans.is_empty(),
             "synthetic commit prefix must not match: {:?}",
             commit_rendered.match_spans
+        );
+    }
+
+    #[test]
+    fn cards_layout_frames_body_and_replies_with_exact_widths_and_spans() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let base_item = |body: &str| Item {
+            id: 7,
+            repo: "billing".into(),
+            kind: ItemKind::Issue,
+            status: ItemStatus::Open,
+            pinned: false,
+            title: "Cards layout".into(),
+            body: body.into(),
+            author: "alice".into(),
+            branch: None,
+            commit_sha: None,
+            created_at: "2026-12-25T10:00:00Z".into(),
+            updated_at: "2026-12-25T11:00:00Z".into(),
+        };
+        let make_comment = |id: i64, author: &str, body: &str, ts: &str| CommentDetail {
+            comment: Comment {
+                id,
+                item_id: 7,
+                author: author.into(),
+                body: body.into(),
+                created_at: ts.into(),
+                updated_at: ts.into(),
+            },
+            code_refs: vec![],
+        };
+        let make_commit = || CommitLink {
+            id: 99,
+            item_id: 7,
+            repo: "billing".into(),
+            commit_sha: "abcdef0123456789".into(),
+            author: "carol".into(),
+            summary: "Fixes #7".into(),
+            action: CommitAction::Fixes,
+            created_at: "2026-12-25T10:45:00Z".into(),
+        };
+
+        // 0 replies, empty body.
+        let empty = ThreadDetail {
+            item: base_item(""),
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![],
+        };
+        let r0 = build_rendered_thread_with_snippets(
+            &empty,
+            60,
+            None,
+            &HashMap::new(),
+            now,
+            None,
+            None,
+            None,
+            ThreadLayout::Cards,
+        );
+        assert_eq!(r0.lines.len(), 6);
+        assert_eq!(r0.lines[0].to_string(), format!("╭{}╮", "─".repeat(58)));
+        assert_eq!(r0.lines[0].spans[0].style.fg, Some(Color::DarkGray));
+        assert!(r0.lines[1].to_string().contains("(no description)"));
+        assert!(r0.lines[2].to_string().starts_with('╰'));
+        assert!(r0.lines[3].to_string().starts_with("╭ 0 replies "));
+        assert_eq!(r0.lines[3].spans[0].style.fg, Some(Color::DarkGray));
+        assert_eq!(r0.lines[3].spans[1].style.fg, Some(Color::Gray));
+        assert!(
+            !r0.lines[3].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(r0.lines[4].to_string().contains("(no replies)"));
+        assert!(r0.lines[5].to_string().starts_with('╰'));
+        for line in &r0.lines {
+            assert_eq!(line.width(), 60, "line={:?}", line.to_string());
+        }
+
+        // 0 replies with commit link: heading is "0 replies" and commit link renders without "(no replies)".
+        let commit_only = ThreadDetail {
+            item: base_item("Body text"),
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![make_commit()],
+        };
+        let rc = build_rendered_thread_with_snippets(
+            &commit_only,
+            60,
+            None,
+            &HashMap::new(),
+            now,
+            None,
+            None,
+            None,
+            ThreadLayout::Cards,
+        );
+        let rc_text: Vec<String> = rc.lines.iter().map(ToString::to_string).collect();
+        assert!(rc_text.iter().any(|l| l.starts_with("╭ 0 replies ")));
+        assert!(rc_text.iter().any(|l| l.contains("abcdef0")));
+        assert!(!rc_text.iter().any(|l| l.contains("(no replies)")));
+        for line in &rc.lines {
+            assert_eq!(line.width(), 60, "line={:?}", line.to_string());
+        }
+
+        // 1 reply heading.
+        let one = ThreadDetail {
+            item: base_item("Hello"),
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![make_comment(1, "bob", "First", "2026-12-25T10:30:00Z")],
+            commit_links: vec![],
+        };
+        let r1 = build_rendered_thread_with_snippets(
+            &one,
+            60,
+            None,
+            &HashMap::new(),
+            now,
+            None,
+            None,
+            None,
+            ThreadLayout::Cards,
+        );
+        assert!(
+            r1.lines
+                .iter()
+                .any(|l| l.to_string().starts_with("╭ 1 reply "))
+        );
+
+        // 2 replies with @ref card, wrapped prose, divider check, and search exclusion on borders/titles.
+        let two = ThreadDetail {
+            item: base_item(
+                "This Body line mentions replies and wraps cleanly across multiple rows when narrow.\n\n@ref src/main.rs:11",
+            ),
+            tags: vec![],
+            code_refs: vec![sample_ref("src/main.rs:11", "src/main.rs", Some(11))],
+            comments: vec![
+                make_comment(1, "bob", "First reply text.", "2026-12-25T10:30:00Z"),
+                make_comment(2, "carol", "Second reply text.", "2026-12-25T10:40:00Z"),
+            ],
+            commit_links: vec![],
+        };
+        let r2 = build_rendered_thread_with_snippets(
+            &two,
+            56,
+            Some(0),
+            &HashMap::new(),
+            now,
+            None,
+            Some("replies"),
+            Some(0),
+            ThreadLayout::Cards,
+        );
+        let texts: Vec<String> = r2.lines.iter().map(ToString::to_string).collect();
+        for line in &r2.lines {
+            assert_eq!(line.width(), 56, "line={:?}", line.to_string());
+        }
+        let replies_top = texts
+            .iter()
+            .position(|l| l.starts_with("╭ 2 replies "))
+            .expect("2 replies top border");
+        // No divider before the first reply.
+        assert!(
+            texts[replies_top + 1].contains("bob"),
+            "first reply should immediately follow top border, got {:?}",
+            texts[replies_top + 1]
+        );
+        // Divider between first and second reply spans inner_w = 52.
+        let expected_divider = format!("│ {} │", "─".repeat(52));
+        let div_pos = texts[replies_top..]
+            .iter()
+            .position(|l| l == &expected_divider)
+            .map(|i| replies_top + i)
+            .expect("inter-reply divider");
+        assert!(texts[div_pos + 1].contains("carol"));
+
+        // ref_spans points to the exact nested @ref box rows.
+        assert_eq!(r2.ref_spans.len(), 1);
+        let (rs, re) = r2.ref_spans[0];
+        assert!(texts[usize::from(rs)].contains("┌─"));
+        assert!(texts[usize::from(re)].contains("└─"));
+
+        // Searching "replies" matches the body prose once, NOT the " 2 replies " card title.
+        assert_eq!(r2.match_spans.len(), 1, "spans={:?}", r2.match_spans);
+        assert!(r2.match_spans[0].0 < u16::try_from(replies_top).unwrap());
+        assert!(
+            r2.lines[replies_top]
+                .spans
+                .iter()
+                .all(|s| s.style.bg.is_none())
         );
     }
 }

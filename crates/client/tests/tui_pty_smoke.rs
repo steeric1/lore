@@ -68,7 +68,7 @@ EOF\n\
 
     // Create item via `$EDITOR`; `lore` auto-opens the created thread view.
     t.send(Key::Char('n'))?;
-    t.wait_until(|s| s.contains("PTY Created Issue") && s.contains("Discussion"))?;
+    t.wait_until(|s| s.contains("PTY Created Issue") && s.contains("0 replies"))?;
 
     // Return to List View to confirm the new item is listed with its tag.
     t.send(Key::Char('q'))?;
@@ -79,16 +79,16 @@ EOF\n\
     // Open Thread View and verify snapshotted `@ref` header and code lines.
     t.send(Key::Enter)?;
     t.wait_until(|s| {
-        s.contains("Discussion")
+        s.contains("Created from fake editor.")
             && s.contains("src/lib.rs:2-4")
             && s.contains("step_2")
             && s.contains("step_3")
             && s.contains("step_4")
     })?;
 
-    // Append a reply via `$EDITOR` and verify it renders.
+    // Append a reply via `$EDITOR` and verify it renders with updated "1 reply" heading.
     t.send(Key::Char('r'))?;
-    t.wait_until(|s| s.contains("PTY reply body verified"))?;
+    t.wait_until(|s| s.contains("PTY reply body verified") && s.contains("1 reply"))?;
 
     // Close the item.
     t.send(Key::Char('x'))?;
@@ -142,9 +142,11 @@ fn tui_fts5_search_and_wide_split_pane() -> termlens::Result<()> {
             && !s.contains("Nebula schema plan")
     })?;
 
-    // Open matched thread, confirm search indicator in Discussion header, then return to List View.
+    // Open matched thread, confirm search indicator on separator badge, then return to List View.
     t.send(Key::Enter)?;
-    t.wait_until(|s| s.contains("Discussion · /quasar") && s.contains("Quasar retry timeout"))?;
+    t.wait_until(|s| {
+        s.contains("/quasar") && s.contains("0 replies") && s.contains("Quasar retry timeout")
+    })?;
 
     t.send(Key::Char('q'))?;
     t.wait_until(|s| {
