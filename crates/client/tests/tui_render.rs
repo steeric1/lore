@@ -1304,3 +1304,253 @@ fn footer_renders_styled_key_hints_across_modes_without_wrapping() {
         "edit tags Esc",
     );
 }
+
+#[test]
+fn wide_preview_renders_new_and_edited_reply_after_returning_from_thread() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+
+    let init_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        ref other => panic!("expected ListItems, got {other:?}"),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+
+    // Enter wide 140x36 split-pane mode and populate Preview #42.
+    let resize_reqs = app.on_resize(140);
+    let preview_seq = match resize_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            id: 42,
+            target: LoadTarget::PreviewPane,
+        } => seq,
+        ref other => panic!("expected PreviewPane fetch, got {other:?}"),
+    };
+    let base_detail = sample_thread_detail();
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: base_detail.clone(),
+    });
+    let before = buffer_text(&render_to_buffer(&mut app, &mut cache, 140, 36));
+    assert!(before.contains("Preview #42"));
+    assert!(!before.contains("FRESH_REPLY_TOKEN"));
+
+    // Open #42, add a reply, receive authoritative ItemLoaded(ThreadView), then press `q`.
+    let open_reqs = app.handle_key(key(KeyCode::Enter));
+    let open_seq = match open_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            id: 42,
+            target: LoadTarget::ThreadView,
+        } => seq,
+        ref other => panic!("expected ThreadView fetch, got {other:?}"),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: open_seq,
+        target: LoadTarget::ThreadView,
+        detail: base_detail.clone(),
+    });
+    let added = CommentDetail {
+        comment: Comment {
+            id: 99,
+            item_id: 42,
+            author: "alice".to_string(),
+            body: "FRESH_REPLY_TOKEN".to_string(),
+            created_at: "2026-12-25T11:40:00Z".to_string(),
+            updated_at: "2026-12-25T11:40:00Z".to_string(),
+        },
+        code_refs: vec![],
+    };
+    let after_add = app.handle_worker_event(WorkerEvent::CommentMutated {
+        seq: 50,
+        item_id: 42,
+        action: MutationKind::AddedComment,
+        comment: added.clone(),
+    });
+    let reload_seq = match after_add[0] {
+        WorkerRequest::GetItem {
+            seq,
+            id: 42,
+            target: LoadTarget::ThreadView,
+        } => seq,
+        ref other => panic!("expected ThreadView reload, got {other:?}"),
+    };
+    let mut reloaded = base_detail;
+    reloaded.item.updated_at = "2026-12-25T11:40:00Z".to_string();
+    reloaded.comments.push(added);
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: reload_seq,
+        target: LoadTarget::ThreadView,
+        detail: reloaded,
+    });
+    let _ = app.handle_key(key(KeyCode::Char('q')));
+    assert_eq!(app.view, View::List);
+
+    let after_add_buf = buffer_text(&render_to_buffer(&mut app, &mut cache, 140, 36));
+    assert!(
+        after_add_buf.contains("FRESH_REPLY_TOKEN"),
+        "new reply missing from wide preview after pressing q:\n{after_add_buf}"
+    );
+
+    // Re-open #42, edit the reply optimistically, and return with `q` without changing selection.
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let _ = app.handle_worker_event(WorkerEvent::CommentMutated {
+        seq: 90,
+        item_id: 42,
+        action: MutationKind::EditedComment,
+        comment: CommentDetail {
+            comment: Comment {
+                id: 99,
+                item_id: 42,
+                author: "alice".to_string(),
+                body: "EDITED_REPLY_TOKEN".to_string(),
+                created_at: "2026-12-25T11:40:00Z".to_string(),
+                updated_at: "2026-12-25T11:40:00Z".to_string(),
+            },
+            code_refs: vec![],
+        },
+    });
+    let _ = app.handle_key(key(KeyCode::Char('q')));
+    assert_eq!(app.view, View::List);
+
+    let after_edit_buf = buffer_text(&render_to_buffer(&mut app, &mut cache, 140, 36));
+    assert!(
+        after_edit_buf.contains("EDITED_REPLY_TOKEN"),
+        "edited reply missing from wide preview after pressing q:\n{after_edit_buf}"
+    );
+    assert!(
+        !after_edit_buf.contains("FRESH_REPLY_TOKEN"),
+        "stale reply text still present in wide preview:\n{after_edit_buf}"
+    );
+}
+
+#[test]
+fn thread_and_preview_highlight_fenced_code_blocks_alongside_code_refs() {
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let mut cache = ThreadRenderCache::default();
+
+    let mut detail = sample_thread_detail();
+    detail.item.body = "\
+Use `WAL` mode here.
+
+```rust
+fn compute_backoff(attempt: u32) -> u32 {
+    attempt * 2
+}
+```
+
+@ref src/sync.rs:11"
+        .to_string();
+    detail.comments[0].comment.body = "\
+Comment sketch:
+
+```rust
+let retries = 3;
+```"
+    .to_string();
+
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: detail.clone(),
+    });
+
+    let has_rgb_on_row_containing = |buf: &Buffer, needle: &str| {
+        (0..buf.area.height).any(|y| {
+            let row = row_text(buf, y);
+            row.contains(needle)
+                && (0..buf.area.width).any(|x| matches!(buf[(x, y)].fg, Color::Rgb(_, _, _)))
+        })
+    };
+
+    // Narrow Thread View (100x36).
+    let thread_buf = render_to_buffer(&mut app, &mut cache, 100, 36);
+    assert!(
+        has_rgb_on_row_containing(&thread_buf, "compute_backoff"),
+        "fenced rust block in body should be syntax-highlighted in Thread View"
+    );
+    assert!(
+        has_rgb_on_row_containing(&thread_buf, "let retries = 3;"),
+        "fenced rust block in comment should be syntax-highlighted in Thread View"
+    );
+    assert!(
+        has_rgb_on_row_containing(&thread_buf, "backoff = 0;"),
+        "@ref card should remain syntax-highlighted in Thread View"
+    );
+
+    // Inline code keeps its white-on-black badge styling.
+    let wal_has_black_bg = (0..thread_buf.area.height).any(|y| {
+        let row = row_text(&thread_buf, y);
+        if let Some(byte_idx) = row.find("WAL") {
+            let x = row[..byte_idx].chars().count() as u16;
+            thread_buf[(x, y)].bg == Color::Black
+        } else {
+            false
+        }
+    });
+    assert!(
+        wal_has_black_bg,
+        "inline `WAL` code span should retain Color::Black background"
+    );
+
+    // `]` still focuses the single @ref card cleanly without interference from Markdown fences.
+    let _ = app.handle_key(key(KeyCode::Char(']')));
+    assert_eq!(app.thread.as_ref().and_then(|t| t.focused_ref), Some(0));
+    assert_eq!(app.thread.as_ref().map(|t| t.ref_count), Some(1));
+    let focused_buf = render_to_buffer(&mut app, &mut cache, 100, 36);
+    assert!(buffer_text(&focused_buf).contains("▶ src/sync.rs:10-13"));
+
+    // Switch back to List View and verify wide split-pane Preview Pane (140x36).
+    let back_reqs = app.handle_key(key(KeyCode::Char('q')));
+    assert_eq!(app.view, View::List);
+    let list_seq = back_reqs
+        .iter()
+        .find_map(|r| match r {
+            WorkerRequest::ListItems { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .expect("list fetch on returning to List View");
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+    let resize_reqs = app.on_resize(140);
+    let preview_seq = resize_reqs
+        .iter()
+        .find_map(|r| match r {
+            WorkerRequest::GetItem {
+                seq,
+                target: LoadTarget::PreviewPane,
+                ..
+            } => Some(*seq),
+            _ => None,
+        })
+        .expect("preview fetch");
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail,
+    });
+
+    let wide_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    assert!(
+        has_rgb_on_row_containing(&wide_buf, "compute_backoff"),
+        "fenced rust block in body should be syntax-highlighted in wide Preview Pane"
+    );
+    assert!(
+        has_rgb_on_row_containing(&wide_buf, "backoff = 0;"),
+        "@ref card should remain syntax-highlighted in wide Preview Pane"
+    );
+}

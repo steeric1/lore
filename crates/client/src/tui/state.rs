@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lore_protocol::{
-    CodeRef, CodeRefInput, ItemKind, ItemStatus, ItemSummary, ListItemsFilter, ThreadDetail,
-    normalize_tag, normalize_tags, validate_repo_relative_path,
+    CodeRef, CodeRefInput, CommentDetail, ItemKind, ItemStatus, ItemSummary, ListItemsFilter,
+    ThreadDetail, normalize_tag, normalize_tags, validate_repo_relative_path,
 };
 
 use crate::clipboard::CopyMethod;
@@ -467,6 +467,7 @@ pub struct App {
     pub terminal_width: u16,
     next_seq: u64,
     list_seq: u64,
+    list_loaded_seq: u64,
     thread_seq: u64,
     preview_seq: u64,
     staleness_thread_seq: u64,
@@ -515,6 +516,7 @@ impl App {
             terminal_width: 0,
             next_seq: 1,
             list_seq: 0,
+            list_loaded_seq: 0,
             thread_seq: 0,
             preview_seq: 0,
             staleness_thread_seq: 0,
@@ -576,24 +578,106 @@ impl App {
         }
     }
 
+    fn preview_matches_summary(detail: &ThreadDetail, summary: &ItemSummary) -> bool {
+        detail.item.id == summary.id
+            && detail.item.updated_at == summary.updated_at
+            && detail.comments.len() == usize::try_from(summary.comment_count).unwrap_or(usize::MAX)
+            && detail.item.status == summary.status
+            && detail.item.pinned == summary.pinned
+            && detail.item.title == summary.title
+            && detail.item.kind == summary.kind
+            && detail.tags == summary.tags
+    }
+
+    fn preview_needs_refresh(&self, summary: &ItemSummary) -> bool {
+        if self.preview.item_id != Some(summary.id) {
+            return true;
+        }
+        match &self.preview.detail {
+            None => true,
+            Some(detail) => !Self::preview_matches_summary(detail, summary),
+        }
+    }
+
+    fn sync_preview_on_enter_list(&mut self, connected: bool) -> Vec<WorkerRequest> {
+        if !self.is_wide() {
+            return Vec::new();
+        }
+        let Some(selected) = self.selected_item().cloned() else {
+            self.preview.item_id = None;
+            self.preview.detail = None;
+            self.preview.loading = false;
+            self.preview.stale_badges.clear();
+            self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+            self.preview.pending_fetch = None;
+            return Vec::new();
+        };
+
+        let mut thread_loading_same_item = false;
+        if let Some(thread) = &self.thread
+            && thread.item_id == selected.id
+        {
+            thread_loading_same_item = thread.loading;
+            if let Some(detail) = &thread.detail
+                && (self.preview.item_id != Some(selected.id)
+                    || self.preview.detail.as_ref() != Some(detail)
+                    || self.preview.stale_badges != thread.stale_badges)
+            {
+                self.preview.item_id = Some(selected.id);
+                self.preview.detail = Some(detail.clone());
+                self.preview.loading = false;
+                self.preview.pending_fetch = None;
+                self.preview.stale_badges = thread.stale_badges.clone();
+                self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                self.preview_seq = self.preview_seq.max(self.thread_seq);
+                self.staleness_preview_seq =
+                    self.staleness_preview_seq.max(self.staleness_thread_seq);
+            }
+        }
+
+        if self.preview.item_id != Some(selected.id) {
+            self.preview.detail = None;
+            self.preview.stale_badges.clear();
+            self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+            self.preview.pending_fetch = None;
+            if connected {
+                return vec![self.request_preview(selected.id)];
+            }
+            self.preview.item_id = None;
+            self.preview.loading = false;
+            return Vec::new();
+        }
+
+        if connected
+            && !thread_loading_same_item
+            && self.list_loaded_seq > self.preview_seq
+            && self.preview_needs_refresh(&selected)
+            && !(self.preview.loading && self.preview_seq >= self.list_loaded_seq)
+        {
+            return vec![self.request_preview(selected.id)];
+        }
+
+        Vec::new()
+    }
+
     fn schedule_preview_for_selection(&mut self) {
         if !self.is_wide() || self.view != View::List {
             return;
         }
-        let Some(selected_id) = self.selected_item().map(|it| it.id) else {
+        let Some(selected) = self.selected_item().cloned() else {
             self.preview.item_id = None;
             self.preview.detail = None;
             self.preview.loading = false;
             self.preview.pending_fetch = None;
             return;
         };
-        if self.preview.item_id == Some(selected_id)
-            && (self.preview.detail.is_some() || self.preview.loading)
+        if !self.preview_needs_refresh(&selected)
+            || (self.preview.item_id == Some(selected.id) && self.preview.loading)
         {
             self.preview.pending_fetch = None;
             return;
         }
-        self.preview.pending_fetch = Some((selected_id, Instant::now() + PREVIEW_DEBOUNCE));
+        self.preview.pending_fetch = Some((selected.id, Instant::now() + PREVIEW_DEBOUNCE));
     }
 
     /// Handles terminal resize events, fetching a preview if entering wide split mode.
@@ -601,11 +685,11 @@ impl App {
         let was_wide = self.is_wide();
         self.terminal_width = width;
         if !was_wide && self.is_wide() && self.view == View::List {
-            if let Some(id) = self.selected_item().map(|it| it.id)
-                && (self.preview.item_id != Some(id) || self.preview.detail.is_none())
+            if let Some(selected) = self.selected_item().cloned()
+                && self.preview_needs_refresh(&selected)
                 && matches!(self.connection, ConnectionState::Connected { .. })
             {
-                return vec![self.request_preview(id)];
+                return vec![self.request_preview(selected.id)];
             }
             self.schedule_preview_for_selection();
         }
@@ -1065,12 +1149,14 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.view = View::List;
                 self.status = None;
-                if !self.items_loaded
-                    && matches!(self.connection, ConnectionState::Connected { .. })
-                {
-                    return vec![self.request_list()];
+                let connected = matches!(self.connection, ConnectionState::Connected { .. });
+                if !self.items_loaded {
+                    if connected {
+                        return vec![self.request_list()];
+                    }
+                    return Vec::new();
                 }
-                Vec::new()
+                self.sync_preview_on_enter_list(connected)
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(thread) = &mut self.thread {
@@ -1532,6 +1618,7 @@ impl App {
                 let prev_id = self.selected_item().map(|it| it.id);
                 self.items = items;
                 self.items_loaded = true;
+                self.list_loaded_seq = seq;
                 self.list_loading = false;
 
                 if self.items.is_empty() {
@@ -1548,13 +1635,14 @@ impl App {
                     .or_else(|| self.selected_idx.map(|i| i.min(self.items.len() - 1)))
                     .unwrap_or(0);
                 self.selected_idx = Some(new_idx);
-                let new_id = self.items[new_idx].id;
+                let selected = self.items[new_idx].clone();
 
                 if self.is_wide()
                     && self.view == View::List
-                    && (self.preview.item_id != Some(new_id) || self.preview.detail.is_none())
+                    && self.preview_needs_refresh(&selected)
+                    && !(self.preview.loading && self.preview_seq >= self.list_seq)
                 {
-                    return vec![self.request_preview(new_id)];
+                    return vec![self.request_preview(selected.id)];
                 }
                 Vec::new()
             }
@@ -1568,6 +1656,8 @@ impl App {
                         if seq < self.thread_seq {
                             return Vec::new();
                         }
+                        let mut updated_thread = false;
+                        let mut updated_preview = false;
                         if let Some(thread) = &mut self.thread
                             && thread.item_id == detail.item.id
                         {
@@ -1575,7 +1665,20 @@ impl App {
                             thread.loading = false;
                             thread.stale_badges.clear();
                             thread.stale_rev = thread.stale_rev.wrapping_add(1);
+                            updated_thread = true;
+                        }
+                        if self.preview.item_id == Some(detail.item.id) && seq >= self.preview_seq {
+                            self.preview.detail = Some(detail.clone());
+                            self.preview.loading = false;
+                            self.preview.stale_badges.clear();
+                            self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                            self.preview_seq = seq;
+                            updated_preview = true;
+                        }
+                        if updated_thread {
                             self.maybe_request_staleness(&detail, LoadTarget::ThreadView)
+                        } else if updated_preview {
+                            self.maybe_request_staleness(&detail, LoadTarget::PreviewPane)
                         } else {
                             None
                         }
@@ -1618,6 +1721,7 @@ impl App {
                         reqs.push(stale);
                     }
                 } else {
+                    let mut requested_thread_staleness = false;
                     if let Some(thread) = &mut self.thread
                         && thread.item_id == id
                     {
@@ -1630,17 +1734,20 @@ impl App {
                                 self.maybe_request_staleness(&detail, LoadTarget::ThreadView)
                             {
                                 reqs.push(stale);
+                                requested_thread_staleness = true;
                             }
                         }
                     }
                     if self.preview.item_id == Some(id) {
                         self.preview.detail = Some(detail.clone());
                         self.preview.loading = false;
+                        self.preview_seq = self.preview_seq.max(seq);
                         if action == MutationKind::EditedItem {
                             self.preview.stale_badges.clear();
                             self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
-                            if let Some(stale) =
-                                self.maybe_request_staleness(&detail, LoadTarget::PreviewPane)
+                            if !requested_thread_staleness
+                                && let Some(stale) =
+                                    self.maybe_request_staleness(&detail, LoadTarget::PreviewPane)
                             {
                                 reqs.push(stale);
                             }
@@ -1683,15 +1790,12 @@ impl App {
                     && thread.item_id == item_id
                     && let Some(detail) = &mut thread.detail
                 {
-                    if let Some(existing) = detail
-                        .comments
-                        .iter_mut()
-                        .find(|c| c.comment.id == comment.comment.id)
-                    {
-                        *existing = comment;
-                    } else {
-                        detail.comments.push(comment);
-                    }
+                    upsert_comment(detail, comment.clone());
+                }
+                if self.preview.item_id == Some(item_id)
+                    && let Some(detail) = &mut self.preview.detail
+                {
+                    upsert_comment(detail, comment);
                 }
 
                 let mut msg = match action {
@@ -1712,20 +1816,36 @@ impl App {
             } => {
                 match target {
                     LoadTarget::ThreadView => {
-                        if seq >= self.staleness_thread_seq
-                            && let Some(thread) = &mut self.thread
-                            && thread.item_id == item_id
-                        {
-                            thread.stale_badges = badges;
-                            thread.stale_rev = thread.stale_rev.wrapping_add(1);
+                        if seq >= self.staleness_thread_seq {
+                            if let Some(thread) = &mut self.thread
+                                && thread.item_id == item_id
+                            {
+                                thread.stale_badges = badges.clone();
+                                thread.stale_rev = thread.stale_rev.wrapping_add(1);
+                            }
+                            if self.preview.item_id == Some(item_id)
+                                && seq >= self.staleness_preview_seq
+                            {
+                                self.preview.stale_badges = badges;
+                                self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                                self.staleness_preview_seq = self.staleness_preview_seq.max(seq);
+                            }
                         }
                     }
                     LoadTarget::PreviewPane => {
-                        if seq >= self.staleness_preview_seq
-                            && self.preview.item_id == Some(item_id)
-                        {
-                            self.preview.stale_badges = badges;
-                            self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                        if seq >= self.staleness_preview_seq {
+                            if self.preview.item_id == Some(item_id) {
+                                self.preview.stale_badges = badges.clone();
+                                self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                            }
+                            if let Some(thread) = &mut self.thread
+                                && thread.item_id == item_id
+                                && seq >= self.staleness_thread_seq
+                            {
+                                thread.stale_badges = badges;
+                                thread.stale_rev = thread.stale_rev.wrapping_add(1);
+                                self.staleness_thread_seq = self.staleness_thread_seq.max(seq);
+                            }
                         }
                     }
                 }
@@ -1761,6 +1881,21 @@ impl App {
                 Vec::new()
             }
         }
+    }
+}
+
+fn upsert_comment(detail: &mut ThreadDetail, comment: CommentDetail) {
+    if detail.item.updated_at.is_empty() || comment.comment.updated_at > detail.item.updated_at {
+        detail.item.updated_at = comment.comment.updated_at.clone();
+    }
+    if let Some(existing) = detail
+        .comments
+        .iter_mut()
+        .find(|c| c.comment.id == comment.comment.id)
+    {
+        *existing = comment;
+    } else {
+        detail.comments.push(comment);
     }
 }
 
@@ -2321,6 +2456,343 @@ mod tests {
         assert!(matches!(
             follow.as_slice(),
             [WorkerRequest::ListItems { .. }]
+        ));
+    }
+
+    fn sample_comment(id: i64, item_id: i64, body: &str, ts: &str) -> CommentDetail {
+        use lore_protocol::Comment;
+        CommentDetail {
+            comment: Comment {
+                id,
+                item_id,
+                author: "alice".to_string(),
+                body: body.to_string(),
+                created_at: ts.to_string(),
+                updated_at: ts.to_string(),
+            },
+            code_refs: vec![],
+        }
+    }
+
+    #[test]
+    fn comment_mutation_and_thread_load_sync_preview() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let list_seq = app.list_seq;
+        let mut summary = sample_summary(1, false);
+        summary.comment_count = 0;
+        summary.updated_at = "2026-12-25T10:00:00Z".into();
+
+        let preview_reqs = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: list_seq,
+            items: vec![summary],
+        });
+        let stale_preview_seq = match preview_reqs.as_slice() {
+            [
+                WorkerRequest::GetItem {
+                    seq,
+                    id: 1,
+                    target: LoadTarget::PreviewPane,
+                },
+            ] => *seq,
+            other => panic!("expected PreviewPane fetch, got {other:?}"),
+        };
+
+        let mut initial = sample_detail(1, ItemStatus::Open, false, vec!["bug"]);
+        initial.item.updated_at = "2026-12-25T10:00:00Z".into();
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: stale_preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: initial.clone(),
+        });
+
+        // Open thread #1.
+        let open_reqs = app.handle_key(key(KeyCode::Enter));
+        let thread_seq = match open_reqs.as_slice() {
+            [
+                WorkerRequest::GetItem {
+                    seq,
+                    id: 1,
+                    target: LoadTarget::ThreadView,
+                },
+            ] => *seq,
+            other => panic!("expected ThreadView fetch, got {other:?}"),
+        };
+        assert_eq!(app.view, View::Thread);
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: initial.clone(),
+        });
+
+        // Optimistic reply updates BOTH thread and preview immediately.
+        let reply = sample_comment(10, 1, "New reply optimistic", "2026-12-25T11:30:00Z");
+        let after_comment = app.handle_worker_event(WorkerEvent::CommentMutated {
+            seq: 50,
+            item_id: 1,
+            action: MutationKind::AddedComment,
+            comment: reply.clone(),
+        });
+        assert!(matches!(
+            after_comment.as_slice(),
+            [
+                WorkerRequest::GetItem {
+                    id: 1,
+                    target: LoadTarget::ThreadView,
+                    ..
+                },
+                WorkerRequest::ListItems { .. }
+            ]
+        ));
+        let thread_get_seq = app.thread_seq;
+        assert_eq!(
+            app.thread
+                .as_ref()
+                .unwrap()
+                .detail
+                .as_ref()
+                .unwrap()
+                .comments
+                .len(),
+            1
+        );
+        assert_eq!(app.preview.detail.as_ref().unwrap().comments.len(), 1);
+        assert_eq!(
+            app.preview.detail.as_ref().unwrap().comments[0]
+                .comment
+                .body,
+            "New reply optimistic"
+        );
+        assert_eq!(
+            app.preview.detail.as_ref().unwrap().item.updated_at,
+            "2026-12-25T11:30:00Z"
+        );
+
+        // Authoritative ItemLoaded(ThreadView) syncs preview and advances preview_seq.
+        let mut authoritative = initial.clone();
+        authoritative.item.updated_at = "2026-12-25T11:30:05Z".into();
+        authoritative.comments.push(sample_comment(
+            10,
+            1,
+            "New reply authoritative",
+            "2026-12-25T11:30:05Z",
+        ));
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: thread_get_seq,
+            target: LoadTarget::ThreadView,
+            detail: authoritative,
+        });
+        assert_eq!(
+            app.preview.detail.as_ref().unwrap().comments[0]
+                .comment
+                .body,
+            "New reply authoritative"
+        );
+        assert_eq!(app.preview_seq, thread_get_seq);
+
+        // Older PreviewPane response cannot clobber the synced preview.
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: stale_preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: initial,
+        });
+        assert_eq!(
+            app.preview.detail.as_ref().unwrap().comments[0]
+                .comment
+                .body,
+            "New reply authoritative"
+        );
+
+        // StalenessChecked(ThreadView) mirrors badges and bumps stale_rev in preview.
+        let prev_rev = app.preview.stale_rev;
+        let mut badges = HashMap::new();
+        badges.insert(1, "changed since abcdef1".to_string());
+        let _ = app.handle_worker_event(WorkerEvent::StalenessChecked {
+            seq: app.staleness_thread_seq.max(1),
+            item_id: 1,
+            target: LoadTarget::ThreadView,
+            badges: badges.clone(),
+        });
+        assert_eq!(app.preview.stale_badges, badges);
+        assert!(app.preview.stale_rev > prev_rev);
+
+        // Returning to List View keeps the synced preview with zero redundant RPCs.
+        let back = app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.view, View::List);
+        assert!(back.is_empty(), "expected no redundant RPC, got {back:?}");
+        assert_eq!(
+            app.preview.detail.as_ref().unwrap().comments[0]
+                .comment
+                .body,
+            "New reply authoritative"
+        );
+    }
+
+    #[test]
+    fn return_from_thread_syncs_or_refreshes_preview_on_selection_change_and_list_drift() {
+        // (a) Closing #1 under `open` filter selects #2 while in Thread View; `q` clears #1
+        //     preview and fetches #2.
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items: vec![sample_summary(1, false), sample_summary(2, false)],
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec!["bug"]),
+        });
+        let _ = app.handle_key(key(KeyCode::Enter));
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: sample_detail(1, ItemStatus::Open, false, vec!["bug"]),
+        });
+        let close_reqs = app.handle_worker_event(WorkerEvent::ItemMutated {
+            seq: 20,
+            action: MutationKind::Status(ItemStatus::Closed),
+            detail: sample_detail(1, ItemStatus::Closed, false, vec!["bug"]),
+        });
+        assert!(matches!(
+            close_reqs.as_slice(),
+            [WorkerRequest::ListItems { .. }]
+        ));
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items: vec![sample_summary(2, false)],
+        });
+        assert_eq!(app.selected_item().unwrap().id, 2);
+
+        let back = app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.view, View::List);
+        assert!(app.preview.detail.is_none());
+        assert!(matches!(
+            back.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 2,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+
+        // (b) Launching directly via `lore <id>` in wide mode where ItemsLoaded arrives in
+        //     Thread View: pressing `q` syncs preview from thread without refetching.
+        let mut direct = App::new(Some(sample_git_ctx("billing")), Some(42));
+        direct.terminal_width = 140;
+        let _ = direct.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let mut d42 = sample_detail(42, ItemStatus::Open, false, vec!["bug"]);
+        d42.item.updated_at = "2026-12-25T11:00:00Z".into();
+        d42.comments.push(sample_comment(
+            1,
+            42,
+            "Loaded in direct thread view",
+            "2026-12-25T11:00:00Z",
+        ));
+        let mut s42 = sample_summary(42, false);
+        s42.updated_at = "2026-12-25T11:00:00Z".into();
+        s42.comment_count = 1;
+        let _ = direct.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: direct.list_seq,
+            items: vec![s42],
+        });
+        let _ = direct.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: direct.thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: d42,
+        });
+        let back_direct = direct.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(direct.view, View::List);
+        assert!(back_direct.is_empty());
+        assert_eq!(direct.preview.item_id, Some(42));
+        assert_eq!(
+            direct.preview.detail.as_ref().unwrap().comments[0]
+                .comment
+                .body,
+            "Loaded in direct thread view"
+        );
+
+        // (c) CommentMutated(EditedComment) updates both thread and preview in place.
+        let _ = direct.handle_key(key(KeyCode::Enter));
+        let _ = direct.handle_worker_event(WorkerEvent::CommentMutated {
+            seq: 80,
+            item_id: 42,
+            action: MutationKind::EditedComment,
+            comment: sample_comment(1, 42, "Edited reply text", "2026-12-25T11:05:00Z"),
+        });
+        assert_eq!(
+            direct
+                .thread
+                .as_ref()
+                .unwrap()
+                .detail
+                .as_ref()
+                .unwrap()
+                .comments[0]
+                .comment
+                .body,
+            "Edited reply text"
+        );
+        assert_eq!(
+            direct.preview.detail.as_ref().unwrap().comments[0]
+                .comment
+                .body,
+            "Edited reply text"
+        );
+
+        // (d) In List View, ItemsLoaded refreshes preview on summary drift, but skips duplicate
+        //     fetch when `R` already dispatched an in-flight preview fetch at >= list_seq.
+        let _ = direct.handle_key(key(KeyCode::Char('q')));
+        let refresh_reqs = direct.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(refresh_reqs.len(), 2);
+        assert!(direct.preview.loading);
+        assert!(direct.preview_seq >= direct.list_seq);
+
+        let mut drifted = sample_summary(42, false);
+        drifted.comment_count = 2;
+        drifted.updated_at = "2026-12-25T11:10:00Z".into();
+        let after_r_list = direct.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: direct.list_seq,
+            items: vec![drifted.clone()],
+        });
+        assert!(
+            after_r_list.is_empty(),
+            "should not duplicate R's in-flight preview fetch"
+        );
+
+        // Complete that preview fetch with older content, then simulate another drifted list.
+        let _ = direct.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: direct.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(42, ItemStatus::Open, false, vec!["bug"]),
+        });
+        let list_reqs = direct.handle_key(key(KeyCode::Char('s')));
+        let new_list_seq = match &list_reqs[0] {
+            WorkerRequest::ListItems { seq, .. } => *seq,
+            other => panic!("expected ListItems, got {other:?}"),
+        };
+        let drift_reqs = direct.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: new_list_seq,
+            items: vec![drifted],
+        });
+        assert!(matches!(
+            drift_reqs.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 42,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
         ));
     }
 }

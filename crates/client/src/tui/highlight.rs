@@ -19,8 +19,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Style as SynStyle, Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
-use tui_markdown::{Options as MarkdownOptions, from_str_with_options};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
+use tui_markdown::pulldown_cmark::{
+    BlockQuoteKind, CodeBlockKind, CowStr, Event, Options as ParseOptions, Parser, Tag, TagEnd,
+};
+use tui_markdown::{AlertKind, DefaultStyleSheet, Options as MarkdownOptions, StyleSheet};
 use unicode_width::UnicodeWidthChar;
 
 use crate::format::format_relative_time;
@@ -29,29 +32,40 @@ const HIGHLIGHT_LINE_BG: Color = Color::Rgb(42, 48, 66);
 const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SyntaxHint {
+    Path(String),
+    Token(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HighlightKey {
-    path: String,
+    hint: SyntaxHint,
     content_len: usize,
     content_hash: u64,
 }
 
 impl HighlightKey {
-    fn new(path: &str, content: &str) -> Self {
+    fn from_hint(hint: SyntaxHint, content: &str) -> Self {
         let mut hasher = DefaultHasher::new();
-        path.hash(&mut hasher);
+        hint.hash(&mut hasher);
         content.hash(&mut hasher);
         Self {
-            path: path.to_string(),
+            hint,
             content_len: content.len(),
             content_hash: hasher.finish(),
         }
+    }
+
+    #[cfg(test)]
+    fn new(path: &str, content: &str) -> Self {
+        Self::from_hint(SyntaxHint::Path(path.to_string()), content)
     }
 }
 
 enum HighlightRequest {
     Highlight {
         key: HighlightKey,
-        path: String,
+        hint: SyntaxHint,
         content: String,
     },
     Shutdown,
@@ -79,8 +93,8 @@ impl HighlightWorker {
             while let Ok(req) = req_rx.recv() {
                 match req {
                     HighlightRequest::Shutdown => break,
-                    HighlightRequest::Highlight { key, path, content } => {
-                        let lines = highlight_code_lines(&path, &content);
+                    HighlightRequest::Highlight { key, hint, content } => {
+                        let lines = highlight_code_lines_for_hint(&hint, &content);
                         if res_tx.send(HighlightResult { key, lines }).is_err() {
                             break;
                         }
@@ -180,8 +194,12 @@ impl SnippetHighlightStore {
         }
     }
 
-    fn resolve_lines(&mut self, code_ref: &CodeRef) -> Vec<Vec<Span<'static>>> {
-        let key = HighlightKey::new(&code_ref.path, &code_ref.content);
+    fn resolve_lines_for_hint(
+        &mut self,
+        hint: SyntaxHint,
+        content: &str,
+    ) -> Vec<Vec<Span<'static>>> {
+        let key = HighlightKey::from_hint(hint.clone(), content);
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
@@ -189,19 +207,22 @@ impl SnippetHighlightStore {
             if self.in_flight.insert(key.clone()) {
                 worker.send(HighlightRequest::Highlight {
                     key,
-                    path: code_ref.path.clone(),
-                    content: code_ref.content.clone(),
+                    hint,
+                    content: content.to_string(),
                 });
             }
-            return code_ref
-                .content
+            return content
                 .lines()
                 .map(|line| vec![Span::raw(line.to_string())])
                 .collect();
         }
-        let lines = highlight_code_lines(&code_ref.path, &code_ref.content);
+        let lines = highlight_code_lines_for_hint(&hint, content);
         self.insert_cached(key, lines.clone());
         lines
+    }
+
+    fn resolve_lines(&mut self, code_ref: &CodeRef) -> Vec<Vec<Span<'static>>> {
+        self.resolve_lines_for_hint(SyntaxHint::Path(code_ref.path.clone()), &code_ref.content)
     }
 
     fn poll(&mut self) -> bool {
@@ -259,23 +280,65 @@ fn syntect_to_ratatui_style(syn: SynStyle) -> Style {
     style
 }
 
-/// Highlights source lines using `syntect` based on the file extension in `path`.
-///
-/// Falls back to plain text when the extension is unknown or absent.
-pub fn highlight_code_lines(path: &str, content: &str) -> Vec<Vec<Span<'static>>> {
+fn extract_fence_lang_token(info: &str) -> Option<String> {
+    let trimmed = info.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('.');
+    if first.is_empty() {
+        return None;
+    }
+    let token = first.to_ascii_lowercase();
+    match token.as_str() {
+        "text" | "txt" | "plain" | "plaintext" => None,
+        _ => Some(token),
+    }
+}
+
+fn resolve_syntax_for_hint<'a>(assets: &'a SyntaxAssets, hint: &SyntaxHint) -> &'a SyntaxReference {
+    match hint {
+        SyntaxHint::Path(path) => {
+            let p = Path::new(path);
+            if let Some(ext) = p.extension().and_then(|e| e.to_str())
+                && let Some(syntax) = assets.syntax_set.find_syntax_by_extension(ext)
+            {
+                return syntax;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && let Some(syntax) = assets.syntax_set.find_syntax_by_extension(name)
+            {
+                return syntax;
+            }
+            assets.syntax_set.find_syntax_plain_text()
+        }
+        SyntaxHint::Token(token) => {
+            if let Some(syntax) = assets.syntax_set.find_syntax_by_token(token) {
+                return syntax;
+            }
+            let alias = match token.as_str() {
+                "shell" | "console" => Some("sh"),
+                "c++" => Some("cpp"),
+                "c#" | "csharp" => Some("cs"),
+                _ => None,
+            };
+            if let Some(alias) = alias
+                && let Some(syntax) = assets.syntax_set.find_syntax_by_token(alias)
+            {
+                return syntax;
+            }
+            assets.syntax_set.find_syntax_plain_text()
+        }
+    }
+}
+
+fn highlight_code_lines_for_hint(hint: &SyntaxHint, content: &str) -> Vec<Vec<Span<'static>>> {
     let assets = syntax_assets();
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    let syntax = if !ext.is_empty() {
-        assets
-            .syntax_set
-            .find_syntax_by_extension(ext)
-            .unwrap_or_else(|| assets.syntax_set.find_syntax_plain_text())
-    } else {
-        assets.syntax_set.find_syntax_plain_text()
-    };
+    let syntax = resolve_syntax_for_hint(assets, hint);
 
     let mut highlighter = HighlightLines::new(syntax, &assets.theme);
     let mut out = Vec::new();
@@ -309,6 +372,13 @@ pub fn highlight_code_lines(path: &str, content: &str) -> Vec<Vec<Span<'static>>
     }
 
     out
+}
+
+/// Highlights source lines using `syntect` based on the file extension in `path`.
+///
+/// Falls back to plain text when the extension is unknown or absent.
+pub fn highlight_code_lines(path: &str, content: &str) -> Vec<Vec<Span<'static>>> {
+    highlight_code_lines_for_hint(&SyntaxHint::Path(path.to_string()), content)
 }
 
 fn parse_fence_marker(trimmed: &str) -> Option<(char, usize)> {
@@ -532,15 +602,194 @@ pub fn wrap_styled_line(line: Line<'static>, max_width: usize) -> Vec<Line<'stat
     result
 }
 
-fn render_markdown_lines(markdown: &str, width: usize) -> Vec<Line<'static>> {
-    let table_w = u16::try_from(width.max(10)).unwrap_or(u16::MAX);
-    let opts = MarkdownOptions::default().table_width(table_w);
-    let text = from_str_with_options(markdown, &opts);
-    let mut lines = Vec::new();
-    for line in text.lines {
-        let owned = owned_line(line);
-        lines.extend(wrap_styled_line(owned, width));
+#[derive(Debug, Clone, Copy, Default)]
+struct LoreMarkdownStyleSheet;
+
+impl StyleSheet for LoreMarkdownStyleSheet {
+    fn code_block_fence(&self) -> &str {
+        ""
     }
+}
+
+fn markdown_parse_options() -> ParseOptions {
+    let mut parse_opts = ParseOptions::empty();
+    parse_opts.insert(ParseOptions::ENABLE_STRIKETHROUGH);
+    parse_opts.insert(ParseOptions::ENABLE_TASKLISTS);
+    parse_opts.insert(ParseOptions::ENABLE_HEADING_ATTRIBUTES);
+    parse_opts.insert(ParseOptions::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    parse_opts.insert(ParseOptions::ENABLE_SUPERSCRIPT);
+    parse_opts.insert(ParseOptions::ENABLE_SUBSCRIPT);
+    parse_opts.insert(ParseOptions::ENABLE_MATH);
+    parse_opts.insert(ParseOptions::ENABLE_FOOTNOTES);
+    parse_opts.insert(ParseOptions::ENABLE_DEFINITION_LIST);
+    parse_opts.insert(ParseOptions::ENABLE_GFM);
+    parse_opts.insert(ParseOptions::ENABLE_TABLES);
+    parse_opts
+}
+
+fn alert_kind_from_blockquote(kind: BlockQuoteKind) -> AlertKind {
+    match kind {
+        BlockQuoteKind::Note => AlertKind::Note,
+        BlockQuoteKind::Tip => AlertKind::Tip,
+        BlockQuoteKind::Important => AlertKind::Important,
+        BlockQuoteKind::Warning => AlertKind::Warning,
+        BlockQuoteKind::Caution => AlertKind::Caution,
+    }
+}
+
+struct FencedCodeBlock {
+    info: String,
+    lang_token: Option<String>,
+    content: String,
+    quote_style: Option<Style>,
+}
+
+fn fence_sentinel(idx: usize) -> String {
+    format!("\u{0}LORE_FENCE_{idx}\u{0}")
+}
+
+fn parse_fence_sentinel(s: &str) -> Option<usize> {
+    s.strip_prefix("\u{0}LORE_FENCE_")?
+        .strip_suffix('\u{0}')?
+        .parse()
+        .ok()
+}
+
+fn render_markdown_lines(
+    markdown: &str,
+    width: usize,
+    mut snippets: Option<&mut SnippetHighlightStore>,
+) -> Vec<Line<'static>> {
+    let mut parser = Parser::new_ext(markdown, markdown_parse_options());
+    let mut transformed_events = Vec::new();
+    let mut blocks: Vec<FencedCodeBlock> = Vec::new();
+    let mut blockquote_styles: Vec<Style> = Vec::new();
+
+    while let Some(event) = parser.next() {
+        match event {
+            Event::Start(Tag::BlockQuote(kind)) => {
+                let style = match kind {
+                    Some(k) => DefaultStyleSheet.alert(alert_kind_from_blockquote(k)),
+                    None => DefaultStyleSheet.blockquote(),
+                };
+                blockquote_styles.push(style);
+                transformed_events.push(Event::Start(Tag::BlockQuote(kind)));
+            }
+            Event::End(TagEnd::BlockQuote(kind)) => {
+                blockquote_styles.pop();
+                transformed_events.push(Event::End(TagEnd::BlockQuote(kind)));
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let mut content = String::new();
+                for inner in parser.by_ref() {
+                    match inner {
+                        Event::End(TagEnd::CodeBlock) => break,
+                        Event::Text(chunk) => content.push_str(&chunk),
+                        _ => {}
+                    }
+                }
+                let info_trimmed = info.trim().to_string();
+                let lang_token = extract_fence_lang_token(&info_trimmed);
+                let idx = blocks.len();
+                blocks.push(FencedCodeBlock {
+                    info: info_trimmed,
+                    lang_token,
+                    content,
+                    quote_style: blockquote_styles.last().copied(),
+                });
+                transformed_events.push(Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
+                    CowStr::Borrowed(""),
+                ))));
+                transformed_events.push(Event::Text(CowStr::Boxed(
+                    fence_sentinel(idx).into_boxed_str(),
+                )));
+                transformed_events.push(Event::End(TagEnd::CodeBlock));
+            }
+            other => transformed_events.push(other),
+        }
+    }
+
+    let table_w = u16::try_from(width.max(10)).unwrap_or(u16::MAX);
+    let opts = MarkdownOptions::new(LoreMarkdownStyleSheet).table_width(table_w);
+    let text = opts.render_events(transformed_events);
+
+    let fence_style = Style::default().fg(Color::DarkGray);
+    let lang_style = Style::default().fg(Color::Cyan);
+    let mut lines = Vec::new();
+
+    for line in text.lines {
+        if let Some(block_idx) = line
+            .spans
+            .last()
+            .and_then(|s| parse_fence_sentinel(&s.content))
+            && let Some(block) = blocks.get(block_idx)
+        {
+            let raw_prefixes = &line.spans[..line.spans.len() - 1];
+            let prefix_spans: Vec<Span<'static>> = raw_prefixes
+                .iter()
+                .map(|s| {
+                    if s.content.as_ref() == ">"
+                        && let Some(qs) = block.quote_style
+                    {
+                        Span::styled(s.content.clone().into_owned(), qs)
+                    } else {
+                        Span::raw(s.content.clone().into_owned())
+                    }
+                })
+                .collect();
+            let quote_only_prefixes: Vec<Span<'static>> = prefix_spans
+                .iter()
+                .rposition(|s| s.content.as_ref() == ">")
+                .map_or_else(Vec::new, |last_q| prefix_spans[..=last_q].to_vec());
+
+            let mut open_spans = prefix_spans.clone();
+            open_spans.push(Span::styled("```", fence_style));
+            if !block.info.is_empty() {
+                open_spans.push(Span::styled(block.info.clone(), lang_style));
+            }
+            lines.extend(wrap_styled_line(Line::from(open_spans), width));
+
+            if !block.content.is_empty() {
+                let code_lines: Vec<Vec<Span<'static>>> = match &block.lang_token {
+                    Some(token) => match snippets.as_deref_mut() {
+                        Some(store) => store.resolve_lines_for_hint(
+                            SyntaxHint::Token(token.clone()),
+                            &block.content,
+                        ),
+                        None => highlight_code_lines_for_hint(
+                            &SyntaxHint::Token(token.clone()),
+                            &block.content,
+                        ),
+                    },
+                    None => block
+                        .content
+                        .lines()
+                        .map(|l| vec![Span::raw(l.to_string())])
+                        .collect(),
+                };
+
+                for row_spans in code_lines {
+                    if row_spans.iter().all(|s| s.content.is_empty()) {
+                        lines.push(Line::from(quote_only_prefixes.clone()));
+                    } else {
+                        let mut code_spans =
+                            Vec::with_capacity(prefix_spans.len() + row_spans.len());
+                        code_spans.extend(prefix_spans.iter().cloned());
+                        code_spans.extend(row_spans);
+                        lines.extend(wrap_styled_line(Line::from(code_spans), width));
+                    }
+                }
+            }
+
+            let mut close_spans = prefix_spans;
+            close_spans.push(Span::styled("```", fence_style));
+            lines.extend(wrap_styled_line(Line::from(close_spans), width));
+        } else {
+            let owned = owned_line(line);
+            lines.extend(wrap_styled_line(owned, width));
+        }
+    }
+
     lines
 }
 
@@ -720,7 +969,7 @@ fn push_body_with_refs(
                     if seg_idx > 0 && !lines.last().is_some_and(|l| l.width() == 0) {
                         lines.push(Line::raw(String::new()));
                     }
-                    lines.extend(render_markdown_lines(&md, width));
+                    lines.extend(render_markdown_lines(&md, width, snippets.as_deref_mut()));
                 }
             }
             BodySegment::CodeRef(code_ref) => {
@@ -872,12 +1121,55 @@ fn build_rendered_thread_with_snippets(
     RenderedThread { lines, ref_spans }
 }
 
+fn hash_code_ref(r: &CodeRef, hasher: &mut DefaultHasher) {
+    r.id.hash(hasher);
+    r.ref_key.hash(hasher);
+    r.commit_sha.hash(hasher);
+    r.path.hash(hasher);
+    r.start_line.hash(hasher);
+    r.end_line.hash(hasher);
+    r.highlight_line.hash(hasher);
+    r.content.hash(hasher);
+}
+
+fn thread_content_hash(detail: &ThreadDetail) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    detail.item.body.hash(&mut hasher);
+    detail.code_refs.len().hash(&mut hasher);
+    for r in &detail.code_refs {
+        hash_code_ref(r, &mut hasher);
+    }
+    detail.comments.len().hash(&mut hasher);
+    for c in &detail.comments {
+        c.comment.id.hash(&mut hasher);
+        c.comment.author.hash(&mut hasher);
+        c.comment.body.hash(&mut hasher);
+        c.comment.created_at.hash(&mut hasher);
+        c.comment.updated_at.hash(&mut hasher);
+        c.code_refs.len().hash(&mut hasher);
+        for r in &c.code_refs {
+            hash_code_ref(r, &mut hasher);
+        }
+    }
+    detail.commit_links.len().hash(&mut hasher);
+    for link in &detail.commit_links {
+        link.id.hash(&mut hasher);
+        link.commit_sha.hash(&mut hasher);
+        link.author.hash(&mut hasher);
+        link.summary.hash(&mut hasher);
+        link.action.as_str().hash(&mut hasher);
+        link.created_at.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheKey {
     item_id: i64,
     updated_at: String,
     comment_count: usize,
     commit_link_count: usize,
+    content_hash: u64,
     focused_ref: Option<usize>,
     stale_rev: u64,
     highlight_rev: u64,
@@ -927,6 +1219,7 @@ impl ThreadRenderCache {
             updated_at: detail.item.updated_at.clone(),
             comment_count: detail.comments.len(),
             commit_link_count: detail.commit_links.len(),
+            content_hash: thread_content_hash(detail),
             focused_ref,
             stale_rev,
             highlight_rev: self.snippets.rev,
@@ -959,6 +1252,7 @@ impl ThreadRenderCache {
             updated_at: detail.item.updated_at.clone(),
             comment_count: detail.comments.len(),
             commit_link_count: detail.commit_links.len(),
+            content_hash: thread_content_hash(detail),
             focused_ref: None,
             stale_rev,
             highlight_rev: self.snippets.rev,
@@ -1304,7 +1598,7 @@ Outro";
         let key = HighlightKey::new("src/x.rs", "fn x() {}");
         worker.send(HighlightRequest::Highlight {
             key: key.clone(),
-            path: "src/x.rs".to_string(),
+            hint: SyntaxHint::Path("src/x.rs".to_string()),
             content: "fn x() {}".to_string(),
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1319,5 +1613,406 @@ Outro";
         }
         assert!(received, "expected worker response");
         worker.shutdown_and_join();
+    }
+
+    #[test]
+    fn render_cache_invalidates_on_comment_and_body_edits_with_same_timestamp() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut detail = ThreadDetail {
+            item: Item {
+                id: 7,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Cache key test".into(),
+                body: "Initial body v1".into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:30:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![CommentDetail {
+                comment: Comment {
+                    id: 1,
+                    item_id: 7,
+                    author: "bob".into(),
+                    body: "Initial reply v1".into(),
+                    created_at: "2026-12-25T10:30:00Z".into(),
+                    updated_at: "2026-12-25T10:30:00Z".into(),
+                },
+                code_refs: vec![],
+            }],
+            commit_links: vec![],
+        };
+
+        let mut cache = ThreadRenderCache::default();
+        let badges = HashMap::new();
+
+        let render_text = |lines: &[Line<'static>]| {
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let t1 = render_text(
+            &cache
+                .get_or_render_thread(&detail, 72, None, &badges, 0, now)
+                .lines,
+        );
+        let p1 = render_text(
+            &cache
+                .get_or_render_preview(&detail, 72, &badges, 0, now)
+                .lines,
+        );
+        assert!(t1.contains("Initial body v1"));
+        assert!(t1.contains("Initial reply v1"));
+        assert!(p1.contains("Initial body v1"));
+        assert!(p1.contains("Initial reply v1"));
+
+        // Mutate comment body while keeping item.updated_at and comments.len() identical.
+        detail.comments[0].comment.body = "Edited reply v2".into();
+        let t2 = render_text(
+            &cache
+                .get_or_render_thread(&detail, 72, None, &badges, 0, now)
+                .lines,
+        );
+        let p2 = render_text(
+            &cache
+                .get_or_render_preview(&detail, 72, &badges, 0, now)
+                .lines,
+        );
+        assert!(t2.contains("Edited reply v2"));
+        assert!(!t2.contains("Initial reply v1"));
+        assert!(p2.contains("Edited reply v2"));
+        assert!(!p2.contains("Initial reply v1"));
+
+        // Mutate item body while keeping item.updated_at and comments.len() identical.
+        detail.item.body = "Edited body v2".into();
+        let t3 = render_text(
+            &cache
+                .get_or_render_thread(&detail, 72, None, &badges, 0, now)
+                .lines,
+        );
+        let p3 = render_text(
+            &cache
+                .get_or_render_preview(&detail, 72, &badges, 0, now)
+                .lines,
+        );
+        assert!(t3.contains("Edited body v2"));
+        assert!(!t3.contains("Initial body v1"));
+        assert!(p3.contains("Edited body v2"));
+        assert!(!p3.contains("Initial body v1"));
+    }
+
+    fn has_rgb_fg(line: &Line<'_>) -> bool {
+        line.spans
+            .iter()
+            .any(|s| matches!(s.style.fg, Some(Color::Rgb(_, _, _))))
+    }
+
+    #[test]
+    fn fenced_code_blocks_highlight_common_languages_with_muted_fences() {
+        let cases = [
+            ("rust", "pub fn retry(attempt: u32) -> bool { attempt < 6 }"),
+            ("sql", "SELECT repo, count(*) FROM items GROUP BY repo;"),
+            ("diff", "- const OLD: u64 = 1;\n+ const NEW: u64 = 2;"),
+            ("yaml", "title: example\nkind: issue"),
+        ];
+
+        for (lang, code) in cases {
+            let md = format!("Intro\n\n```{lang}\n{code}\n```\n\nAfter");
+            let lines = render_markdown_lines(&md, 80, None);
+
+            let open_line = lines
+                .iter()
+                .find(|l| l.to_string() == format!("```{lang}"))
+                .unwrap_or_else(|| panic!("opening fence missing for {lang}: {lines:?}"));
+            assert_eq!(open_line.spans[0].content, "```");
+            assert_eq!(open_line.spans[0].style.fg, Some(Color::DarkGray));
+            assert_eq!(open_line.spans[1].content, lang);
+            assert_eq!(open_line.spans[1].style.fg, Some(Color::Cyan));
+
+            let close_line = lines
+                .iter()
+                .find(|l| l.to_string() == "```")
+                .unwrap_or_else(|| panic!("closing fence missing for {lang}: {lines:?}"));
+            assert_eq!(close_line.spans[0].style.fg, Some(Color::DarkGray));
+
+            let first_code_text = code.lines().next().unwrap();
+            let code_line = lines
+                .iter()
+                .find(|l| l.to_string() == first_code_text)
+                .unwrap_or_else(|| panic!("code line missing for {lang}: {lines:?}"));
+            assert!(
+                has_rgb_fg(code_line),
+                "expected RGB syntax highlighting for {lang}: {code_line:?}"
+            );
+            assert!(
+                code_line
+                    .spans
+                    .iter()
+                    .all(|s| s.style.bg != Some(Color::Black)),
+                "did not expect Color::Black background on {lang} code line: {code_line:?}"
+            );
+
+            let after_line = lines
+                .iter()
+                .find(|l| l.to_string() == "After")
+                .expect("trailing paragraph missing");
+            assert!(
+                after_line
+                    .spans
+                    .iter()
+                    .all(|s| s.style.bg != Some(Color::Black)),
+                "on_black() leaked onto trailing paragraph for {lang}: {after_line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fenced_code_info_attributes_and_tilde_fences_highlight() {
+        let md = "\
+```rust,no_run
+fn a() {}
+```
+
+```Rust title=\"demo.rs\"
+fn b() {}
+```
+
+```.rs
+fn c() {}
+```
+
+~~~rust
+fn d() {}
+~~~";
+        let lines = render_markdown_lines(md, 80, None);
+        for snippet in ["fn a() {}", "fn b() {}", "fn c() {}", "fn d() {}"] {
+            let line = lines
+                .iter()
+                .find(|l| l.to_string() == snippet)
+                .unwrap_or_else(|| panic!("missing line {snippet}"));
+            assert!(
+                has_rgb_fg(line),
+                "expected syntax highlighting for {snippet}: {line:?}"
+            );
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.to_string() == "```Rust title=\"demo.rs\"")
+        );
+        assert!(lines.iter().any(|l| l.to_string() == "```rust,no_run"));
+    }
+
+    #[test]
+    fn unlabeled_plain_unknown_and_empty_fences_behave_cleanly() {
+        let mut store = SnippetHighlightStore::default();
+
+        let md_plain = "\
+```
+plain unlabeled
+```
+
+```text
+explicit plain text
+```
+
+```rust
+```";
+        let lines = render_markdown_lines(md_plain, 80, Some(&mut store));
+        assert_eq!(
+            store.cache.len(),
+            0,
+            "unlabeled, plain-text, and empty fenced blocks must not enter highlight cache"
+        );
+        assert!(lines.iter().any(|l| l.to_string() == "plain unlabeled"));
+        assert!(lines.iter().any(|l| l.to_string() == "explicit plain text"));
+        assert!(lines.iter().any(|l| l.to_string() == "```rust"));
+
+        let md_unknown = "```notalang\nhello world\n```";
+        let unknown_lines = render_markdown_lines(md_unknown, 80, Some(&mut store));
+        let hello_line = unknown_lines
+            .iter()
+            .find(|l| l.to_string() == "hello world")
+            .expect("unknown lang line present");
+        assert!(
+            hello_line
+                .spans
+                .iter()
+                .all(|s| s.style.bg != Some(Color::Black))
+        );
+    }
+
+    #[test]
+    fn fenced_code_preserves_multiline_syntax_state_across_blank_lines() {
+        let md = "```rust\n/* first\n\nlast */\n```";
+        let lines = render_markdown_lines(md, 80, None);
+        let first = lines
+            .iter()
+            .find(|l| l.to_string() == "/* first")
+            .expect("first comment line");
+        let last = lines
+            .iter()
+            .find(|l| l.to_string() == "last */")
+            .expect("last comment line");
+        let first_fg = first.spans[0].style.fg;
+        let last_fg = last.spans[0].style.fg;
+        assert!(matches!(first_fg, Some(Color::Rgb(_, _, _))));
+        assert_eq!(
+            first_fg, last_fg,
+            "expected comment color to persist across blank line: first={first:?} last={last:?}"
+        );
+    }
+
+    #[test]
+    fn fenced_code_inside_blockquote_ordered_list_and_ref_links() {
+        let quote_md = "> ```rust\n> let x = 1;\n> ```";
+        let quote_lines = render_markdown_lines(quote_md, 80, None);
+        assert_eq!(quote_lines.len(), 3, "{quote_lines:?}");
+        for line in &quote_lines {
+            assert_eq!(line.spans[0].content, ">");
+            assert_eq!(line.spans[0].style.fg, Some(Color::Green));
+        }
+        assert!(has_rgb_fg(&quote_lines[1]));
+
+        let list_md = "1. First\n\n   ```rust\n   let y = 2;\n   ```\n\n2. Second";
+        let list_lines = render_markdown_lines(list_md, 80, None);
+        let code_line = list_lines
+            .iter()
+            .find(|l| l.to_string().contains("let y = 2;"))
+            .expect("list code line");
+        assert!(code_line.to_string().starts_with("   let y = 2;"));
+        assert!(has_rgb_fg(code_line));
+        assert!(
+            list_lines.iter().any(|l| l.to_string() == "2. Second"),
+            "ordered list numbering must stay at 2.: {list_lines:?}"
+        );
+
+        let ref_link_md = "Read [guide][docs].\n\n```rust\nlet z = 3;\n```\n\n[docs]: /guide";
+        let ref_lines = render_markdown_lines(ref_link_md, 80, None);
+        assert!(
+            ref_lines
+                .iter()
+                .any(|l| l.to_string().contains("guide (/guide)")),
+            "reference link after fenced code block must still resolve: {ref_lines:?}"
+        );
+    }
+
+    #[test]
+    fn ref_directive_inside_fenced_block_stays_literal() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let detail = ThreadDetail {
+            item: Item {
+                id: 55,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Literal fenced ref".into(),
+                body: "Example:\n\n```markdown\n@ref src/main.rs:11\n```\n\nReal:\n\n@ref src/main.rs:11".into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T11:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![sample_ref("src/main.rs:11", "src/main.rs", Some(11))],
+            comments: vec![],
+            commit_links: vec![],
+        };
+
+        let rendered = build_rendered_thread(&detail, 80, None, &HashMap::new(), now);
+        assert_eq!(rendered.ref_spans.len(), 1);
+        let text = rendered
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("@ref src/main.rs:11"));
+        assert!(text.contains("```markdown"));
+    }
+
+    #[test]
+    fn async_highlight_upgrades_fenced_markdown_code_blocks_and_deduplicates() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let detail = ThreadDetail {
+            item: Item {
+                id: 101,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Async fenced code".into(),
+                body: "```rust\npub fn compute(x: u32) -> u32 {\n    x + 1\n}\n```".into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T11:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![],
+        };
+
+        let mut cache = ThreadRenderCache::with_background_highlighter();
+        let initial_len = {
+            let rendered = cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
+            let fn_line = rendered
+                .lines
+                .iter()
+                .find(|l| l.to_string().contains("pub fn compute"))
+                .expect("initial plain code line present");
+            assert!(
+                !has_rgb_fg(fn_line),
+                "expected plain immediate render before worker completes: {fn_line:?}"
+            );
+            rendered.lines.len()
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut upgraded = false;
+        while std::time::Instant::now() < deadline {
+            if cache.poll_highlights() {
+                upgraded = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(upgraded, "expected background highlight worker to finish");
+
+        let rendered = cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
+        assert_eq!(rendered.lines.len(), initial_len);
+        let fn_line = rendered
+            .lines
+            .iter()
+            .find(|l| l.to_string().contains("pub fn compute"))
+            .expect("upgraded code line present");
+        assert!(
+            has_rgb_fg(fn_line),
+            "expected syntect RGB styles after upgrade: {fn_line:?}"
+        );
+
+        // Width/focus/preview re-renders reuse the single cached entry.
+        cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, now);
+        cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, now);
+        assert_eq!(cache.snippets.cache.len(), 1);
     }
 }

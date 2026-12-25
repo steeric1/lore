@@ -1674,9 +1674,10 @@ async function runIngestHookFlow(opts: {
 }): Promise<void> {
   const bareRepoPath = path.join(BARE_DIR, `${opts.primaryRepoName}.git`);
   await $`git init --bare ${bareRepoPath}`.quiet();
+  await $`git --git-dir=${bareRepoPath} config receive.shallowUpdate true`.quiet();
   await $`git -C ${opts.primaryRepoDir} push ${bareRepoPath} ${`HEAD:refs/heads/${opts.branch}`}`.quiet();
   await $`git --git-dir=${bareRepoPath} symbolic-ref HEAD ${`refs/heads/${opts.branch}`}`.quiet();
-  await $`git clone -b ${opts.branch} ${bareRepoPath} ${PUSH_WORKTREE_DIR}`.quiet();
+  await $`git -c clone.rejectShallow=false clone -b ${opts.branch} ${bareRepoPath} ${PUSH_WORKTREE_DIR}`.quiet();
 
   const oldRev = await gitText(PUSH_WORKTREE_DIR, ["rev-parse", "HEAD"]);
   const traceFile = path.join(PUSH_WORKTREE_DIR, ".lore-sandbox-hook-trace.log");

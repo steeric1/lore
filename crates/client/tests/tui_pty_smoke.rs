@@ -209,3 +209,55 @@ EOF\n"
     assert_eq!(status.code(), Some(0));
     Ok(())
 }
+
+#[test]
+fn tui_wide_preview_updates_after_reply_and_return() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    env.lore_cmd()
+        .args(["new", "-t", "alpha", "Older issue"])
+        .assert()
+        .success();
+    env.lore_cmd()
+        .args(["new", "-t", "beta", "Latest preview issue"])
+        .assert()
+        .success();
+
+    let fake_editor = env.write_executable_script(
+        "fake-editor-preview-reply.sh",
+        "#!/bin/sh\n\
+         printf '\\nPTY_PREVIEW_REPLY_731\\n' >> \"$1\"\n",
+    );
+
+    let mut t = spawn_lore_pty(&env, 130, 30, Some(&fake_editor))?;
+
+    // Wait for wide split-pane preview showing the selected (latest) issue #2.
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions")
+            && s.contains("Preview #2")
+            && s.contains("Latest preview issue")
+    })?;
+
+    // Open thread #2, reply via `$EDITOR`, confirm reply appears in Thread View.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("r:reply") && s.contains("Latest preview issue"))?;
+
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| s.contains("PTY_PREVIEW_REPLY_731"))?;
+
+    // Return to dual-pane List View and verify the reply is immediately visible in Preview #2
+    // without moving selection.
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions")
+            && s.contains("Preview #2")
+            && s.contains("PTY_PREVIEW_REPLY_731")
+    })?;
+
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
