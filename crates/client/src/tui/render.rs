@@ -870,32 +870,36 @@ fn draw_input_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.set_cursor_position(Position::new(cx, area.y));
 }
 
-fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
+fn thread_has_code_refs(detail: &ThreadDetail) -> bool {
+    !detail.code_refs.is_empty() || detail.comments.iter().any(|c| !c.code_refs.is_empty())
+}
+
+fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.show_help {
-        return &[("?/Esc", "close")];
+        return vec![("?/Esc", "close")];
     }
     if app.draft_recovery.is_some() {
-        return &[("Enter/e", "reopen"), ("Esc/q", "dismiss")];
+        return vec![("Enter/e", "reopen"), ("Esc/q", "dismiss")];
     }
     if app.edit_picker.is_some() {
-        return &[("j/k", "select"), ("Enter", "open"), ("Esc", "cancel")];
+        return vec![("j/k", "select"), ("Enter", "open"), ("Esc", "cancel")];
     }
     match &app.input {
         InputMode::Search { .. } => {
-            return &[("Enter", "search"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
+            return vec![("Enter", "search"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
         }
         InputMode::ThreadSearch { .. } => {
-            return &[("Enter", "find"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
+            return vec![("Enter", "find"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
         }
         InputMode::TagFilter { .. } => {
-            return &[
+            return vec![
                 ("Enter", "apply tag"),
                 ("Esc", "cancel"),
                 ("Ctrl+u", "clear"),
             ];
         }
         InputMode::EditTags { .. } => {
-            return &[
+            return vec![
                 ("Enter", "save tags"),
                 ("Esc", "cancel"),
                 ("Ctrl+u", "clear"),
@@ -910,33 +914,33 @@ fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
     let has_thread_search = app.active_thread_search().is_some();
     if matches!(app.connection, ConnectionState::Disconnected { .. }) {
         return match app.view {
-            crate::tui::state::View::List if app.filter.search.is_some() => &[
+            crate::tui::state::View::List if app.filter.search.is_some() => vec![
                 ("R", "reconnect"),
                 ("j/k", "nav"),
                 ("?", "help"),
                 ("q/Esc", "clear search"),
             ],
-            crate::tui::state::View::List => &[
+            crate::tui::state::View::List => vec![
                 ("R", "reconnect"),
                 ("j/k", "nav"),
                 ("?", "help"),
                 ("q", "quit"),
             ],
-            crate::tui::state::View::Thread if has_local_thread_search => &[
+            crate::tui::state::View::Thread if has_local_thread_search => vec![
                 ("R", "reconnect"),
                 ("j/k", "scroll"),
                 ("n/N", "match"),
                 ("?", "help"),
                 ("q/Esc", "clear find"),
             ],
-            crate::tui::state::View::Thread if has_thread_search => &[
+            crate::tui::state::View::Thread if has_thread_search => vec![
                 ("R", "reconnect"),
                 ("j/k", "scroll"),
                 ("n/N", "match"),
                 ("?", "help"),
                 ("q", "back"),
             ],
-            crate::tui::state::View::Thread => &[
+            crate::tui::state::View::Thread => vec![
                 ("R", "reconnect"),
                 ("j/k", "scroll"),
                 ("?", "help"),
@@ -945,81 +949,71 @@ fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
         };
     }
     match app.view {
-        crate::tui::state::View::List if app.filter.search.is_some() => &[
-            ("j/k", "nav"),
-            ("Enter", "open"),
-            ("n", "new"),
-            ("/", "search"),
-            ("a", "repo"),
-            ("Tab", "kind"),
-            ("s", "status"),
-            ("t", "tag"),
-            ("p", "pin"),
-            ("R", "refresh"),
-            ("?", "help"),
-            ("q/Esc", "clear search"),
-        ],
-        crate::tui::state::View::List => &[
-            ("j/k", "nav"),
-            ("Enter", "open"),
-            ("n", "new"),
-            ("/", "search"),
-            ("a", "repo"),
-            ("Tab", "kind"),
-            ("s", "status"),
-            ("t", "tag"),
-            ("p", "pin"),
-            ("R", "refresh"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        crate::tui::state::View::Thread if has_local_thread_search => &[
-            ("j/k", "scroll"),
-            ("/", "find"),
-            ("n/N", "match"),
-            ("r", "reply"),
-            ("e", "edit"),
-            ("x", "close/reopen"),
-            ("p", "pin"),
-            ("t", "tags"),
-            ("y", "copy"),
-            ("[/]", "refs"),
-            ("o", "open"),
-            ("R", "refresh"),
-            ("?", "help"),
-            ("q/Esc", "clear find"),
-        ],
-        crate::tui::state::View::Thread if has_thread_search => &[
-            ("j/k", "scroll"),
-            ("/", "find"),
-            ("n/N", "match"),
-            ("r", "reply"),
-            ("e", "edit"),
-            ("x", "close/reopen"),
-            ("p", "pin"),
-            ("t", "tags"),
-            ("y", "copy"),
-            ("[/]", "refs"),
-            ("o", "open"),
-            ("R", "refresh"),
-            ("?", "help"),
-            ("q", "back"),
-        ],
-        crate::tui::state::View::Thread => &[
-            ("j/k", "scroll"),
-            ("/", "find"),
-            ("r", "reply"),
-            ("e", "edit"),
-            ("x", "close/reopen"),
-            ("p", "pin"),
-            ("t", "tags"),
-            ("y", "copy"),
-            ("[/]", "refs"),
-            ("o", "open"),
-            ("R", "refresh"),
-            ("?", "help"),
-            ("q", "back"),
-        ],
+        crate::tui::state::View::List => {
+            let pin_label = if app.selected_item().is_some_and(|item| item.pinned) {
+                "unpin"
+            } else {
+                "pin"
+            };
+            let exit_hint = if app.filter.search.is_some() {
+                ("q/Esc", "clear search")
+            } else {
+                ("q", "quit")
+            };
+            vec![
+                ("j/k", "nav"),
+                ("Enter", "open"),
+                ("n", "new"),
+                ("/", "search"),
+                ("a", "repo"),
+                ("Tab", "kind"),
+                ("s", "status"),
+                ("t", "tag"),
+                ("p", pin_label),
+                ("R", "refresh"),
+                ("?", "help"),
+                exit_hint,
+            ]
+        }
+        crate::tui::state::View::Thread => {
+            let detail = app.thread.as_ref().and_then(|t| t.detail.as_ref());
+            let status_label = match detail.map(|d| d.item.status) {
+                Some(ItemStatus::Open) => "close",
+                Some(ItemStatus::Closed) => "reopen",
+                None => "close/reopen",
+            };
+            let pin_label = if detail.is_some_and(|d| d.item.pinned) {
+                "unpin"
+            } else {
+                "pin"
+            };
+            let has_code_refs = detail.is_some_and(thread_has_code_refs);
+
+            let mut hints = vec![("j/k", "scroll"), ("/", "find")];
+            if has_thread_search {
+                hints.push(("n/N", "match"));
+            }
+            hints.extend([
+                ("r", "reply"),
+                ("e", "edit"),
+                ("x", status_label),
+                ("p", pin_label),
+                ("t", "tags"),
+                ("y", "copy"),
+            ]);
+            if has_code_refs {
+                hints.push(("[/]", "refs"));
+                hints.push(("o", "open ref"));
+            }
+            hints.push(("R", "refresh"));
+            hints.push(("?", "help"));
+            hints.push(if has_local_thread_search {
+                ("q/Esc", "clear find")
+            } else {
+                ("q", "back")
+            });
+            hints
+        }
     }
 }
 
@@ -1101,7 +1095,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
-        build_footer_hints_line(footer_hints(app), area.width, bar_bg)
+        build_footer_hints_line(&footer_hints(app), area.width, bar_bg)
     };
 
     frame.render_widget(
@@ -1411,5 +1405,162 @@ mod tests {
             .find(|s| s.content.contains("created"))
             .expect("created span");
         assert_eq!(span.style, Style::default().fg(Color::DarkGray));
+    }
+
+    fn connected_app(initial_item_id: Option<i64>) -> App {
+        let mut app = App::new(None, initial_item_id);
+        app.connection = ConnectionState::Connected {
+            user: "alice".to_string(),
+            server_version: 1,
+        };
+        app
+    }
+
+    fn summary(id: i64, pinned: bool) -> ItemSummary {
+        ItemSummary {
+            id,
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            status: ItemStatus::Open,
+            pinned,
+            title: format!("Item {id}"),
+            author: "alice".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec![],
+            comment_count: 0,
+            created_at: "2026-12-25T10:00:00Z".to_string(),
+            updated_at: "2026-12-25T10:00:00Z".to_string(),
+        }
+    }
+
+    fn sample_code_ref(id: i64, comment_id: Option<i64>) -> lore_protocol::CodeRef {
+        lore_protocol::CodeRef {
+            id,
+            item_id: 42,
+            comment_id,
+            ref_key: "src/lib.rs:1".to_string(),
+            commit_sha: "9f4a21c01234567890abcdef".to_string(),
+            path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 1,
+            highlight_line: Some(1),
+            content: "fn main() {}".to_string(),
+        }
+    }
+
+    #[test]
+    fn footer_hints_list_view_dynamic_pin_and_search() {
+        let mut app = connected_app(None);
+        // Empty list falls back to p:pin.
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("p", "pin")));
+        assert!(!hints.contains(&("p", "unpin")));
+        assert!(hints.contains(&("q", "quit")));
+
+        // Pinned highlighted item shows p:unpin.
+        app.items = vec![summary(1, true), summary(2, false)];
+        app.selected_idx = Some(0);
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("p", "unpin")));
+        assert!(!hints.contains(&("p", "pin")));
+
+        // Unpinned highlighted item shows p:pin; active search keeps dynamic p and switches exit hint.
+        app.selected_idx = Some(1);
+        app.filter.search = Some("backoff".to_string());
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("p", "pin")));
+        assert!(!hints.contains(&("p", "unpin")));
+        assert!(hints.contains(&("q/Esc", "clear search")));
+
+        // Pinned item with active search shows both p:unpin and q/Esc:clear search.
+        app.selected_idx = Some(0);
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("p", "unpin")));
+        assert!(hints.contains(&("q/Esc", "clear search")));
+    }
+
+    #[test]
+    fn footer_hints_thread_view_dynamic_status_pin_refs_and_search() {
+        use crate::tui::state::ThreadState;
+        use lore_protocol::{Comment, CommentDetail};
+
+        let mut app = connected_app(Some(42));
+
+        // While loading (detail: None), fall back to close/reopen + pin and omit ref hints.
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("x", "close/reopen")));
+        assert!(hints.contains(&("p", "pin")));
+        assert!(!hints.iter().any(|(k, _)| *k == "[/]" || *k == "o"));
+
+        // Open + pinned + body @ref -> close, unpin, [/]:refs, o:open ref.
+        let mut d = detail("2026-12-25T10:00:00Z", "2026-12-25T11:30:00Z");
+        d.item.status = ItemStatus::Open;
+        d.item.pinned = true;
+        d.code_refs = vec![sample_code_ref(1, None)];
+        app.thread = Some(ThreadState::from_loaded(d));
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("x", "close")));
+        assert!(hints.contains(&("p", "unpin")));
+        assert!(hints.contains(&("[/]", "refs")));
+        assert!(hints.contains(&("o", "open ref")));
+        assert!(!hints.contains(&("x", "close/reopen")));
+        assert!(!hints.contains(&("o", "open")));
+        assert!(hints.contains(&("q", "back")));
+
+        // Closed + unpinned + no @refs -> reopen, pin, no [/] or o.
+        let mut d = detail("2026-12-25T10:00:00Z", "2026-12-25T11:30:00Z");
+        d.item.status = ItemStatus::Closed;
+        d.item.pinned = false;
+        app.thread = Some(ThreadState::from_loaded(d));
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("x", "reopen")));
+        assert!(hints.contains(&("p", "pin")));
+        assert!(!hints.iter().any(|(k, _)| *k == "[/]" || *k == "o"));
+
+        // No body @ref, reply has @ref -> includes [/]:refs and o:open ref.
+        let mut d = detail("2026-12-25T10:00:00Z", "2026-12-25T11:30:00Z");
+        d.item.status = ItemStatus::Closed;
+        d.item.pinned = true;
+        d.comments.push(CommentDetail {
+            comment: Comment {
+                id: 10,
+                item_id: 42,
+                author: "bob".to_string(),
+                body: "@ref src/lib.rs:1".to_string(),
+                created_at: "2026-12-25T11:00:00Z".to_string(),
+                updated_at: "2026-12-25T11:00:00Z".to_string(),
+            },
+            code_refs: vec![sample_code_ref(2, Some(10))],
+        });
+        app.thread = Some(ThreadState::from_loaded(d));
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("x", "reopen")));
+        assert!(hints.contains(&("p", "unpin")));
+        assert!(hints.contains(&("[/]", "refs")));
+        assert!(hints.contains(&("o", "open ref")));
+
+        // Local thread search preserves match/clear hints alongside dynamic labels.
+        app.thread.as_mut().unwrap().search_override =
+            ThreadSearchOverride::Local("fn".to_string());
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("n/N", "match")));
+        assert!(hints.contains(&("x", "reopen")));
+        assert!(hints.contains(&("p", "unpin")));
+        assert!(hints.contains(&("[/]", "refs")));
+        assert!(hints.contains(&("o", "open ref")));
+        assert!(hints.contains(&("q/Esc", "clear find")));
+
+        // Inherited thread search keeps n/N:match and uses q:back.
+        app.thread.as_mut().unwrap().search_override = ThreadSearchOverride::Inherit;
+        app.filter.search = Some("fn".to_string());
+        let hints = footer_hints(&app);
+        assert!(hints.contains(&("n/N", "match")));
+        assert!(hints.contains(&("x", "reopen")));
+        assert!(hints.contains(&("p", "unpin")));
+        assert!(hints.contains(&("[/]", "refs")));
+        assert!(hints.contains(&("o", "open ref")));
+        assert!(hints.contains(&("q", "back")));
+        assert!(!hints.contains(&("q/Esc", "clear find")));
     }
 }

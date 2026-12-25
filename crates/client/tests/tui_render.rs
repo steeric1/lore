@@ -2292,3 +2292,164 @@ fn footer_notices_expire_and_refresh_shows_outcome() {
     let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
     assert!(row_text(&buf, 23).contains("j/k:nav"));
 }
+
+#[test]
+fn footer_dynamic_pin_status_and_conditional_ref_hints() {
+    let mut cache = ThreadRenderCache::default();
+
+    // 1. List View dynamic `p` label across 80 and 140 cols.
+    let mut list_app = App::new(Some(sample_git_ctx()), None);
+    let init_reqs = list_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = list_app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(), // #42 pinned, #17 unpinned
+    });
+    list_app.status = None;
+
+    for (w, h) in [(80, 24), (140, 36)] {
+        let buf = render_to_buffer(&mut list_app, &mut cache, w, h);
+        let footer = row_text(&buf, h - 1);
+        assert!(
+            footer.contains("p:unpin"),
+            "pinned item at {w}x{h} should show p:unpin: {footer:?}"
+        );
+        assert!(
+            !footer.contains("p:pin"),
+            "pinned item at {w}x{h} should not show p:pin: {footer:?}"
+        );
+        let p_col = u16::try_from(
+            footer[..footer.find("p:unpin").expect("p:unpin col")]
+                .chars()
+                .count(),
+        )
+        .unwrap();
+        let p_cell = &buf[(p_col, h - 1)];
+        assert_eq!(
+            p_cell.fg,
+            Color::Cyan,
+            "list {w} key p expected fg Cyan, got {:?}",
+            p_cell.fg
+        );
+        assert!(
+            p_cell.modifier.contains(Modifier::BOLD),
+            "list {w} key p expected bold, got {:?}",
+            p_cell.modifier
+        );
+        assert_substr_style(
+            &buf,
+            h - 1,
+            ":unpin",
+            Color::Gray,
+            false,
+            &format!("list {w} label :unpin"),
+        );
+    }
+
+    // Move selection to #17 (unpinned).
+    let _ = list_app.handle_key(key(KeyCode::Char('j')));
+    list_app.status = None;
+    for (w, h) in [(80, 24), (140, 36)] {
+        let buf = render_to_buffer(&mut list_app, &mut cache, w, h);
+        let footer = row_text(&buf, h - 1);
+        assert!(
+            footer.contains("p:pin"),
+            "unpinned item at {w}x{h} should show p:pin: {footer:?}"
+        );
+        assert!(
+            !footer.contains("p:unpin"),
+            "unpinned item at {w}x{h} should not show p:unpin: {footer:?}"
+        );
+    }
+
+    // 2. Thread View dynamic `x`, `p`, and conditional `@ref` hints.
+    let mut thread_app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: sample_thread_detail(), // open, pinned, body @ref
+    });
+    thread_app.status = None;
+
+    let buf = render_to_buffer(&mut thread_app, &mut cache, 140, 36);
+    let footer = row_text(&buf, 35);
+    assert!(footer.contains("x:close"), "footer={footer:?}");
+    assert!(footer.contains("p:unpin"), "footer={footer:?}");
+    assert!(footer.contains("[/]:refs"), "footer={footer:?}");
+    assert!(footer.contains("o:open ref"), "footer={footer:?}");
+    assert!(!footer.contains("close/reopen"), "footer={footer:?}");
+
+    // Mutate to closed + unpinned via ItemMutated, clear transient status notice.
+    let mut mutated = sample_thread_detail();
+    mutated.item.status = ItemStatus::Closed;
+    mutated.item.pinned = false;
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemMutated {
+        seq: 2,
+        action: MutationKind::Status(ItemStatus::Closed),
+        detail: mutated,
+    });
+    thread_app.status = None;
+
+    let buf = render_to_buffer(&mut thread_app, &mut cache, 140, 36);
+    let footer = row_text(&buf, 35);
+    assert!(footer.contains("x:reopen"), "footer={footer:?}");
+    assert!(footer.contains("p:pin"), "footer={footer:?}");
+    assert!(!footer.contains("x:close"), "footer={footer:?}");
+    assert!(!footer.contains("p:unpin"), "footer={footer:?}");
+
+    // Thread with no @refs on item or comments omits [/]:refs and o:open ref.
+    let mut no_refs = sample_thread_detail();
+    no_refs.item.body = "Plain discussion without code refs.".to_string();
+    no_refs.code_refs.clear();
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 3,
+        target: LoadTarget::ThreadView,
+        detail: no_refs,
+    });
+    thread_app.status = None;
+
+    let buf = render_to_buffer(&mut thread_app, &mut cache, 140, 36);
+    let footer = row_text(&buf, 35);
+    assert!(!footer.contains("[/]:refs"), "footer={footer:?}");
+    assert!(!footer.contains("o:open ref"), "footer={footer:?}");
+    assert!(!footer.contains("o:open"), "footer={footer:?}");
+
+    // Thread with empty item code_refs and a reply @ref renders [/]:refs and o:open ref.
+    let mut reply_ref = sample_thread_detail();
+    reply_ref.item.body = "No body refs here.".to_string();
+    reply_ref.code_refs.clear();
+    reply_ref.comments[0].comment.body = "See reply ref:\n\n@ref src/sync.rs:11".to_string();
+    reply_ref.comments[0].code_refs = vec![CodeRef {
+        id: 2,
+        item_id: 42,
+        comment_id: Some(10),
+        ref_key: "src/sync.rs:11".to_string(),
+        commit_sha: "9f4a21c01234567890abcdef".to_string(),
+        path: "src/sync.rs".to_string(),
+        start_line: 10,
+        end_line: 13,
+        highlight_line: Some(11),
+        content: "fn retry() {}".to_string(),
+    }];
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 4,
+        target: LoadTarget::ThreadView,
+        detail: reply_ref,
+    });
+    thread_app.status = None;
+
+    let buf = render_to_buffer(&mut thread_app, &mut cache, 140, 36);
+    let footer = row_text(&buf, 35);
+    assert!(footer.contains("[/]:refs"), "footer={footer:?}");
+    assert!(footer.contains("o:open ref"), "footer={footer:?}");
+}
