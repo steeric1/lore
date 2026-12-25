@@ -18,7 +18,8 @@ use lore_protocol::{
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::style::Color;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier};
 use tempfile::TempDir;
 
 fn fixed_now() -> DateTime<Utc> {
@@ -746,4 +747,560 @@ fn worker_slice4_create_update_comments_and_staleness() {
     }
 
     worker.shutdown();
+}
+
+fn row_text(buf: &Buffer, y: u16) -> String {
+    let mut out = String::new();
+    for x in 0..buf.area.width {
+        out.push_str(buf[(x, y)].symbol());
+    }
+    out
+}
+
+fn row_slice(buf: &Buffer, y: u16, x_start: u16, x_end: u16) -> String {
+    let mut out = String::new();
+    for x in x_start..x_end {
+        out.push_str(buf[(x, y)].symbol());
+    }
+    out
+}
+
+fn assert_rounded_box_color(buf: &Buffer, rect: Rect, color: Color, label: &str) {
+    let left = rect.x;
+    let right = rect.x + rect.width - 1;
+    let top = rect.y;
+    let bottom = rect.y + rect.height - 1;
+    for (x, y, expected) in [
+        (left, top, "╭"),
+        (right, top, "╮"),
+        (left, bottom, "╰"),
+        (right, bottom, "╯"),
+    ] {
+        let cell = &buf[(x, y)];
+        assert_eq!(
+            cell.symbol(),
+            expected,
+            "{label}: corner ({x},{y}) expected {expected}, got {:?}",
+            cell.symbol()
+        );
+        assert_eq!(
+            cell.fg, color,
+            "{label}: corner ({x},{y}) expected fg {color:?}, got {:?}",
+            cell.fg
+        );
+    }
+}
+
+fn assert_substr_style(
+    buf: &Buffer,
+    y: u16,
+    needle: &str,
+    expected_fg: Color,
+    expected_bold: bool,
+    label: &str,
+) {
+    let line = row_text(buf, y);
+    let byte_idx = line
+        .find(needle)
+        .unwrap_or_else(|| panic!("{label}: '{needle}' not found in row {y}: {line:?}"));
+    let start_col = u16::try_from(line[..byte_idx].chars().count()).unwrap();
+    for (offset, ch) in needle.chars().enumerate() {
+        let cell = &buf[(start_col + u16::try_from(offset).unwrap(), y)];
+        assert_eq!(
+            cell.fg, expected_fg,
+            "{label}: char {ch:?} of {needle:?} expected fg {expected_fg:?}, got {:?}",
+            cell.fg
+        );
+        assert_eq!(
+            cell.modifier.contains(Modifier::BOLD),
+            expected_bold,
+            "{label}: char {ch:?} of {needle:?} expected bold={expected_bold}, got {:?}",
+            cell.modifier
+        );
+    }
+}
+
+fn find_divider_row(buf: &Buffer, area: Rect) -> Option<(u16, usize)> {
+    let x_start = area.x;
+    let x_end = area.x + area.width;
+    for y in area.y..area.y + area.height {
+        let slice = row_slice(buf, y, x_start, x_end);
+        let trimmed = slice.trim_end();
+        if trimmed.len() >= 20 && trimmed.chars().all(|c| c == '─') {
+            return Some((y, trimmed.chars().count()));
+        }
+    }
+    None
+}
+
+#[test]
+fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
+    use lore_client::tui::state::{DraftKind, EditPickerState, EditTarget, PendingDraft};
+
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+
+    let init_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+
+    // Narrow single-pane List View (80x24): focused rounded Cyan border.
+    let narrow_buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert_rounded_box_color(
+        &narrow_buf,
+        Rect::new(0, 1, 80, 22),
+        Color::Cyan,
+        "narrow list",
+    );
+    assert_substr_style(
+        &narrow_buf,
+        1,
+        "Issues & Discussions",
+        Color::Cyan,
+        true,
+        "narrow list title",
+    );
+
+    // Wide split-pane List View (140x36): List focused (Cyan), Preview muted (DarkGray).
+    let resize_reqs = app.on_resize(140);
+    let preview_seq = match resize_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            target: LoadTarget::PreviewPane,
+            ..
+        } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: sample_thread_detail(),
+    });
+    let wide_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    let [list_rect, preview_rect] =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .areas(Rect::new(0, 1, 140, 34));
+    assert_rounded_box_color(&wide_buf, list_rect, Color::Cyan, "wide list");
+    assert_substr_style(
+        &wide_buf,
+        list_rect.y,
+        "Issues & Discussions",
+        Color::Cyan,
+        true,
+        "wide list title",
+    );
+    assert_rounded_box_color(&wide_buf, preview_rect, Color::DarkGray, "wide preview");
+    assert_substr_style(
+        &wide_buf,
+        preview_rect.y,
+        "Preview #42",
+        Color::Gray,
+        false,
+        "wide preview title",
+    );
+
+    // Help overlay dims background List pane to DarkGray and uses rounded Cyan modal border.
+    app.show_help = true;
+    let help_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    assert_rounded_box_color(
+        &help_buf,
+        list_rect,
+        Color::DarkGray,
+        "wide list behind help",
+    );
+    let help_modal = Rect::new((140 - 74) / 2, (36 - 26) / 2, 74, 26);
+    assert_rounded_box_color(&help_buf, help_modal, Color::Cyan, "help modal");
+    app.show_help = false;
+
+    // Thread View loading fallback has focused rounded Cyan border.
+    let mut loading_app = App::new(Some(sample_git_ctx()), Some(99));
+    let loading_buf = render_to_buffer(&mut loading_app, &mut cache, 80, 24);
+    assert_rounded_box_color(
+        &loading_buf,
+        Rect::new(0, 1, 80, 22),
+        Color::Cyan,
+        "loading thread",
+    );
+
+    // Loaded Thread View at 80x24 and 140x36: Discussion focused (Cyan), metadata muted (DarkGray).
+    let mut thread_app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: sample_thread_detail(),
+    });
+    for (w, h) in [(80, 24), (140, 36)] {
+        let buf = render_to_buffer(&mut thread_app, &mut cache, w, h);
+        // Header is row 0, footer is row h-1, metadata is 3 lines + 2 borders = 5 rows.
+        let meta_rect = Rect::new(0, 1, w, 5);
+        let feed_rect = Rect::new(0, 6, w, h - 7);
+        assert_rounded_box_color(
+            &buf,
+            meta_rect,
+            Color::DarkGray,
+            &format!("thread meta {w}x{h}"),
+        );
+        assert_rounded_box_color(
+            &buf,
+            feed_rect,
+            Color::Cyan,
+            &format!("thread discussion {w}x{h}"),
+        );
+        assert_substr_style(
+            &buf,
+            feed_rect.y,
+            "Discussion",
+            Color::Cyan,
+            true,
+            &format!("thread discussion title {w}x{h}"),
+        );
+    }
+
+    // Edit Picker overlay: rounded Yellow border, background Thread pane dimmed.
+    thread_app.edit_picker = Some(EditPickerState {
+        targets: vec![EditTarget {
+            label: "Item #42: Retry loop drops backoff".into(),
+            kind: DraftKind::EditItem {
+                item_id: 42,
+                repo: "billing".into(),
+                original_title: "Retry loop drops backoff".into(),
+                original_kind: ItemKind::Issue,
+                original_tags: vec!["bug".into()],
+                original_body: "body".into(),
+            },
+        }],
+        selected: 0,
+    });
+    let picker_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
+    assert_rounded_box_color(
+        &picker_buf,
+        Rect::new(0, 6, 80, 17),
+        Color::DarkGray,
+        "thread behind edit picker",
+    );
+    let picker_modal = Rect::new((80 - 72) / 2, (24 - 6) / 2, 72, 6);
+    assert_rounded_box_color(
+        &picker_buf,
+        picker_modal,
+        Color::Yellow,
+        "edit picker modal",
+    );
+    thread_app.edit_picker = None;
+
+    // Draft Recovery overlay: rounded Red border, background Thread pane dimmed.
+    thread_app.draft_recovery = Some(PendingDraft {
+        kind: DraftKind::Reply {
+            item_id: 42,
+            item_title: "Retry loop drops backoff".into(),
+            repo: "billing".into(),
+        },
+        draft_path: PathBuf::from("/tmp/lore-draft-123.md"),
+        error_message: "file not found".into(),
+    });
+    let recovery_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
+    assert_rounded_box_color(
+        &recovery_buf,
+        Rect::new(0, 6, 80, 17),
+        Color::DarkGray,
+        "thread behind draft recovery",
+    );
+    let recovery_modal = Rect::new((80 - 76) / 2, (24 - 12) / 2, 76, 12);
+    assert_rounded_box_color(
+        &recovery_buf,
+        recovery_modal,
+        Color::Red,
+        "draft recovery modal",
+    );
+}
+
+#[test]
+fn comment_dividers_span_inner_width_and_recalculate_on_resize() {
+    let mut cache = ThreadRenderCache::default();
+
+    // Full Thread View: narrow 80x36 -> inner width 78, minus 1 scrollbar col = 77.
+    let mut thread_app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: sample_thread_detail(),
+    });
+
+    let narrow_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 36);
+    let narrow_feed_inner = Rect::new(1, 7, 78, 27);
+    let (narrow_y, narrow_run) =
+        find_divider_row(&narrow_buf, narrow_feed_inner).expect("narrow thread divider");
+    assert_eq!(narrow_run, 77, "expected 77 '─' chars at 80 cols");
+    assert!(
+        row_slice(&narrow_buf, narrow_y + 1, 1, 79).contains("bob"),
+        "comment author 'bob' should immediately follow divider without wrapping"
+    );
+
+    // Resize to wide 140x36 reusing the same cache -> inner width 138, minus 1 scrollbar = 137.
+    let wide_buf = render_to_buffer(&mut thread_app, &mut cache, 140, 36);
+    let wide_feed_inner = Rect::new(1, 7, 138, 27);
+    let (wide_y, wide_run) =
+        find_divider_row(&wide_buf, wide_feed_inner).expect("wide thread divider");
+    assert_eq!(wide_run, 137, "expected 137 '─' chars at 140 cols");
+    assert!(
+        row_slice(&wide_buf, wide_y + 1, 1, 139).contains("bob"),
+        "comment author 'bob' should immediately follow resized divider without wrapping"
+    );
+
+    // Wide split-pane Preview pane (140x36): no scrollbar, equals preview_rect.width - 2.
+    let mut list_app = App::new(Some(sample_git_ctx()), None);
+    let init_reqs = list_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = list_app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+    let resize_reqs = list_app.on_resize(140);
+    let preview_seq = match resize_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            target: LoadTarget::PreviewPane,
+            ..
+        } => seq,
+        _ => unreachable!(),
+    };
+    let _ = list_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: sample_thread_detail(),
+    });
+    let split_buf = render_to_buffer(&mut list_app, &mut cache, 140, 36);
+    let [_, preview_rect] =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .areas(Rect::new(0, 1, 140, 34));
+    let px_start = preview_rect.x + 1;
+    let px_end = preview_rect.x + preview_rect.width - 1;
+    let preview_inner = Rect::new(
+        px_start,
+        preview_rect.y + 1,
+        preview_rect.width - 2,
+        preview_rect.height - 2,
+    );
+    let expected_preview_w = usize::from(preview_rect.width - 2);
+    let (prev_y, prev_run) =
+        find_divider_row(&split_buf, preview_inner).expect("preview pane divider");
+    assert_eq!(prev_run, expected_preview_w);
+    assert!(
+        row_slice(&split_buf, prev_y + 1, px_start, px_end).contains("bob"),
+        "comment author 'bob' should immediately follow preview divider without wrapping"
+    );
+}
+
+#[test]
+fn footer_renders_styled_key_hints_across_modes_without_wrapping() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+
+    let init_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+
+    // List View at 80 cols: bold Cyan keys, muted Gray labels, clean pair-boundary truncation.
+    app.status = None;
+    let list_80 = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert_substr_style(&list_80, 23, "j/k", Color::Cyan, true, "list 80 key j/k");
+    assert_substr_style(
+        &list_80,
+        23,
+        ":nav",
+        Color::Gray,
+        false,
+        "list 80 label :nav",
+    );
+    assert_substr_style(
+        &list_80,
+        23,
+        "Enter",
+        Color::Cyan,
+        true,
+        "list 80 key Enter",
+    );
+    assert_substr_style(
+        &list_80,
+        23,
+        ":open",
+        Color::Gray,
+        false,
+        "list 80 label :open",
+    );
+    let footer_80 = row_text(&list_80, 23);
+    let trimmed_80 = footer_80.trim_end();
+    assert!(
+        trimmed_80.ends_with(" …"),
+        "80-col list footer should truncate cleanly at pair boundary: {footer_80:?}"
+    );
+    assert!(
+        !trimmed_80.contains("R:ref"),
+        "80-col list footer must not slice hint mid-word: {footer_80:?}"
+    );
+
+    // List View at 140 cols: all hints including q:quit fit without ellipsis.
+    let list_140 = render_to_buffer(&mut app, &mut cache, 140, 36);
+    let footer_140 = row_text(&list_140, 35);
+    assert!(footer_140.contains("q:quit"), "footer_140={footer_140:?}");
+    assert!(!footer_140.contains('…'), "footer_140={footer_140:?}");
+    assert_substr_style(&list_140, 35, "q", Color::Cyan, true, "list 140 key q");
+    assert_substr_style(
+        &list_140,
+        35,
+        ":quit",
+        Color::Gray,
+        false,
+        "list 140 label :quit",
+    );
+
+    // Search input bar at 80 cols.
+    let _ = app.handle_key(key(KeyCode::Char('/')));
+    let search_buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert_substr_style(&search_buf, 23, "Enter", Color::Cyan, true, "search Enter");
+    assert_substr_style(
+        &search_buf,
+        23,
+        ":search",
+        Color::Gray,
+        false,
+        "search label",
+    );
+    assert_substr_style(&search_buf, 23, "Esc", Color::Cyan, true, "search Esc");
+    assert_substr_style(
+        &search_buf,
+        23,
+        ":cancel",
+        Color::Gray,
+        false,
+        "search cancel",
+    );
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // TagFilter input bar at 80 cols.
+    let _ = app.handle_key(key(KeyCode::Char('t')));
+    let tag_buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert_substr_style(&tag_buf, 23, "Enter", Color::Cyan, true, "tag Enter");
+    assert_substr_style(&tag_buf, 23, ":apply tag", Color::Gray, false, "tag label");
+    assert_substr_style(&tag_buf, 23, "Esc", Color::Cyan, true, "tag Esc");
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // Disconnected List View at 80 cols.
+    let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+        message: "connection closed".into(),
+    });
+    app.status = None;
+    let disc_buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert_substr_style(&disc_buf, 23, "R", Color::Cyan, true, "disc R");
+    assert_substr_style(
+        &disc_buf,
+        23,
+        ":reconnect",
+        Color::Gray,
+        false,
+        "disc reconnect",
+    );
+    assert_substr_style(&disc_buf, 23, "q", Color::Cyan, true, "disc q");
+    assert_substr_style(&disc_buf, 23, ":quit", Color::Gray, false, "disc quit");
+
+    // Thread View at 80 and 140 cols, plus EditTags input bar.
+    let mut thread_app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: sample_thread_detail(),
+    });
+    thread_app.status = None;
+    let thread_80 = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
+    assert_substr_style(
+        &thread_80,
+        23,
+        "j/k",
+        Color::Cyan,
+        true,
+        "thread 80 key j/k",
+    );
+    assert_substr_style(
+        &thread_80,
+        23,
+        ":scroll",
+        Color::Gray,
+        false,
+        "thread 80 label :scroll",
+    );
+    assert!(row_text(&thread_80, 23).trim_end().ends_with(" …"));
+
+    let thread_140 = render_to_buffer(&mut thread_app, &mut cache, 140, 36);
+    assert!(row_text(&thread_140, 35).contains("q:back"));
+    assert_substr_style(&thread_140, 35, "q", Color::Cyan, true, "thread 140 q");
+    assert_substr_style(
+        &thread_140,
+        35,
+        ":back",
+        Color::Gray,
+        false,
+        "thread 140 :back",
+    );
+
+    let _ = thread_app.handle_key(key(KeyCode::Char('t')));
+    let edit_tags_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
+    assert_substr_style(
+        &edit_tags_buf,
+        23,
+        "Enter",
+        Color::Cyan,
+        true,
+        "edit tags Enter",
+    );
+    assert_substr_style(
+        &edit_tags_buf,
+        23,
+        ":save tags",
+        Color::Gray,
+        false,
+        "edit tags label",
+    );
+    assert_substr_style(
+        &edit_tags_buf,
+        23,
+        "Esc",
+        Color::Cyan,
+        true,
+        "edit tags Esc",
+    );
 }

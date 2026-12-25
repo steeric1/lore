@@ -578,7 +578,7 @@ pub fn build_rendered_thread(
     events.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
     if !events.is_empty() {
-        let rule = "─".repeat(w.min(60));
+        let rule = "─".repeat(usize::from(width));
         for (_, _, _, event) in events {
             lines.push(Line::raw(String::new()));
             match event {
@@ -864,5 +864,59 @@ Outro";
         let bob_pos = text.find("bob").expect("bob comment present");
         let commit_pos = text.find("abcdef0").expect("commit link present");
         assert!(bob_pos < commit_pos);
+    }
+
+    #[test]
+    fn comment_divider_matches_exact_width_without_cap() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let detail = ThreadDetail {
+            item: Item {
+                id: 7,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Divider width".into(),
+                body: "Body text".into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T11:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![CommentDetail {
+                comment: Comment {
+                    id: 1,
+                    item_id: 7,
+                    author: "bob".into(),
+                    body: "Reply".into(),
+                    created_at: "2026-12-25T10:30:00Z".into(),
+                    updated_at: "2026-12-25T10:30:00Z".into(),
+                },
+                code_refs: vec![],
+            }],
+            commit_links: vec![],
+        };
+
+        for width in [10u16, 77, 137] {
+            let rendered = build_rendered_thread(&detail, width, None, &HashMap::new(), now);
+            let expected = "─".repeat(usize::from(width));
+            let divider_line = rendered
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .find(|l| !l.is_empty() && l.chars().all(|c| c == '─'))
+                .expect("expected comment divider line");
+            assert_eq!(divider_line, expected, "width={width}");
+            assert_eq!(
+                divider_line.chars().count(),
+                usize::from(width),
+                "width={width}"
+            );
+        }
     }
 }

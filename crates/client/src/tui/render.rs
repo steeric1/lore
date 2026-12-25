@@ -7,8 +7,8 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -17,6 +17,48 @@ use crate::tui::highlight::ThreadRenderCache;
 use crate::tui::state::{
     App, ConnectionState, EditPickerState, InputMode, PendingDraft, RepoScope, WIDE_SPLIT_THRESHOLD,
 };
+
+const ACCENT_COLOR: Color = Color::Cyan;
+const MUTED_BORDER_COLOR: Color = Color::DarkGray;
+
+fn has_active_modal(app: &App) -> bool {
+    app.show_help || app.draft_recovery.is_some() || app.edit_picker.is_some()
+}
+
+fn pane_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
+    let (border_style, title_style) = if focused {
+        (
+            Style::default().fg(ACCENT_COLOR),
+            Style::default()
+                .fg(ACCENT_COLOR)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (
+            Style::default().fg(MUTED_BORDER_COLOR),
+            Style::default().fg(Color::Gray),
+        )
+    };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title_style(title_style)
+        .title(title)
+}
+
+fn modal_block<'a>(title: impl Into<Line<'a>>, border_color: Color) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .title_style(
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title(title)
+}
 
 fn str_width(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
@@ -148,13 +190,13 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled(
             " lore ",
             base.fg(Color::Black)
-                .bg(Color::Cyan)
+                .bg(ACCENT_COLOR)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" ", base),
         Span::styled(
             scope_text,
-            base.fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            base.fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" │ ", base.fg(Color::DarkGray)),
         Span::styled(app.filter.status.label(), base.fg(Color::Yellow)),
@@ -219,14 +261,15 @@ fn draw_list_view(
     now: DateTime<Utc>,
 ) {
     let show_repo = matches!(app.filter.scope, RepoScope::AllRepos);
+    let list_focused = !has_active_modal(app);
     if area.width >= WIDE_SPLIT_THRESHOLD {
         let [list_area, preview_area] =
             Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
                 .areas(area);
-        draw_items_list(frame, app, list_area, show_repo, now);
-        draw_preview_pane(frame, app, cache, preview_area, now);
+        draw_items_list(frame, app, list_area, show_repo, list_focused, now);
+        draw_preview_pane(frame, app, cache, preview_area, false, now);
     } else {
-        draw_items_list(frame, app, area, show_repo, now);
+        draw_items_list(frame, app, area, show_repo, list_focused, now);
     }
 }
 
@@ -350,12 +393,10 @@ fn draw_items_list(
     app: &App,
     area: Rect,
     show_repo: bool,
+    focused: bool,
     now: DateTime<Utc>,
 ) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(" Issues & Discussions ");
+    let block = pane_block(" Issues & Discussions ", focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -398,16 +439,14 @@ fn draw_preview_pane(
     app: &App,
     cache: &mut ThreadRenderCache,
     area: Rect,
+    focused: bool,
     now: DateTime<Utc>,
 ) {
     let title = match app.selected_item() {
         Some(item) => format!(" Preview #{} — Enter to open ", item.id),
         None => " Preview ".to_string(),
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(title);
+    let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -544,11 +583,10 @@ fn draw_thread_view(
         return;
     };
 
+    let focused = !has_active_modal(app);
+
     let Some(detail) = thread.detail.clone() else {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(format!(" Thread #{} ", thread.item_id));
+        let block = pane_block(format!(" Thread #{} ", thread.item_id), focused);
         let msg = if thread.loading || matches!(app.connection, ConnectionState::Connecting) {
             format!("Loading thread #{}…", thread.item_id)
         } else {
@@ -572,20 +610,17 @@ fn draw_thread_view(
     let [meta_area, feed_area] =
         Layout::vertical([Constraint::Length(meta_height), Constraint::Min(1)]).areas(area);
 
-    let meta_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(format!(" #{} ", detail.item.id));
+    let meta_block = pane_block(format!(" #{} ", detail.item.id), false);
     frame.render_widget(Paragraph::new(meta_lines).block(meta_block), meta_area);
 
-    let feed_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(if thread.loading {
+    let feed_block = pane_block(
+        if thread.loading {
             " Discussion (refreshing…) "
         } else {
             " Discussion "
-        });
+        },
+        focused,
+    );
     let feed_inner = feed_block.inner(feed_area);
     frame.render_widget(feed_block, feed_area);
 
@@ -664,16 +699,146 @@ fn draw_input_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.set_cursor_position(Position::new(cx, area.y));
 }
 
-fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let hints = match app.view {
-        crate::tui::state::View::List => {
-            "j/k:nav Enter:open n:new /:search a:repo Tab:kind s:status t:tag p:pin R:refresh ?:help q:quit"
+fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
+    if app.show_help {
+        return &[("?/Esc", "close")];
+    }
+    if app.draft_recovery.is_some() {
+        return &[("Enter/e", "reopen"), ("Esc/q", "dismiss")];
+    }
+    if app.edit_picker.is_some() {
+        return &[("j/k", "select"), ("Enter", "open"), ("Esc", "cancel")];
+    }
+    match &app.input {
+        InputMode::Search { .. } => {
+            return &[("Enter", "search"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
         }
-        crate::tui::state::View::Thread => {
-            "j/k:scroll r:reply e:edit x:close/reopen p:pin t:tags y:copy [/]:refs o:open R:refresh ?:help q:back"
+        InputMode::TagFilter { .. } => {
+            return &[
+                ("Enter", "apply tag"),
+                ("Esc", "cancel"),
+                ("Ctrl+u", "clear"),
+            ];
         }
-    };
+        InputMode::EditTags { .. } => {
+            return &[
+                ("Enter", "save tags"),
+                ("Esc", "cancel"),
+                ("Ctrl+u", "clear"),
+            ];
+        }
+        InputMode::None => {}
+    }
+    if matches!(app.connection, ConnectionState::Disconnected { .. }) {
+        return match app.view {
+            crate::tui::state::View::List => &[
+                ("R", "reconnect"),
+                ("j/k", "nav"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
+            crate::tui::state::View::Thread => &[
+                ("R", "reconnect"),
+                ("j/k", "scroll"),
+                ("?", "help"),
+                ("q", "back"),
+            ],
+        };
+    }
+    match app.view {
+        crate::tui::state::View::List => &[
+            ("j/k", "nav"),
+            ("Enter", "open"),
+            ("n", "new"),
+            ("/", "search"),
+            ("a", "repo"),
+            ("Tab", "kind"),
+            ("s", "status"),
+            ("t", "tag"),
+            ("p", "pin"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        crate::tui::state::View::Thread => &[
+            ("j/k", "scroll"),
+            ("r", "reply"),
+            ("e", "edit"),
+            ("x", "close/reopen"),
+            ("p", "pin"),
+            ("t", "tags"),
+            ("y", "copy"),
+            ("[/]", "refs"),
+            ("o", "open"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q", "back"),
+        ],
+    }
+}
 
+fn build_footer_hints_line(hints: &[(&str, &str)], max_width: u16, bar_bg: Color) -> Line<'static> {
+    if max_width == 0 || hints.is_empty() {
+        return Line::default();
+    }
+
+    let base = Style::default().bg(bar_bg);
+    let key_style = base.fg(ACCENT_COLOR).add_modifier(Modifier::BOLD);
+    let label_style = base.fg(Color::Gray);
+    let sep_style = base.fg(Color::DarkGray);
+
+    let usable = usize::from(max_width).saturating_sub(1);
+    let pair_widths: Vec<usize> = hints
+        .iter()
+        .map(|(k, a)| str_width(k) + 1 + str_width(a))
+        .collect();
+    let total_width = 1 + pair_widths.iter().sum::<usize>() + hints.len().saturating_sub(1);
+
+    if total_width <= usable {
+        let mut spans = Vec::with_capacity(hints.len() * 3 + 1);
+        spans.push(Span::styled(" ", sep_style));
+        for (i, (k, a)) in hints.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" ", sep_style));
+            }
+            spans.push(Span::styled((*k).to_string(), key_style));
+            spans.push(Span::styled(format!(":{a}"), label_style));
+        }
+        return Line::from(spans);
+    }
+
+    let limit = usable.saturating_sub(2);
+    let mut spans = vec![Span::styled(" ", sep_style)];
+    let mut used = 1usize;
+    let mut emitted = 0usize;
+
+    for ((k, a), pair_w) in hints.iter().zip(pair_widths.iter().copied()) {
+        let sep_w = usize::from(emitted > 0);
+        if used + sep_w + pair_w > limit {
+            break;
+        }
+        if emitted > 0 {
+            spans.push(Span::styled(" ", sep_style));
+            used += 1;
+        }
+        spans.push(Span::styled((*k).to_string(), key_style));
+        spans.push(Span::styled(format!(":{a}"), label_style));
+        used += pair_w;
+        emitted += 1;
+    }
+
+    if emitted == 0 {
+        let (k, a) = hints[0];
+        let clipped = truncate_ellipsis(&format!("{k}:{a}"), usable);
+        spans.push(Span::styled(clipped, label_style));
+        return Line::from(spans);
+    }
+
+    spans.push(Span::styled(" …", sep_style));
+    Line::from(spans)
+}
+
+fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let bar_bg = Color::Rgb(24, 27, 34);
     let line = if let Some(status) = &app.status {
         let color = if status.is_error {
@@ -690,13 +855,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
-        Line::from(Span::styled(
-            format!(
-                " {}",
-                truncate_ellipsis(hints, usize::from(area.width).saturating_sub(2))
-            ),
-            Style::default().bg(bar_bg).fg(Color::Gray),
-        ))
+        build_footer_hints_line(footer_hints(app), area.width, bar_bg)
     };
 
     frame.render_widget(
@@ -796,10 +955,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     ];
 
     frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" Keybindings (press ? or Esc to close) ");
+    let block = modal_block(" Keybindings (press ? or Esc to close) ", ACCENT_COLOR);
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
@@ -816,10 +972,10 @@ fn draw_edit_picker_overlay(frame: &mut Frame<'_>, picker: &EditPickerState, are
     let rect = Rect::new(x, y, modal_w, modal_h);
 
     frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow))
-        .title(" Select target to edit (Enter: open, Esc: cancel) ");
+    let block = modal_block(
+        " Select target to edit (Enter: open, Esc: cancel) ",
+        Color::Yellow,
+    );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -888,10 +1044,7 @@ fn draw_draft_recovery_overlay(frame: &mut Frame<'_>, pending: &PendingDraft, ar
     ];
 
     frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Red))
-        .title(" Draft Preserved ");
+    let block = modal_block(" Draft Preserved ", Color::Red);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
