@@ -173,15 +173,25 @@ fn cmd_digest(args: DigestArgs) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     match (cli.item_id, cli.command) {
         (None, None) => {
-            bail!(
-                "interactive TUI is not yet implemented (planned for Slice 3); use 'lore ls', 'lore new', 'lore <id>' (piped), or 'lore digest'"
-            );
+            if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+                bail!(
+                    "interactive TUI requires a terminal (TTY); use 'lore ls', 'lore new', 'lore <id>', or 'lore digest'"
+                );
+            }
+            let target = load_transport_target().context("failed to load lore configuration")?;
+            let cwd =
+                std::env::current_dir().context("failed to determine current working directory")?;
+            let git_ctx = detect_git_context(&cwd);
+            lore_client::tui::run_tui(target, git_ctx, None)
         }
         (Some(id), None) => {
-            if std::io::stdout().is_terminal() {
-                bail!(
-                    "interactive TUI thread view for #{id} is not yet implemented (planned for Slice 3); pipe stdout (e.g. 'lore {id} | cat') to print Markdown"
-                );
+            if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                let target =
+                    load_transport_target().context("failed to load lore configuration")?;
+                let cwd = std::env::current_dir()
+                    .context("failed to determine current working directory")?;
+                let git_ctx = detect_git_context(&cwd);
+                return lore_client::tui::run_tui(target, git_ctx, Some(id));
             }
             let mut client = connect_client()?;
             let detail = client.get_item(id)?;

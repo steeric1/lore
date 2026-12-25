@@ -213,11 +213,11 @@ fn cli_new_ls_show_digest_and_bare_repo_fallback() {
 
     let local_cmd = local_cmd_str(&db_path, "alice", Some(&repos_dir));
 
-    // Bare `lore` exits non-zero with Slice 3 message.
+    // Bare `lore` without a TTY exits non-zero with a TTY requirement error.
     let bare_out = run_lore(&outside_dir, &local_cmd, &[]);
     assert!(!bare_out.status.success());
     assert!(
-        String::from_utf8_lossy(&bare_out.stderr).contains("Slice 3"),
+        String::from_utf8_lossy(&bare_out.stderr).contains("TTY"),
         "stderr: {}",
         String::from_utf8_lossy(&bare_out.stderr)
     );

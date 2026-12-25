@@ -1,8 +1,7 @@
 //! `clap` v4 command-line definition for `lore`.
 //!
 //! # Cross-Slice Contract
-//! - `lore` (no args) and `lore <id>` on an interactive TTY are reserved for the Slice 3
-//!   Ratatui TUI and return a clear error until Slice 3 ships.
+//! - `lore` (no args) and `lore <id>` on an interactive TTY launch the Slice 3 Ratatui TUI.
 //! - `lore <id>` on non-TTY stdout prints plain Markdown from stored snapshots.
 //! - `lore ls` accepts `--repo <name>` (mutually exclusive with `--all-repos`) in addition to
 //!   the filter flags in `SPEC.md` §5.

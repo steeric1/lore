@@ -6,3 +6,4 @@ pub mod format;
 pub mod git;
 pub mod refs;
 pub mod transport;
+pub mod tui;

@@ -20,6 +20,11 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+tui-markdown.workspace = true
+syntect.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
