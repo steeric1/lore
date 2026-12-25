@@ -159,18 +159,6 @@ pub fn draw(
 }
 
 fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let scope_text = match &app.filter.scope {
-        RepoScope::CurrentRepo(repo) => format!("repo: {repo}"),
-        RepoScope::AllRepos => "ALL REPOS".to_string(),
-    };
-    let count_text = if app.list_loading && !app.items_loaded {
-        "loading…".to_string()
-    } else if app.items.len() == 1 {
-        "1 item".to_string()
-    } else {
-        format!("{} items", app.items.len())
-    };
-
     let (conn_label, conn_style) = match &app.connection {
         ConnectionState::Connected { user, .. } => (
             format!("● {user}"),
@@ -192,41 +180,112 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let bar_bg = Color::Rgb(30, 34, 42);
     let base = Style::default().bg(bar_bg).fg(Color::White);
+    let total_w = usize::from(area.width);
+    let right_width = str_width(&conn_label) + 1;
 
-    let mut left_spans = vec![
-        Span::styled(
-            " lore ",
-            base.fg(Color::Black)
-                .bg(ACCENT_COLOR)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ", base),
-        Span::styled(
-            scope_text,
-            base.fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" │ ", base.fg(Color::DarkGray)),
-        Span::styled(app.filter.status.label(), base.fg(Color::Yellow)),
-        Span::styled(" · ", base.fg(Color::DarkGray)),
-        Span::styled(app.filter.kind.label(), base.fg(Color::Magenta)),
-    ];
-    if let Some(tag) = &app.filter.tag {
-        left_spans.push(Span::styled(" · ", base.fg(Color::DarkGray)));
-        left_spans.push(Span::styled(
-            format!("tag:{tag}"),
-            base.fg(Color::LightBlue),
-        ));
+    let mut left_spans = vec![Span::styled(
+        " lore ",
+        base.fg(Color::Black)
+            .bg(ACCENT_COLOR)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    match app.view {
+        crate::tui::state::View::List => {
+            let scope_text = match &app.filter.scope {
+                RepoScope::CurrentRepo(repo) => format!("repo: {repo}"),
+                RepoScope::AllRepos => "ALL REPOS".to_string(),
+            };
+            let count_text = if app.list_loading && !app.items_loaded {
+                "loading…".to_string()
+            } else if app.items.len() == 1 {
+                "1 item".to_string()
+            } else {
+                format!("{} items", app.items.len())
+            };
+
+            left_spans.extend([
+                Span::styled(" ", base),
+                Span::styled(
+                    scope_text,
+                    base.fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" │ ", base.fg(Color::DarkGray)),
+                Span::styled(app.filter.status.label(), base.fg(Color::Yellow)),
+                Span::styled(" · ", base.fg(Color::DarkGray)),
+                Span::styled(app.filter.kind.label(), base.fg(Color::Magenta)),
+            ]);
+            if let Some(tag) = &app.filter.tag {
+                left_spans.push(Span::styled(" · ", base.fg(Color::DarkGray)));
+                left_spans.push(Span::styled(
+                    format!("tag:{tag}"),
+                    base.fg(Color::LightBlue),
+                ));
+            }
+            if let Some(q) = &app.filter.search {
+                left_spans.push(Span::styled(" · ", base.fg(Color::DarkGray)));
+                left_spans.push(Span::styled(format!("/{q}"), base.fg(Color::LightGreen)));
+            }
+            left_spans.push(Span::styled(" │ ", base.fg(Color::DarkGray)));
+            left_spans.push(Span::styled(count_text, base.fg(Color::Gray)));
+        }
+        crate::tui::state::View::Thread => {
+            if let Some(thread) = &app.thread {
+                let repo = thread
+                    .detail
+                    .as_ref()
+                    .map(|d| d.item.repo.as_str())
+                    .or_else(|| {
+                        app.items
+                            .iter()
+                            .find(|it| it.id == thread.item_id)
+                            .map(|it| it.repo.as_str())
+                    })
+                    .or(match &app.filter.scope {
+                        RepoScope::CurrentRepo(r) => Some(r.as_str()),
+                        RepoScope::AllRepos => None,
+                    });
+                let id_label = format!("#{}", thread.item_id);
+                left_spans.push(Span::styled(" ", base));
+                if let Some(repo) = repo {
+                    let repo_prefix = "repo: ";
+                    let repo_full = format!("{repo_prefix}{repo}");
+                    let fixed_w = str_width(" lore ")
+                        + 1
+                        + str_width(" > ")
+                        + str_width(&id_label)
+                        + 1
+                        + right_width;
+                    let repo_budget = total_w.saturating_sub(fixed_w);
+                    let repo_text = if repo_budget >= str_width(&repo_full) {
+                        Some(repo_full)
+                    } else if repo_budget > str_width(repo_prefix) + 1 {
+                        Some(format!(
+                            "{repo_prefix}{}",
+                            truncate_ellipsis(repo, repo_budget - str_width(repo_prefix))
+                        ))
+                    } else if repo_budget >= 2 {
+                        Some(truncate_ellipsis(&repo_full, repo_budget))
+                    } else {
+                        None
+                    };
+                    if let Some(repo_text) = repo_text {
+                        left_spans.push(Span::styled(
+                            repo_text,
+                            base.fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
+                        ));
+                        left_spans.push(Span::styled(" > ", base.fg(Color::DarkGray)));
+                    }
+                }
+                left_spans.push(Span::styled(
+                    id_label,
+                    base.fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
     }
-    if let Some(q) = &app.filter.search {
-        left_spans.push(Span::styled(" · ", base.fg(Color::DarkGray)));
-        left_spans.push(Span::styled(format!("/{q}"), base.fg(Color::LightGreen)));
-    }
-    left_spans.push(Span::styled(" │ ", base.fg(Color::DarkGray)));
-    left_spans.push(Span::styled(count_text, base.fg(Color::Gray)));
 
     let left_width: usize = left_spans.iter().map(|s| str_width(&s.content)).sum();
-    let right_width = str_width(&conn_label) + 1;
-    let total_w = usize::from(area.width);
     let pad = total_w.saturating_sub(left_width + right_width);
     if pad > 0 {
         left_spans.push(Span::styled(" ".repeat(pad), base));
@@ -472,9 +531,10 @@ fn draw_preview_pane(
     let inner = Block::default().borders(Borders::ALL).inner(area);
 
     let Some(detail) = app.preview.detail.clone() else {
-        let title = match app.selected_item() {
-            Some(item) => format!(" Preview #{} — Enter to open ", item.id),
-            None => " Preview ".to_string(),
+        let title = if app.selected_item().is_some() {
+            " Preview — Enter to open "
+        } else {
+            " Preview "
         };
         let block = pane_block(title, focused);
         frame.render_widget(block, area);
@@ -529,22 +589,16 @@ fn draw_preview_pane(
         let meta_match = has_any_match(&detail.item.title, &search_terms)
             || has_any_match(&detail.item.repo, &search_terms);
         if match_count == 1 {
-            format!(" Preview #{} (1 match) — Enter to open ", detail.item.id)
+            " Preview (1 match) — Enter to open ".to_string()
         } else if match_count > 1 {
-            format!(
-                " Preview #{} ({match_count} matches) — Enter to open ",
-                detail.item.id
-            )
+            format!(" Preview ({match_count} matches) — Enter to open ")
         } else if meta_match {
-            format!(
-                " Preview #{} (title match) — Enter to open ",
-                detail.item.id
-            )
+            " Preview (title match) — Enter to open ".to_string()
         } else {
-            format!(" Preview #{} — Enter to open ", detail.item.id)
+            " Preview — Enter to open ".to_string()
         }
     } else {
-        format!(" Preview #{} — Enter to open ", detail.item.id)
+        " Preview — Enter to open ".to_string()
     };
     frame.render_widget(pane_block(title, focused), area);
     frame.render_widget(Paragraph::new(meta_lines), meta_area);

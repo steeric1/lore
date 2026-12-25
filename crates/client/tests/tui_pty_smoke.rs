@@ -68,7 +68,11 @@ EOF\n\
 
     // Create item via `$EDITOR`; `lore` auto-opens the created thread view.
     t.send(Key::Char('n'))?;
-    t.wait_until(|s| s.contains("PTY Created Issue") && s.contains("0 replies"))?;
+    t.wait_until(|s| {
+        s.contains("repo: billing > #1")
+            && s.contains("PTY Created Issue")
+            && s.contains("0 replies")
+    })?;
 
     // Return to List View to confirm the new item is listed with its tag.
     t.send(Key::Char('q'))?;
@@ -124,7 +128,7 @@ fn tui_fts5_search_and_wide_split_pane() -> termlens::Result<()> {
     // Wide terminal (>= 120 cols) renders List + Preview split pane.
     t.wait_until(|s| {
         s.contains("Issues & Discussions")
-            && s.contains("Preview #")
+            && s.contains("Preview — Enter to open")
             && s.contains("Quasar retry timeout")
             && s.contains("Nebula schema plan")
     })?;
@@ -259,7 +263,7 @@ fn tui_wide_preview_updates_after_reply_and_return() -> termlens::Result<()> {
     // Wait for wide split-pane preview showing the selected (latest) issue #2.
     t.wait_until(|s| {
         s.contains("Issues & Discussions")
-            && s.contains("Preview #2")
+            && s.contains("Preview — Enter to open")
             && s.contains("Latest preview issue")
     })?;
 
@@ -270,12 +274,12 @@ fn tui_wide_preview_updates_after_reply_and_return() -> termlens::Result<()> {
     t.send(Key::Char('r'))?;
     t.wait_until(|s| s.contains("PTY_PREVIEW_REPLY_731"))?;
 
-    // Return to dual-pane List View and verify the reply is immediately visible in Preview #2
+    // Return to dual-pane List View and verify the reply is immediately visible in Preview
     // without moving selection.
     t.send(Key::Char('q'))?;
     t.wait_until(|s| {
         s.contains("Issues & Discussions")
-            && s.contains("Preview #2")
+            && s.contains("Preview — Enter to open")
             && s.contains("PTY_PREVIEW_REPLY_731")
     })?;
 

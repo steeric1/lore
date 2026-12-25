@@ -198,7 +198,7 @@ fn list_view_narrow_and_wide_split_and_disconnected_banner() {
     assert!(narrow_text.contains("Retry loop drops backoff"));
     assert!(narrow_text.contains("30m ago"));
     assert!(narrow_text.contains("j/k:nav"));
-    assert!(!narrow_text.contains("Preview #42"));
+    assert!(!narrow_text.contains("Preview — Enter to open"));
 
     // Wide 140x36: split pane with Thread Preview.
     let resize_reqs = app.on_resize(140);
@@ -218,7 +218,8 @@ fn list_view_narrow_and_wide_split_and_disconnected_banner() {
 
     let wide_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
     let wide_text = buffer_text(&wide_buf);
-    assert!(wide_text.contains("Preview #42"));
+    assert!(wide_text.contains("Preview — Enter to open"));
+    assert!(!wide_text.contains("Preview #42"));
     assert!(wide_text.contains("src/sync.rs:10-13"));
     assert!(wide_text.contains("backoff = 0;"));
 
@@ -902,11 +903,12 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
     assert_substr_style(
         &wide_buf,
         preview_rect.y,
-        "Preview #42",
+        "Preview — Enter to open",
         Color::Gray,
         false,
         "wide preview title",
     );
+    assert!(!row_text(&wide_buf, preview_rect.y).contains("Preview #42"));
 
     // Help overlay dims background List pane to DarkGray and uses rounded Cyan modal border.
     app.show_help = true;
@@ -1443,7 +1445,7 @@ fn wide_preview_renders_new_and_edited_reply_after_returning_from_thread() {
         detail: base_detail.clone(),
     });
     let before = buffer_text(&render_to_buffer(&mut app, &mut cache, 140, 36));
-    assert!(before.contains("Preview #42"));
+    assert!(before.contains("Preview — Enter to open"));
     assert!(!before.contains("FRESH_REPLY_TOKEN"));
 
     // Open #42, add a reply, receive authoritative ItemLoaded(ThreadView), then press `q`.
@@ -2016,9 +2018,10 @@ fn search_highlights_list_preview_thread_auto_jump_and_exit() {
     let wide_text = buffer_text(&wide_buf);
     // Preview header displays match count (body line + 2 @ref lines = 3 matches).
     assert!(
-        wide_text.contains("Preview #42 (3 matches)"),
+        wide_text.contains("Preview (3 matches) — Enter to open"),
         "expected match count in preview title, got:\n{wide_text}"
     );
+    assert!(!wide_text.contains("Preview #42"));
     // List footer displays q/Esc:clear search.
     assert!(
         row_text(&wide_buf, 29).contains("q/Esc:clear search"),
@@ -2692,4 +2695,151 @@ fn thread_view_body_and_replies_cards_scroll_together_and_handle_overflow() {
         bottom_text.contains("REPLY_BOTTOM_MARKER"),
         "expected reply body to scroll into view:\n{bottom_text}"
     );
+}
+
+#[test]
+fn thread_view_header_shows_repo_and_id_breadcrumb() {
+    use lore_client::tui::state::RepoScope;
+
+    let mut cache = ThreadRenderCache::default();
+
+    // 1. Loaded Thread View: shows `lore  repo: billing > #42` and omits List View clutter.
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: sample_thread_detail(),
+    });
+    let buf = render_to_buffer(&mut app, &mut cache, 100, 24);
+    let header = row_text(&buf, 0);
+    assert!(header.contains("lore"), "header={header:?}");
+    assert!(header.contains("repo: billing > #42"), "header={header:?}");
+    assert!(header.contains("● alice"), "header={header:?}");
+    assert!(!header.contains("all kinds"), "header={header:?}");
+    assert!(!header.contains("items"), "header={header:?}");
+    assert!(!header.contains("open"), "header={header:?}");
+    assert_substr_style(&buf, 0, " > ", Color::DarkGray, false, "breadcrumb sep");
+    assert_substr_style(&buf, 0, "#42", Color::Yellow, true, "breadcrumb id");
+    assert_substr_style(
+        &buf,
+        0,
+        "repo: billing",
+        Color::Cyan,
+        true,
+        "breadcrumb repo",
+    );
+
+    // 2. Loaded Thread View under AllRepos scope still displays the thread's own repo.
+    app.filter.scope = RepoScope::AllRepos;
+    let all_scope_buf = render_to_buffer(&mut app, &mut cache, 100, 24);
+    let all_scope_header = row_text(&all_scope_buf, 0);
+    assert!(
+        all_scope_header.contains("repo: billing > #42"),
+        "header={all_scope_header:?}"
+    );
+    assert!(
+        !all_scope_header.contains("ALL REPOS"),
+        "header={all_scope_header:?}"
+    );
+
+    // 3. Loading Thread View fallbacks.
+    // 3a. Matching item in app.items (even under AllRepos) uses item's repo.
+    let mut loading_from_list = App::new(None, Some(42));
+    loading_from_list.connection = ConnectionState::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    };
+    loading_from_list.items = sample_items();
+    let header_3a = row_text(
+        &render_to_buffer(&mut loading_from_list, &mut cache, 100, 24),
+        0,
+    );
+    assert!(
+        header_3a.contains("repo: billing > #42"),
+        "header={header_3a:?}"
+    );
+
+    // 3b. CurrentRepo with empty app.items uses local repo scope.
+    let mut loading_local = App::new(Some(sample_git_ctx()), Some(99));
+    loading_local.connection = ConnectionState::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    };
+    let header_3b = row_text(
+        &render_to_buffer(&mut loading_local, &mut cache, 100, 24),
+        0,
+    );
+    assert!(
+        header_3b.contains("repo: billing > #99"),
+        "header={header_3b:?}"
+    );
+
+    // 3c. AllRepos with empty app.items omits `repo: ... > ` cleanly.
+    let mut loading_outside = App::new(None, Some(99));
+    loading_outside.connection = ConnectionState::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    };
+    let header_3c = row_text(
+        &render_to_buffer(&mut loading_outside, &mut cache, 100, 24),
+        0,
+    );
+    assert!(header_3c.contains("lore  #99"), "header={header_3c:?}");
+    assert!(!header_3c.contains("repo:"), "header={header_3c:?}");
+    assert!(!header_3c.contains("ALL REPOS"), "header={header_3c:?}");
+
+    // 4. Narrow terminal truncates long repo name while keeping #42 and connection indicator.
+    let mut long_repo_detail = sample_thread_detail();
+    long_repo_detail.item.repo = "very-long-monorepo-service-name".to_string();
+    let mut narrow_app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = narrow_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = narrow_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: long_repo_detail,
+    });
+    let narrow_header = row_text(&render_to_buffer(&mut narrow_app, &mut cache, 42, 24), 0);
+    assert!(narrow_header.contains('…'), "header={narrow_header:?}");
+    assert!(narrow_header.contains("#42"), "header={narrow_header:?}");
+    assert!(
+        narrow_header.contains("● alice"),
+        "header={narrow_header:?}"
+    );
+
+    // 5. Returning to List View restores filter/count header on both narrow and wide terminals.
+    let back_reqs = app.handle_key(key(KeyCode::Char('q')));
+    app.filter.scope = RepoScope::CurrentRepo("billing".into());
+    if let Some(WorkerRequest::ListItems { seq, .. }) = back_reqs.first() {
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: *seq,
+            items: sample_items(),
+        });
+    }
+    for (w, h) in [(80, 24), (140, 36)] {
+        let list_header = row_text(&render_to_buffer(&mut app, &mut cache, w, h), 0);
+        assert!(
+            list_header.contains("repo: billing"),
+            "{w}: header={list_header:?}"
+        );
+        assert!(list_header.contains("open"), "{w}: header={list_header:?}");
+        assert!(
+            list_header.contains("all kinds"),
+            "{w}: header={list_header:?}"
+        );
+        assert!(
+            list_header.contains("2 items"),
+            "{w}: header={list_header:?}"
+        );
+        assert!(
+            !list_header.contains(" > #42"),
+            "{w}: header={list_header:?}"
+        );
+    }
 }
