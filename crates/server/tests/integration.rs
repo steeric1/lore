@@ -1,0 +1,948 @@
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
+
+use lore_protocol::{
+    CodeRefInput, ErrorCode, ItemKind, ItemStatus, ListItemsFilter, PROTOCOL_VERSION, RefRange,
+    Request, RequestEnvelope, Response, ResponseEnvelope, decode_ndjson_line, encode_ndjson_line,
+};
+use tempfile::TempDir;
+
+struct LoredProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_req_id: u64,
+}
+
+impl LoredProcess {
+    fn spawn(db_path: &Path, user: &str, repos_dir: Option<&Path>, explicit_serve: bool) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lored"));
+        if explicit_serve {
+            cmd.arg("serve");
+        }
+        cmd.arg("--db").arg(db_path).arg("--user").arg(user);
+        if let Some(dir) = repos_dir {
+            cmd.arg("--repos-dir").arg(dir);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lored");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_req_id: 1,
+        }
+    }
+
+    fn send_raw_line(&mut self, raw: &str) -> ResponseEnvelope {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(raw.as_bytes()).expect("write stdin");
+        if !raw.ends_with('\n') {
+            stdin.write_all(b"\n").expect("write newline");
+        }
+        stdin.flush().expect("flush stdin");
+
+        let mut resp_line = String::new();
+        let n = self.stdout.read_line(&mut resp_line).expect("read stdout");
+        assert!(n > 0, "lored closed stdout unexpectedly");
+        assert!(
+            resp_line.ends_with('\n'),
+            "response must be newline-terminated"
+        );
+        let body = &resp_line[..resp_line.len() - 1];
+        assert!(
+            !body.contains('\n') && !body.contains('\r'),
+            "response must be compact single-line NDJSON: {resp_line:?}"
+        );
+        decode_ndjson_line(&resp_line).unwrap_or_else(|err| {
+            panic!("invalid NDJSON on stdout: {err}; raw={resp_line:?}");
+        })
+    }
+
+    fn call(&mut self, payload: Request) -> ResponseEnvelope {
+        let req_id = self.next_req_id;
+        self.next_req_id += 1;
+        let line = encode_ndjson_line(&RequestEnvelope::new(req_id, payload)).expect("encode");
+        let resp = self.send_raw_line(&line);
+        assert_eq!(resp.req_id, req_id, "server must echo req_id");
+        resp
+    }
+
+    fn hello(&mut self) -> String {
+        let resp = self.call(Request::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        });
+        match resp.payload {
+            Response::HelloOk {
+                server_version,
+                user,
+            } => {
+                assert_eq!(server_version, PROTOCOL_VERSION);
+                user
+            }
+            other => panic!("expected HelloOk, got {other:?}"),
+        }
+    }
+
+    fn finish(mut self) -> std::process::ExitStatus {
+        drop(self.stdin.take());
+        self.child.wait().expect("wait lored")
+    }
+}
+
+impl Drop for LoredProcess {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("utf8 git stdout")
+}
+
+/// Creates `<repos_dir>/<repo_name>.git` with two commits modifying `src/sync.rs`.
+/// Returns `(first_commit_sha, head_commit_sha)`.
+fn setup_bare_repo(repos_dir: &Path, repo_name: &str) -> (String, String) {
+    let bare_path = repos_dir.join(format!("{repo_name}.git"));
+    let work_dir = repos_dir.join(format!("{repo_name}-work-tmp"));
+    std::fs::create_dir_all(&bare_path).expect("create bare dir");
+    std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+    run_git(&bare_path, &["init", "--bare"]);
+    run_git(&work_dir, &["init"]);
+
+    let src_dir = work_dir.join("src");
+    std::fs::create_dir_all(&src_dir).expect("create src dir");
+    let file_path = src_dir.join("sync.rs");
+
+    let mut lines: Vec<String> = (1..=70).map(|i| format!("line {i}")).collect();
+    std::fs::write(&file_path, format!("{}\n", lines.join("\n"))).expect("write v1");
+    run_git(&work_dir, &["add", "src/sync.rs"]);
+    run_git(&work_dir, &["commit", "-m", "initial commit"]);
+    let sha1 = run_git(&work_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    lines[19] = "line 20 updated in head".to_string();
+    std::fs::write(&file_path, format!("{}\n", lines.join("\n"))).expect("write v2");
+    run_git(&work_dir, &["add", "src/sync.rs"]);
+    run_git(&work_dir, &["commit", "-m", "update line 20"]);
+    let sha2 = run_git(&work_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    run_git(
+        &work_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            bare_path.to_str().expect("utf8 path"),
+        ],
+    );
+    run_git(&work_dir, &["push", "origin", "main"]);
+    run_git(&bare_path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::remove_dir_all(&work_dir).expect("cleanup work dir");
+
+    (sha1, sha2)
+}
+
+#[test]
+fn handshake_wire_framing_and_malformed_recovery() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("lore.db");
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+
+    // Pre-handshake request must be rejected.
+    let pre = proc.call(Request::ListRepos {});
+    match pre.payload {
+        Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest before handshake, got {other:?}"),
+    }
+
+    // Wrong protocol version must return version_mismatch.
+    let bad_ver = proc.call(Request::Hello {
+        protocol_version: PROTOCOL_VERSION + 99,
+    });
+    match bad_ver.payload {
+        Response::Error { code, .. } => assert_eq!(code, ErrorCode::VersionMismatch),
+        other => panic!("expected VersionMismatch, got {other:?}"),
+    }
+
+    // Valid handshake succeeds.
+    assert_eq!(proc.hello(), "alice");
+
+    // Malformed JSON without req_id echoes 0.
+    let mal1 = proc.send_raw_line("{not valid json");
+    assert_eq!(mal1.req_id, 0);
+    match mal1.payload {
+        Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+
+    // Malformed request JSON with req_id echoes that req_id.
+    let mal2 = proc.send_raw_line(r#"{"req_id":777,"type":"does_not_exist"}"#);
+    assert_eq!(mal2.req_id, 777);
+    match mal2.payload {
+        Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+
+    // Session recovers cleanly after malformed input.
+    let repos = proc.call(Request::ListRepos {});
+    match repos.payload {
+        Response::Repos { repos } => assert!(repos.is_empty()),
+        other => panic!("expected Repos, got {other:?}"),
+    }
+
+    let status = proc.finish();
+    assert!(status.success(), "expected clean exit 0, got {status:?}");
+}
+
+#[test]
+fn explicit_serve_subcommand_works() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("lore.db");
+    let mut proc = LoredProcess::spawn(&db_path, "dev", None, true);
+    assert_eq!(proc.hello(), "dev");
+    assert!(proc.finish().success());
+}
+
+#[test]
+fn crud_global_ids_filters_and_sort_order() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("lore.db");
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+
+    let id1 = match proc
+        .call(Request::CreateItem {
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            title: "First billing issue".to_string(),
+            body: "body 1".to_string(),
+            branch: Some("main".to_string()),
+            commit_sha: Some("111111111111".to_string()),
+            tags: vec![
+                "Backend".to_string(),
+                " backend ".to_string(),
+                "P1".to_string(),
+            ],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => {
+            assert_eq!(detail.item.id, 1);
+            assert_eq!(detail.tags, vec!["backend", "p1"]);
+            detail.item.id
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    std::thread::sleep(Duration::from_millis(2));
+
+    let id2 = match proc
+        .call(Request::CreateItem {
+            repo: "auth".to_string(),
+            kind: ItemKind::Discussion,
+            title: "Token rotation".to_string(),
+            body: "body 2".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec!["security".to_string()],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => {
+            assert_eq!(detail.item.id, 2);
+            detail.item.id
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    std::thread::sleep(Duration::from_millis(2));
+
+    let id3 = match proc
+        .call(Request::CreateItem {
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            title: "Invoice rounding".to_string(),
+            body: "body 3".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec!["backend".to_string()],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => {
+            assert_eq!(detail.item.id, 3);
+            detail.item.id
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // ListRepos returns sorted distinct repo names.
+    match proc.call(Request::ListRepos {}).payload {
+        Response::Repos { repos } => assert_eq!(repos, vec!["auth", "billing"]),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Default sort order is pinned DESC, updated_at DESC => [3, 2, 1].
+    let ids = match proc
+        .call(Request::ListItems {
+            filter: ListItemsFilter::default(),
+        })
+        .payload
+    {
+        Response::Items { items } => items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(ids, vec![id3, id2, id1]);
+
+    // Pinning item 1 moves it to top while preserving updated_at.
+    let before_pin = match proc.call(Request::GetItem { id: id1 }).payload {
+        Response::ItemDetail { detail } => detail.item.updated_at,
+        other => panic!("unexpected {other:?}"),
+    };
+    std::thread::sleep(Duration::from_millis(2));
+    let after_pin = match proc
+        .call(Request::SetItemPinned {
+            id: id1,
+            pinned: true,
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => {
+            assert!(detail.item.pinned);
+            detail.item.updated_at
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(before_pin, after_pin, "pinning must preserve updated_at");
+
+    let ids_after_pin = match proc
+        .call(Request::ListItems {
+            filter: ListItemsFilter::default(),
+        })
+        .payload
+    {
+        Response::Items { items } => items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(ids_after_pin, vec![id1, id3, id2]);
+
+    // Closing item 2 bumps updated_at and filters properly.
+    std::thread::sleep(Duration::from_millis(2));
+    let closed_updated = match proc
+        .call(Request::SetItemStatus {
+            id: id2,
+            status: ItemStatus::Closed,
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => {
+            assert_eq!(detail.item.status, ItemStatus::Closed);
+            detail.item.updated_at
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(closed_updated > after_pin);
+
+    // Filter by repo + status + kind + tag + limit.
+    let filtered = match proc
+        .call(Request::ListItems {
+            filter: ListItemsFilter {
+                repo: Some("billing".to_string()),
+                status: Some(ItemStatus::Open),
+                kind: Some(ItemKind::Issue),
+                tag: Some("BACKEND".to_string()),
+                search: None,
+                limit: Some(1),
+            },
+        })
+        .payload
+    {
+        Response::Items { items } => items,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, id1);
+
+    // SetItemTags replaces and normalizes tags.
+    match proc
+        .call(Request::SetItemTags {
+            id: id1,
+            tags: vec![
+                "Urgent".to_string(),
+                "URGENT".to_string(),
+                "ops_1".to_string(),
+            ],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => assert_eq!(detail.tags, vec!["ops_1", "urgent"]),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    assert!(proc.finish().success());
+}
+
+#[test]
+fn multi_user_wal_and_author_permissions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("lore.db");
+
+    let mut alice = LoredProcess::spawn(&db_path, "alice", None, false);
+    let mut bob = LoredProcess::spawn(&db_path, "bob", None, false);
+    assert_eq!(alice.hello(), "alice");
+    assert_eq!(bob.hello(), "bob");
+
+    let item_id = match alice
+        .call(Request::CreateItem {
+            repo: "core".to_string(),
+            kind: ItemKind::Issue,
+            title: "Alice issue".to_string(),
+            body: "Original".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail.item.id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Bob can comment, tag, pin, and close Alice's item.
+    let bob_comment_id = match bob
+        .call(Request::AddComment {
+            item_id,
+            body: "Bob reply".to_string(),
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::CommentDetail { comment } => {
+            assert_eq!(comment.comment.author, "bob");
+            comment.comment.id
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(matches!(
+        bob.call(Request::SetItemTags {
+            id: item_id,
+            tags: vec!["triaged".to_string()],
+        })
+        .payload,
+        Response::ItemDetail { .. }
+    ));
+    assert!(matches!(
+        bob.call(Request::SetItemPinned {
+            id: item_id,
+            pinned: true,
+        })
+        .payload,
+        Response::ItemDetail { .. }
+    ));
+    assert!(matches!(
+        bob.call(Request::SetItemStatus {
+            id: item_id,
+            status: ItemStatus::Closed,
+        })
+        .payload,
+        Response::ItemDetail { .. }
+    ));
+
+    // Bob is forbidden from editing or deleting Alice's item.
+    assert!(matches!(
+        bob.call(Request::UpdateItem {
+            id: item_id,
+            title: Some("Hijacked".to_string()),
+            body: None,
+            kind: None,
+            code_refs: None,
+        })
+        .payload,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        bob.call(Request::DeleteItem { id: item_id }).payload,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    // Alice is forbidden from editing or deleting Bob's comment.
+    assert!(matches!(
+        alice
+            .call(Request::UpdateComment {
+                id: bob_comment_id,
+                body: "Nope".to_string(),
+                code_refs: None,
+            })
+            .payload,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        alice
+            .call(Request::DeleteComment { id: bob_comment_id })
+            .payload,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    // Bob can edit and delete his own comment.
+    assert!(matches!(
+        bob.call(Request::UpdateComment {
+            id: bob_comment_id,
+            body: "Bob edited".to_string(),
+            code_refs: None,
+        })
+        .payload,
+        Response::CommentDetail { .. }
+    ));
+    assert!(matches!(
+        bob.call(Request::DeleteComment { id: bob_comment_id }).payload,
+        Response::Deleted { id } if id == bob_comment_id
+    ));
+
+    // Alice can delete her own item.
+    assert!(matches!(
+        alice.call(Request::DeleteItem { id: item_id }).payload,
+        Response::Deleted { id } if id == item_id
+    ));
+
+    // Nonexistent item/comment return not_found.
+    assert!(matches!(
+        alice.call(Request::GetItem { id: 9999 }).payload,
+        Response::Error {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+    assert!(matches!(
+        alice.call(Request::DeleteComment { id: 9999 }).payload,
+        Response::Error {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+
+    assert!(alice.finish().success());
+    assert!(bob.finish().success());
+}
+
+#[test]
+fn code_refs_guardrails_bare_repo_fallback_and_immutability() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("lore.db");
+    let repos_dir = tmp.path().join("repos");
+    std::fs::create_dir_all(&repos_dir).expect("create repos dir");
+
+    let (sha1, sha2) = setup_bare_repo(&repos_dir, "billing");
+
+    let mut proc = LoredProcess::spawn(&db_path, "alice", Some(&repos_dir), false);
+    proc.hello();
+
+    let sixty_lines = (1..=60)
+        .map(|i| format!("resolved line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sixty_one_lines = (1..=61)
+        .map(|i| format!("resolved line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 61-line resolved ref is rejected.
+    assert!(matches!(
+        proc.call(Request::CreateItem {
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            title: "Too large".to_string(),
+            body: "body".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![CodeRefInput::Resolved {
+                ref_key: "src/sync.rs:1-61".to_string(),
+                commit_sha: sha2.clone(),
+                path: "src/sync.rs".to_string(),
+                start_line: 1,
+                end_line: 61,
+                highlight_line: None,
+                content: sixty_one_lines,
+            }],
+        })
+        .payload,
+        Response::Error {
+            code: ErrorCode::RefTooLarge,
+            ..
+        }
+    ));
+
+    // 60-line resolved ref + unresolved single-line (start/middle/EOF), 60-line range, and older commit.
+    let detail = match proc
+        .call(Request::CreateItem {
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            title: "Code ref snapshot test".to_string(),
+            body: "See refs".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![
+                CodeRefInput::Resolved {
+                    ref_key: "src/a.rs:1-60".to_string(),
+                    commit_sha: "deadbeef".to_string(),
+                    path: "src/a.rs".to_string(),
+                    start_line: 1,
+                    end_line: 60,
+                    highlight_line: None,
+                    content: sixty_lines,
+                },
+                CodeRefInput::Unresolved {
+                    ref_key: "src/sync.rs:1".to_string(),
+                    commit_spec: None,
+                    path: "src/sync.rs".to_string(),
+                    range: RefRange::SingleLine { line: 1 },
+                },
+                CodeRefInput::Unresolved {
+                    ref_key: "src/sync.rs:20".to_string(),
+                    commit_spec: None,
+                    path: "src/sync.rs".to_string(),
+                    range: RefRange::SingleLine { line: 20 },
+                },
+                CodeRefInput::Unresolved {
+                    ref_key: "src/sync.rs:70".to_string(),
+                    commit_spec: None,
+                    path: "src/sync.rs".to_string(),
+                    range: RefRange::SingleLine { line: 70 },
+                },
+                CodeRefInput::Unresolved {
+                    ref_key: "src/sync.rs:1-60".to_string(),
+                    commit_spec: None,
+                    path: "src/sync.rs".to_string(),
+                    range: RefRange::Range {
+                        start_line: 1,
+                        end_line: 60,
+                    },
+                },
+                CodeRefInput::Unresolved {
+                    ref_key: format!("{sha1}:src/sync.rs:20"),
+                    commit_spec: Some(sha1.clone()),
+                    path: "src/sync.rs".to_string(),
+                    range: RefRange::SingleLine { line: 20 },
+                },
+            ],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    assert_eq!(detail.code_refs.len(), 6);
+
+    // Start-of-file clamping: line 1 -> 1..=4
+    let r_start = &detail.code_refs[1];
+    assert_eq!((r_start.start_line, r_start.end_line), (1, 4));
+    assert_eq!(r_start.highlight_line, Some(1));
+    assert_eq!(r_start.commit_sha, sha2);
+
+    // Middle single-line HEAD ref: line 20 -> 17..=23 with updated content
+    let r_mid = &detail.code_refs[2];
+    assert_eq!((r_mid.start_line, r_mid.end_line), (17, 23));
+    assert_eq!(r_mid.highlight_line, Some(20));
+    assert_eq!(r_mid.commit_sha, sha2);
+    assert!(r_mid.content.contains("line 20 updated in head"));
+
+    // EOF clamping: line 70 -> 67..=70
+    let r_eof = &detail.code_refs[3];
+    assert_eq!((r_eof.start_line, r_eof.end_line), (67, 70));
+    assert_eq!(r_eof.highlight_line, Some(70));
+
+    // Explicit 60-line range
+    let r_range = &detail.code_refs[4];
+    assert_eq!((r_range.start_line, r_range.end_line), (1, 60));
+    assert_eq!(r_range.highlight_line, None);
+    assert_eq!(r_range.content.lines().count(), 60);
+
+    // Explicit older commit SHA1 differs from HEAD
+    let r_old = &detail.code_refs[5];
+    assert_eq!(r_old.commit_sha, sha1);
+    assert!(r_old.content.contains("line 20"));
+    assert!(!r_old.content.contains("updated in head"));
+
+    let item_id = detail.item.id;
+
+    // Attach a resolved ref to a comment as well.
+    let comment_detail = match proc
+        .call(Request::AddComment {
+            item_id,
+            body: "See comment snippet".to_string(),
+            code_refs: vec![CodeRefInput::Resolved {
+                ref_key: "src/c.rs:5".to_string(),
+                commit_sha: sha2.clone(),
+                path: "src/c.rs".to_string(),
+                start_line: 5,
+                end_line: 5,
+                highlight_line: Some(5),
+                content: "comment_snippet_token".to_string(),
+            }],
+        })
+        .payload
+    {
+        Response::CommentDetail { comment } => comment,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(comment_detail.code_refs.len(), 1);
+
+    // Unresolved 61-line range fails with ref_too_large.
+    assert!(matches!(
+        proc.call(Request::AddComment {
+            item_id,
+            body: "too big".to_string(),
+            code_refs: vec![CodeRefInput::Unresolved {
+                ref_key: "src/sync.rs:1-61".to_string(),
+                commit_spec: None,
+                path: "src/sync.rs".to_string(),
+                range: RefRange::Range {
+                    start_line: 1,
+                    end_line: 61,
+                },
+            }],
+        })
+        .payload,
+        Response::Error {
+            code: ErrorCode::RefTooLarge,
+            ..
+        }
+    ));
+
+    // Error cases: missing file, out-of-range line, unknown commit, missing repo.
+    for bad in [
+        CodeRefInput::Unresolved {
+            ref_key: "src/missing.rs:1".to_string(),
+            commit_spec: None,
+            path: "src/missing.rs".to_string(),
+            range: RefRange::SingleLine { line: 1 },
+        },
+        CodeRefInput::Unresolved {
+            ref_key: "src/sync.rs:999".to_string(),
+            commit_spec: None,
+            path: "src/sync.rs".to_string(),
+            range: RefRange::SingleLine { line: 999 },
+        },
+        CodeRefInput::Unresolved {
+            ref_key: "nonexistent:src/sync.rs:1".to_string(),
+            commit_spec: Some("nonexistent".to_string()),
+            path: "src/sync.rs".to_string(),
+            range: RefRange::SingleLine { line: 1 },
+        },
+    ] {
+        assert!(matches!(
+            proc.call(Request::AddComment {
+                item_id,
+                body: "bad ref".to_string(),
+                code_refs: vec![bad],
+            })
+            .payload,
+            Response::Error {
+                code: ErrorCode::RefResolutionFailed,
+                ..
+            }
+        ));
+    }
+
+    // Delete the bare repo completely; saved snapshots must remain intact!
+    std::fs::remove_dir_all(&repos_dir).expect("delete bare repos");
+    let reloaded = match proc.call(Request::GetItem { id: item_id }).payload {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(reloaded.code_refs.len(), 6);
+    assert!(
+        reloaded.code_refs[2]
+            .content
+            .contains("line 20 updated in head")
+    );
+    assert_eq!(
+        reloaded.comments[0].code_refs[0].content,
+        "comment_snippet_token"
+    );
+
+    assert!(proc.finish().success());
+}
+
+#[test]
+fn fts5_search_indexing_updates_filters_and_special_chars() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("lore.db");
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+
+    let id1 = match proc
+        .call(Request::CreateItem {
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            title: "Retry-backoff titletoken".to_string(),
+            body: "Mentions src/sync.rs:112 and bodytoken".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec!["backend".to_string()],
+            code_refs: vec![CodeRefInput::Resolved {
+                ref_key: "src/sync.rs:112".to_string(),
+                commit_sha: "abcdef".to_string(),
+                path: "src/sync.rs".to_string(),
+                start_line: 112,
+                end_line: 112,
+                highlight_line: Some(112),
+                content: "fn snippettoken() {}".to_string(),
+            }],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail.item.id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let comment_id = match proc
+        .call(Request::AddComment {
+            item_id: id1,
+            body: "commenttoken discovered here".to_string(),
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::CommentDetail { comment } => comment.comment.id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let search =
+        |proc: &mut LoredProcess, query: &str, repo: Option<&str>, tag: Option<&str>| match proc
+            .call(Request::ListItems {
+                filter: ListItemsFilter {
+                    repo: repo.map(str::to_string),
+                    status: None,
+                    kind: None,
+                    tag: tag.map(str::to_string),
+                    search: Some(query.to_string()),
+                    limit: None,
+                },
+            })
+            .payload
+        {
+            Response::Items { items } => items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            other => panic!("unexpected search response for {query:?}: {other:?}"),
+        };
+
+    for token in ["titletoken", "bodytoken", "commenttoken", "snippettoken"] {
+        assert_eq!(
+            search(&mut proc, token, None, None),
+            vec![id1],
+            "token={token}"
+        );
+    }
+
+    // Combined filters.
+    assert_eq!(
+        search(&mut proc, "titletoken", Some("billing"), Some("backend")),
+        vec![id1]
+    );
+    assert!(search(&mut proc, "titletoken", Some("other"), Some("backend")).is_empty());
+    assert!(search(&mut proc, "titletoken", Some("billing"), Some("frontend")).is_empty());
+
+    // Special-character queries must never error.
+    assert_eq!(search(&mut proc, "src/sync.rs:112", None, None), vec![id1]);
+    assert_eq!(search(&mut proc, "retry-backoff", None, None), vec![id1]);
+    assert!(search(&mut proc, "\"unclosed", None, None).is_empty());
+    assert!(search(&mut proc, "---", None, None).is_empty());
+
+    // Updating item re-syncs FTS5.
+    assert!(matches!(
+        proc.call(Request::UpdateItem {
+            id: id1,
+            title: Some("New heading".to_string()),
+            body: Some("updatedbodytoken".to_string()),
+            kind: None,
+            code_refs: None,
+        })
+        .payload,
+        Response::ItemDetail { .. }
+    ));
+    assert!(search(&mut proc, "titletoken", None, None).is_empty());
+    assert_eq!(search(&mut proc, "updatedbodytoken", None, None), vec![id1]);
+
+    // Updating and deleting comment re-syncs FTS5.
+    assert!(matches!(
+        proc.call(Request::UpdateComment {
+            id: comment_id,
+            body: "editedcommenttoken".to_string(),
+            code_refs: None,
+        })
+        .payload,
+        Response::CommentDetail { .. }
+    ));
+    assert!(search(&mut proc, "commenttoken", None, None).is_empty());
+    assert_eq!(
+        search(&mut proc, "editedcommenttoken", None, None),
+        vec![id1]
+    );
+
+    assert!(matches!(
+        proc.call(Request::DeleteComment { id: comment_id }).payload,
+        Response::Deleted { .. }
+    ));
+    assert!(search(&mut proc, "editedcommenttoken", None, None).is_empty());
+
+    // Deleting item removes it from FTS5.
+    assert!(matches!(
+        proc.call(Request::DeleteItem { id: id1 }).payload,
+        Response::Deleted { .. }
+    ));
+    assert!(search(&mut proc, "updatedbodytoken", None, None).is_empty());
+
+    assert!(proc.finish().success());
+}

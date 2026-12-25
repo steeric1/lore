@@ -1,0 +1,11 @@
+[package]
+name = "lore-client"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lore"
+path = "src/main.rs"
+
+[dependencies]
+lore-protocol.workspace = true
