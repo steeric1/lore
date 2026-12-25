@@ -111,6 +111,11 @@ pub fn draw(
 ) {
     let area = frame.area();
     app.terminal_width = area.width;
+    app.list_area = None;
+    app.preview.area = None;
+    if let Some(thread) = &mut app.thread {
+        thread.feed_area = None;
+    }
 
     let disconnected_height = u16::from(matches!(
         app.connection,
@@ -390,12 +395,13 @@ fn format_list_row(
 
 fn draw_items_list(
     frame: &mut Frame<'_>,
-    app: &App,
+    app: &mut App,
     area: Rect,
     show_repo: bool,
     focused: bool,
     now: DateTime<Utc>,
 ) {
+    app.list_area = Some(area);
     let block = pane_block(" Issues & Discussions ", focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -436,12 +442,13 @@ fn draw_items_list(
 
 fn draw_preview_pane(
     frame: &mut Frame<'_>,
-    app: &App,
+    app: &mut App,
     cache: &mut ThreadRenderCache,
     area: Rect,
     focused: bool,
     now: DateTime<Utc>,
 ) {
+    app.preview.area = Some(area);
     let title = match app.selected_item() {
         Some(item) => format!(" Preview #{} — Enter to open ", item.id),
         None => " Preview ".to_string(),
@@ -450,7 +457,8 @@ fn draw_preview_pane(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let Some(detail) = &app.preview.detail else {
+    let Some(detail) = app.preview.detail.clone() else {
+        app.preview.reset_scroll();
         let msg = if app.preview.loading {
             "Loading preview…"
         } else if app.items.is_empty() {
@@ -473,20 +481,45 @@ fn draw_preview_pane(
     let [meta_area, feed_area] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(inner);
 
-    let meta_lines = build_compact_meta_lines(detail, now);
+    let meta_lines = build_compact_meta_lines(&detail, now);
     frame.render_widget(Paragraph::new(meta_lines), meta_area);
 
+    // Reserve 1 column for scrollbar when overflowing.
+    let content_width = feed_area.width.saturating_sub(1);
     let rendered = cache.get_or_render_preview(
-        detail,
-        feed_area.width,
+        &detail,
+        content_width,
         &app.preview.stale_badges,
         app.preview.stale_rev,
         now,
     );
+    let total_lines = u16::try_from(rendered.lines.len()).unwrap_or(u16::MAX);
+    let viewport_height = feed_area.height;
+    let lines = rendered.lines.clone();
+
+    app.preview.viewport_height = viewport_height;
+    app.preview.total_lines = total_lines;
+    app.preview.clamp_scroll();
+    let scroll = app.preview.scroll;
+
+    let text_area = Rect {
+        width: content_width,
+        ..feed_area
+    };
     frame.render_widget(
-        Paragraph::new(Text::from(rendered.lines.clone())),
-        feed_area,
+        Paragraph::new(Text::from(lines)).scroll((scroll, 0)),
+        text_area,
     );
+
+    if total_lines > viewport_height {
+        let mut sb_state =
+            ScrollbarState::new(usize::from(total_lines.saturating_sub(viewport_height)))
+                .position(usize::from(scroll));
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None);
+        frame.render_stateful_widget(scrollbar, feed_area, &mut sb_state);
+    }
 }
 
 fn build_compact_meta_lines(detail: &ThreadDetail, now: DateTime<Utc>) -> Vec<Line<'static>> {
@@ -640,6 +673,7 @@ fn draw_thread_view(
     let lines = rendered.lines.clone();
 
     let scroll = if let Some(thread_mut) = &mut app.thread {
+        thread_mut.feed_area = Some(feed_area);
         thread_mut.viewport_height = viewport_height;
         thread_mut.total_lines = total_lines;
         thread_mut.ref_count = ref_spans.len();

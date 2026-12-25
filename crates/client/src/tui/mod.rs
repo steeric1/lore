@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::Utc;
 use crossterm::cursor;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -33,6 +33,22 @@ use crate::tui::state::{App, DraftKind, DraftSubmission, EditorOutcome, PendingD
 use crate::tui::worker::{TuiWorker, WorkerRequest};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_EVENTS_PER_FRAME: usize = 64;
+
+struct MouseCaptureGuard;
+
+impl MouseCaptureGuard {
+    fn enable() -> Result<Self> {
+        execute!(std::io::stdout(), EnableMouseCapture)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MouseCaptureGuard {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
+}
 
 fn dispatch_all(worker: &TuiWorker, reqs: Vec<WorkerRequest>) {
     for req in reqs {
@@ -46,11 +62,20 @@ where
     F: FnOnce() -> T,
 {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, cursor::Show)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    )?;
 
     let out = f();
 
-    let enter_res = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let enter_res = execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    );
     let raw_res = enable_raw_mode();
     let clear_res = terminal.clear();
     enter_res?;
@@ -351,6 +376,7 @@ pub fn run_tui(
     let mut cache = ThreadRenderCache::with_background_highlighter();
 
     let result = ratatui::run(|terminal| -> Result<()> {
+        let _mouse_guard = MouseCaptureGuard::enable()?;
         if let Ok(size) = terminal.size() {
             app.terminal_width = size.width;
         }
@@ -369,20 +395,37 @@ pub fn run_tui(
             terminal.draw(|frame| render::draw(frame, &mut app, &mut cache, Utc::now()))?;
 
             if event::poll(POLL_INTERVAL)? {
-                match event::read()? {
-                    Event::Key(key) => {
-                        let reqs = app.handle_key(key);
-                        dispatch_all(&worker, reqs);
-                        while let Some(action) = app.take_ui_action() {
-                            let action_reqs = execute_ui_action(terminal, &mut app, action)?;
-                            dispatch_all(&worker, action_reqs);
+                let mut processed = 0usize;
+                loop {
+                    let mut ran_ui_action = false;
+                    match event::read()? {
+                        Event::Key(key) => {
+                            let reqs = app.handle_key(key);
+                            dispatch_all(&worker, reqs);
+                            while let Some(action) = app.take_ui_action() {
+                                ran_ui_action = true;
+                                let action_reqs = execute_ui_action(terminal, &mut app, action)?;
+                                dispatch_all(&worker, action_reqs);
+                            }
                         }
+                        Event::Mouse(mouse) => {
+                            let reqs = app.handle_mouse(mouse, Instant::now());
+                            dispatch_all(&worker, reqs);
+                        }
+                        Event::Resize(width, _) => {
+                            let reqs = app.on_resize(width);
+                            dispatch_all(&worker, reqs);
+                        }
+                        _ => {}
                     }
-                    Event::Resize(width, _) => {
-                        let reqs = app.on_resize(width);
-                        dispatch_all(&worker, reqs);
+                    processed += 1;
+                    if ran_ui_action
+                        || app.should_quit
+                        || processed >= MAX_EVENTS_PER_FRAME
+                        || !event::poll(Duration::ZERO)?
+                    {
+                        break;
                     }
-                    _ => {}
                 }
             }
 

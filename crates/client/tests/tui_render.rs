@@ -1063,7 +1063,7 @@ fn comment_dividers_span_inner_width_and_recalculate_on_resize() {
         "comment author 'bob' should immediately follow resized divider without wrapping"
     );
 
-    // Wide split-pane Preview pane (140x36): no scrollbar, equals preview_rect.width - 2.
+    // Wide split-pane Preview pane (140x36): reserves 1 column for scrollbar -> preview_rect.width - 3.
     let mut list_app = App::new(Some(sample_git_ctx()), None);
     let init_reqs = list_app.handle_worker_event(WorkerEvent::Connected {
         user: "alice".into(),
@@ -1103,7 +1103,7 @@ fn comment_dividers_span_inner_width_and_recalculate_on_resize() {
         preview_rect.width - 2,
         preview_rect.height - 2,
     );
-    let expected_preview_w = usize::from(preview_rect.width - 2);
+    let expected_preview_w = usize::from(preview_rect.width - 3);
     let (prev_y, prev_run) =
         find_divider_row(&split_buf, preview_inner).expect("preview pane divider");
     assert_eq!(prev_run, expected_preview_w);
@@ -1553,4 +1553,190 @@ let retries = 3;
         has_rgb_on_row_containing(&wide_buf, "backoff = 0;"),
         "@ref card should remain syntax-highlighted in wide Preview Pane"
     );
+}
+
+#[test]
+fn mouse_wheel_scrolls_dual_pane_preview_list_and_thread_view() {
+    use std::time::Instant;
+
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use lore_client::tui::state::MOUSE_SCROLL_COALESCE;
+
+    let mouse_scroll = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut now = Instant::now();
+    let mut next_notch = || {
+        now += MOUSE_SCROLL_COALESCE;
+        now
+    };
+
+    let mut long_detail = sample_thread_detail();
+    long_detail.item.body = (1..=50)
+        .map(|i| format!("LINE_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let mut second_detail = sample_thread_detail();
+    second_detail.item.id = 17;
+    second_detail.item.title = "Queue compaction strategy".into();
+    second_detail.item.body = "SECOND_ITEM_TOP".into();
+
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+
+    let init_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+    let resize_reqs = app.on_resize(140);
+    let preview_seq = match resize_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            target: LoadTarget::PreviewPane,
+            ..
+        } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: long_detail.clone(),
+    });
+
+    // Initial wide render shows LINE_01 and populates hit-test rects.
+    let initial_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    let initial_text = buffer_text(&initial_buf);
+    assert!(initial_text.contains("LINE_01"));
+    assert!(!initial_text.contains("LINE_50"));
+    let preview_area = app.preview.area.expect("preview hit-test rect populated");
+    let list_area = app.list_area.expect("list hit-test rect populated");
+
+    // Scroll down in preview by 3 distinct ticks -> 9 lines.
+    // A 3-event burst within 1 ms on the first tick collapses to 1 logical step.
+    let px = preview_area.x + 2;
+    let py = preview_area.y + 6;
+    let burst_t = next_notch();
+    for ms in [0, 0, 1] {
+        let _ = app.handle_mouse(
+            mouse_scroll(MouseEventKind::ScrollDown, px, py),
+            burst_t + Duration::from_millis(ms),
+        );
+    }
+    assert_eq!(app.preview.scroll, 3);
+    for _ in 0..2 {
+        let _ = app.handle_mouse(
+            mouse_scroll(MouseEventKind::ScrollDown, px, py),
+            next_notch(),
+        );
+    }
+    assert_eq!(app.preview.scroll, 9);
+    let scrolled_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    let scrolled_text = buffer_text(&scrolled_buf);
+    assert!(!scrolled_text.contains("LINE_01"));
+    assert!(scrolled_text.contains("LINE_06"));
+
+    // Vertical scrollbar track/thumb renders on the rightmost inner column of Preview.
+    let sb_x = preview_area.x + preview_area.width - 2;
+    let has_scrollbar = (preview_area.y + 4..preview_area.y + preview_area.height - 1).any(|y| {
+        let sym = scrolled_buf[(sb_x, y)].symbol();
+        sym == "█" || sym == "│" || sym == "║"
+    });
+    assert!(
+        has_scrollbar,
+        "expected vertical scrollbar on overflowing preview pane"
+    );
+
+    // Scroll back up to top.
+    for _ in 0..5 {
+        let _ = app.handle_mouse(mouse_scroll(MouseEventKind::ScrollUp, px, py), next_notch());
+    }
+    assert_eq!(app.preview.scroll, 0);
+    let top_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    assert!(buffer_text(&top_buf).contains("LINE_01"));
+
+    // Scroll preview down again, then wheel down on List pane with a 3-event burst to verify
+    // it switches by only 1 item and resets preview scroll.
+    let _ = app.handle_mouse(
+        mouse_scroll(MouseEventKind::ScrollDown, px, py),
+        next_notch(),
+    );
+    assert_eq!(app.preview.scroll, 3);
+    let list_burst_t = next_notch();
+    for ms in [0, 0, 1] {
+        let _ = app.handle_mouse(
+            mouse_scroll(MouseEventKind::ScrollDown, list_area.x + 2, list_area.y + 2),
+            list_burst_t + Duration::from_millis(ms),
+        );
+    }
+    assert_eq!(app.selected_idx, Some(1));
+    let flush_reqs = app.flush_preview_debounce();
+    let second_seq = match flush_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            id: 17,
+            target: LoadTarget::PreviewPane,
+        } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: second_seq,
+        target: LoadTarget::PreviewPane,
+        detail: second_detail,
+    });
+    assert_eq!(app.preview.scroll, 0);
+    let switched_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    assert!(buffer_text(&switched_buf).contains("SECOND_ITEM_TOP"));
+
+    // Narrow terminal clears preview.area and ignores scroll at old preview coordinates.
+    let _ = app.on_resize(80);
+    let _ = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert!(app.preview.area.is_none());
+    let _ = app.handle_mouse(
+        mouse_scroll(MouseEventKind::ScrollDown, px, py),
+        next_notch(),
+    );
+    assert_eq!(app.preview.scroll, 0);
+
+    // Open Thread View on item #42 (re-seeded via ItemLoaded) and wheel scroll feed.
+    let _ = app.handle_key(key(KeyCode::Char('k')));
+    let open_reqs = app.handle_key(key(KeyCode::Enter));
+    let open_seq = match open_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            target: LoadTarget::ThreadView,
+            ..
+        } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: open_seq,
+        target: LoadTarget::ThreadView,
+        detail: long_detail,
+    });
+    let thread_top_buf = render_to_buffer(&mut app, &mut cache, 100, 36);
+    assert!(buffer_text(&thread_top_buf).contains("LINE_01"));
+    let feed_area = app
+        .thread
+        .as_ref()
+        .and_then(|t| t.feed_area)
+        .expect("thread feed hit-test rect populated");
+    let _ = app.handle_mouse(
+        mouse_scroll(MouseEventKind::ScrollDown, feed_area.x + 2, feed_area.y + 4),
+        next_notch(),
+    );
+    assert_eq!(app.thread.as_ref().unwrap().scroll, 3);
+    let thread_scrolled_buf = render_to_buffer(&mut app, &mut cache, 100, 36);
+    assert!(!buffer_text(&thread_scrolled_buf).contains("LINE_01"));
 }

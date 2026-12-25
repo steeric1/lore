@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use lore_protocol::{
     CodeRef, CodeRefInput, CommentDetail, ItemKind, ItemStatus, ItemSummary, ListItemsFilter,
     ThreadDetail, normalize_tag, normalize_tags, validate_repo_relative_path,
 };
+use ratatui::layout::{Position, Rect};
 
 use crate::clipboard::CopyMethod;
 use crate::editor::DraftFile;
@@ -26,6 +27,26 @@ pub const WIDE_SPLIT_THRESHOLD: u16 = 120;
 
 /// Delay before fetching the Thread Preview pane while moving selection in wide mode.
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Lines scrolled per mouse wheel notch in Preview and Thread views.
+pub const MOUSE_SCROLL_LINES: u16 = 3;
+
+/// Coalescing window to collapse multi-event wheel bursts from terminal scroll multipliers
+/// (e.g. Zed / Alacritty default 3x) into a single logical wheel tick.
+pub const MOUSE_SCROLL_COALESCE: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseScrollTarget {
+    List,
+    Preview,
+    Thread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseScrollDir {
+    Up,
+    Down,
+}
 
 /// Current transport session state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,6 +366,7 @@ pub struct ThreadState {
     pub stale_rev: u64,
     pub total_lines: u16,
     pub viewport_height: u16,
+    pub feed_area: Option<Rect>,
 }
 
 impl ThreadState {
@@ -361,6 +383,7 @@ impl ThreadState {
             stale_rev: 0,
             total_lines: 0,
             viewport_height: 0,
+            feed_area: None,
         }
     }
 
@@ -377,6 +400,7 @@ impl ThreadState {
             stale_rev: 0,
             total_lines: 0,
             viewport_height: 0,
+            feed_area: None,
         }
     }
 
@@ -393,6 +417,7 @@ impl ThreadState {
             stale_rev: 0,
             total_lines: 0,
             viewport_height: 0,
+            feed_area: None,
         }
     }
 
@@ -440,6 +465,26 @@ pub struct PreviewState {
     pub stale_badges: HashMap<i64, String>,
     pub stale_rev: u64,
     pub pending_fetch: Option<(i64, Instant)>,
+    pub scroll: u16,
+    pub total_lines: u16,
+    pub viewport_height: u16,
+    pub area: Option<Rect>,
+}
+
+impl PreviewState {
+    pub fn max_scroll(&self) -> u16 {
+        self.total_lines.saturating_sub(self.viewport_height)
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    pub fn reset_scroll(&mut self) {
+        self.scroll = 0;
+        self.total_lines = 0;
+        self.viewport_height = 0;
+    }
 }
 
 /// Complete application state for the `lore` Ratatui TUI.
@@ -465,6 +510,8 @@ pub struct App {
     pub show_help: bool,
     pub should_quit: bool,
     pub terminal_width: u16,
+    pub list_area: Option<Rect>,
+    last_mouse_scroll: Option<(MouseScrollTarget, MouseScrollDir, Instant)>,
     next_seq: u64,
     list_seq: u64,
     list_loaded_seq: u64,
@@ -514,6 +561,8 @@ impl App {
             show_help: false,
             should_quit: false,
             terminal_width: 0,
+            list_area: None,
+            last_mouse_scroll: None,
             next_seq: 1,
             list_seq: 0,
             list_loaded_seq: 0,
@@ -568,9 +617,13 @@ impl App {
     fn request_preview(&mut self, id: i64) -> WorkerRequest {
         let seq = self.alloc_seq();
         self.preview_seq = seq;
+        let switching = self.preview.item_id != Some(id);
         self.preview.pending_fetch = None;
         self.preview.item_id = Some(id);
         self.preview.loading = true;
+        if switching {
+            self.preview.reset_scroll();
+        }
         WorkerRequest::GetItem {
             seq,
             id,
@@ -610,6 +663,7 @@ impl App {
             self.preview.stale_badges.clear();
             self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
             self.preview.pending_fetch = None;
+            self.preview.reset_scroll();
             return Vec::new();
         };
 
@@ -623,6 +677,9 @@ impl App {
                     || self.preview.detail.as_ref() != Some(detail)
                     || self.preview.stale_badges != thread.stale_badges)
             {
+                if self.preview.item_id != Some(selected.id) {
+                    self.preview.reset_scroll();
+                }
                 self.preview.item_id = Some(selected.id);
                 self.preview.detail = Some(detail.clone());
                 self.preview.loading = false;
@@ -640,6 +697,7 @@ impl App {
             self.preview.stale_badges.clear();
             self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
             self.preview.pending_fetch = None;
+            self.preview.reset_scroll();
             if connected {
                 return vec![self.request_preview(selected.id)];
             }
@@ -669,6 +727,7 @@ impl App {
             self.preview.detail = None;
             self.preview.loading = false;
             self.preview.pending_fetch = None;
+            self.preview.reset_scroll();
             return;
         };
         if !self.preview_needs_refresh(&selected)
@@ -772,6 +831,92 @@ impl App {
             View::List => self.handle_list_key(key),
             View::Thread => self.handle_thread_key(key),
         }
+    }
+
+    fn accept_mouse_scroll(
+        &mut self,
+        target: MouseScrollTarget,
+        dir: MouseScrollDir,
+        now: Instant,
+    ) -> bool {
+        if let Some((prev_target, prev_dir, prev_at)) = self.last_mouse_scroll
+            && prev_target == target
+            && prev_dir == dir
+            && now.saturating_duration_since(prev_at) < MOUSE_SCROLL_COALESCE
+        {
+            return false;
+        }
+        self.last_mouse_scroll = Some((target, dir, now));
+        true
+    }
+
+    /// Handles a mouse event, scrolling the hovered pane when wheel events occur.
+    ///
+    /// Coalesces rapid same-pane, same-direction wheel bursts within [`MOUSE_SCROLL_COALESCE`]
+    /// so terminals with wheel multipliers (e.g. Zed / Alacritty) match single-event terminals.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, now: Instant) -> Vec<WorkerRequest> {
+        if self.show_help || self.draft_recovery.is_some() || self.edit_picker.is_some() {
+            return Vec::new();
+        }
+        let dir = match mouse.kind {
+            MouseEventKind::ScrollDown => MouseScrollDir::Down,
+            MouseEventKind::ScrollUp => MouseScrollDir::Up,
+            _ => return Vec::new(),
+        };
+        let pos = Position::new(mouse.column, mouse.row);
+
+        match self.view {
+            View::List => {
+                if self.preview.area.is_some_and(|r| r.contains(pos))
+                    && self.preview.detail.is_some()
+                {
+                    if !self.accept_mouse_scroll(MouseScrollTarget::Preview, dir, now) {
+                        return Vec::new();
+                    }
+                    if dir == MouseScrollDir::Down {
+                        self.preview.scroll =
+                            self.preview.scroll.saturating_add(MOUSE_SCROLL_LINES);
+                        self.preview.clamp_scroll();
+                    } else {
+                        self.preview.scroll =
+                            self.preview.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+                    }
+                } else if self.list_area.is_some_and(|r| r.contains(pos)) && !self.items.is_empty()
+                {
+                    if !self.accept_mouse_scroll(MouseScrollTarget::List, dir, now) {
+                        return Vec::new();
+                    }
+                    let next = if dir == MouseScrollDir::Down {
+                        self.selected_idx
+                            .map_or(0, |i| (i + 1).min(self.items.len() - 1))
+                    } else {
+                        self.selected_idx.map_or(0, |i| i.saturating_sub(1))
+                    };
+                    if self.selected_idx != Some(next) {
+                        self.selected_idx = Some(next);
+                        self.schedule_preview_for_selection();
+                    }
+                }
+            }
+            View::Thread => {
+                let hit_feed = self.thread.as_ref().is_some_and(|t| {
+                    t.detail.is_some() && t.feed_area.is_some_and(|r| r.contains(pos))
+                });
+                if hit_feed
+                    && self.accept_mouse_scroll(MouseScrollTarget::Thread, dir, now)
+                    && let Some(thread) = &mut self.thread
+                {
+                    if dir == MouseScrollDir::Down {
+                        thread.scroll = thread.scroll.saturating_add(MOUSE_SCROLL_LINES);
+                        thread.clamp_scroll();
+                    } else {
+                        thread.scroll = thread.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+                    }
+                }
+            }
+        }
+
+        Vec::new()
     }
 
     fn handle_draft_recovery_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
@@ -1627,6 +1772,7 @@ impl App {
                     self.preview.detail = None;
                     self.preview.loading = false;
                     self.preview.pending_fetch = None;
+                    self.preview.reset_scroll();
                     return Vec::new();
                 }
 
@@ -1686,6 +1832,11 @@ impl App {
                     LoadTarget::PreviewPane => {
                         if seq < self.preview_seq {
                             return Vec::new();
+                        }
+                        let switching =
+                            self.preview.detail.as_ref().map(|d| d.item.id) != Some(detail.item.id);
+                        if switching {
+                            self.preview.reset_scroll();
                         }
                         self.preview.item_id = Some(detail.item.id);
                         self.preview.detail = Some(detail.clone());
@@ -2794,5 +2945,274 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    fn mouse_scroll(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_preview_list_and_thread_with_clamping() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items: vec![sample_summary(1, false), sample_summary(2, false)],
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec!["bug"]),
+        });
+
+        app.list_area = Some(Rect::new(0, 1, 56, 30));
+        app.preview.area = Some(Rect::new(56, 1, 84, 30));
+        app.preview.total_lines = 10;
+        app.preview.viewport_height = 5;
+
+        let mut now = Instant::now();
+        let mut tick = || {
+            now += MOUSE_SCROLL_COALESCE;
+            now
+        };
+
+        // Scroll down/up over preview clamps at [0, max_scroll].
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 60, 5), tick());
+        assert_eq!(app.preview.scroll, MOUSE_SCROLL_LINES);
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 60, 5), tick());
+        assert_eq!(app.preview.scroll, 5);
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollUp, 60, 5), tick());
+        assert_eq!(app.preview.scroll, 2);
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollUp, 60, 5), tick());
+        assert_eq!(app.preview.scroll, 0);
+
+        // Non-scroll events and events outside hit-test rects are ignored.
+        app.handle_mouse(mouse_scroll(MouseEventKind::Moved, 60, 5), tick());
+        app.handle_mouse(
+            mouse_scroll(
+                MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                60,
+                5,
+            ),
+            tick(),
+        );
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 60, 0), tick());
+        assert_eq!(app.preview.scroll, 0);
+        assert_eq!(app.selected_idx, Some(0));
+
+        // Modals block wheel scrolling.
+        app.show_help = true;
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 60, 5), tick());
+        assert_eq!(app.preview.scroll, 0);
+        app.show_help = false;
+
+        app.edit_picker = Some(EditPickerState {
+            targets: vec![],
+            selected: 0,
+        });
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 60, 5), tick());
+        assert_eq!(app.preview.scroll, 0);
+        app.edit_picker = None;
+
+        app.draft_recovery = Some(PendingDraft {
+            kind: DraftKind::Reply {
+                item_id: 1,
+                item_title: "Item 1".into(),
+                repo: "billing".into(),
+            },
+            draft_path: PathBuf::from("/tmp/draft.md"),
+            error_message: "err".into(),
+        });
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 60, 5), tick());
+        assert_eq!(app.preview.scroll, 0);
+        app.draft_recovery = None;
+
+        // Scroll over list moves selection by 1 and schedules preview fetch only on change.
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 5), tick());
+        assert_eq!(app.selected_idx, Some(1));
+        assert!(matches!(app.preview.pending_fetch, Some((2, _))));
+        app.preview.pending_fetch = None;
+        // At bottom bound: no change and no new debounce scheduled.
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 5), tick());
+        assert_eq!(app.selected_idx, Some(1));
+        assert!(app.preview.pending_fetch.is_none());
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollUp, 10, 5), tick());
+        assert_eq!(app.selected_idx, Some(0));
+
+        // Full-screen Thread View wheel scrolling over feed_area.
+        app.view = View::Thread;
+        let mut thread =
+            ThreadState::from_loaded(sample_detail(1, ItemStatus::Open, false, vec!["bug"]));
+        thread.feed_area = Some(Rect::new(0, 6, 100, 20));
+        thread.total_lines = 10;
+        thread.viewport_height = 5;
+        app.thread = Some(thread);
+
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 10), tick());
+        assert_eq!(app.thread.as_ref().unwrap().scroll, MOUSE_SCROLL_LINES);
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 10), tick());
+        assert_eq!(app.thread.as_ref().unwrap().scroll, 5);
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollUp, 10, 10), tick());
+        assert_eq!(app.thread.as_ref().unwrap().scroll, 2);
+        // Outside feed_area is ignored.
+        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 2), tick());
+        assert_eq!(app.thread.as_ref().unwrap().scroll, 2);
+    }
+
+    #[test]
+    fn mouse_wheel_coalesces_terminal_bursts_across_all_panes() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items: (1..=10).map(|id| sample_summary(id, false)).collect(),
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec!["bug"]),
+        });
+
+        app.list_area = Some(Rect::new(0, 1, 56, 30));
+        app.preview.area = Some(Rect::new(56, 1, 84, 30));
+        app.preview.total_lines = 40;
+        app.preview.viewport_height = 5;
+
+        let t0 = Instant::now();
+
+        // 3 back-to-back ScrollDown events within 1 ms on List move by exactly 1 item.
+        for ms in [0, 0, 1] {
+            app.handle_mouse(
+                mouse_scroll(MouseEventKind::ScrollDown, 10, 5),
+                t0 + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(app.selected_idx, Some(1));
+
+        // Switching to Preview within 1 ms is accepted immediately, and its 3-event burst
+        // scrolls by exactly MOUSE_SCROLL_LINES (3).
+        for ms in [2, 2, 3] {
+            app.handle_mouse(
+                mouse_scroll(MouseEventKind::ScrollDown, 60, 5),
+                t0 + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(app.preview.scroll, MOUSE_SCROLL_LINES);
+
+        // Reversing direction within 1 ms is accepted immediately.
+        app.handle_mouse(
+            mouse_scroll(MouseEventKind::ScrollUp, 60, 5),
+            t0 + Duration::from_millis(4),
+        );
+        assert_eq!(app.preview.scroll, 0);
+
+        // Distinct wheel notch after MOUSE_SCROLL_COALESCE advances normally.
+        app.handle_mouse(
+            mouse_scroll(MouseEventKind::ScrollDown, 10, 5),
+            t0 + MOUSE_SCROLL_COALESCE,
+        );
+        assert_eq!(app.selected_idx, Some(2));
+
+        // Continuous events every 10 ms advance at accepted timestamps (0 ms, 30 ms) without stalling.
+        let t1 = t0 + Duration::from_secs(1);
+        for ms in [0, 10, 20, 30] {
+            app.handle_mouse(
+                mouse_scroll(MouseEventKind::ScrollDown, 60, 5),
+                t1 + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(app.preview.scroll, MOUSE_SCROLL_LINES * 2);
+
+        // Thread View also collapses a 3-event burst into 1 logical step, then advances after window.
+        app.view = View::Thread;
+        let mut thread =
+            ThreadState::from_loaded(sample_detail(1, ItemStatus::Open, false, vec!["bug"]));
+        thread.feed_area = Some(Rect::new(0, 6, 100, 20));
+        thread.total_lines = 40;
+        thread.viewport_height = 5;
+        app.thread = Some(thread);
+
+        let t2 = t1 + Duration::from_secs(1);
+        for ms in [0, 0, 1] {
+            app.handle_mouse(
+                mouse_scroll(MouseEventKind::ScrollDown, 10, 10),
+                t2 + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(app.thread.as_ref().unwrap().scroll, MOUSE_SCROLL_LINES);
+        app.handle_mouse(
+            mouse_scroll(MouseEventKind::ScrollDown, 10, 10),
+            t2 + MOUSE_SCROLL_COALESCE,
+        );
+        assert_eq!(app.thread.as_ref().unwrap().scroll, MOUSE_SCROLL_LINES * 2);
+    }
+
+    #[test]
+    fn mouse_preview_scroll_resets_on_item_switch_and_preserves_on_same_item_refresh() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items: vec![sample_summary(1, false), sample_summary(2, false)],
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec!["bug"]),
+        });
+
+        app.preview.area = Some(Rect::new(56, 1, 84, 30));
+        app.preview.total_lines = 20;
+        app.preview.viewport_height = 5;
+        app.preview.scroll = 6;
+
+        // Refresh (`R`) on the same item preserves preview.scroll.
+        let reqs = app.handle_key(key(KeyCode::Char('R')));
+        assert!(reqs.iter().any(|r| matches!(
+            r,
+            WorkerRequest::GetItem {
+                id: 1,
+                target: LoadTarget::PreviewPane,
+                ..
+            }
+        )));
+        assert_eq!(app.preview.scroll, 6);
+
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec!["bug"]),
+        });
+        assert_eq!(app.preview.scroll, 6);
+
+        let _ = app.handle_worker_event(WorkerEvent::StalenessChecked {
+            seq: app.staleness_preview_seq,
+            item_id: 1,
+            target: LoadTarget::PreviewPane,
+            badges: HashMap::new(),
+        });
+        assert_eq!(app.preview.scroll, 6);
+
+        // Switching to a different item resets preview.scroll to 0.
+        let _ = app.handle_key(key(KeyCode::Char('j')));
+        let _ = app.flush_preview_debounce();
+        assert_eq!(app.preview.scroll, 0);
     }
 }
