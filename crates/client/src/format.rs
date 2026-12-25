@@ -30,6 +30,58 @@ pub fn format_relative_time(iso_utc: &str, now: DateTime<Utc>) -> String {
     }
 }
 
+/// Relative creation/update labels for an item's metadata row (Preview Pane and Thread View).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemTimestampLabels {
+    /// Always present, e.g. `created 2h ago`.
+    pub created: String,
+    /// e.g. `updated 14m ago`. `None` when the item was never updated after creation, or when
+    /// the relative label would read identically to the `created` one.
+    pub updated: Option<String>,
+}
+
+impl ItemTimestampLabels {
+    /// Separator between the `created` and `updated` segments.
+    pub const SEPARATOR: &'static str = " · ";
+
+    /// `created 2h ago` or `created 2h ago · updated 14m ago`.
+    pub fn joined(&self) -> String {
+        match &self.updated {
+            Some(u) => format!("{}{}{}", self.created, Self::SEPARATOR, u),
+            None => self.created.clone(),
+        }
+    }
+}
+
+/// Builds the `created`/`updated` labels shown in the Preview Pane and Thread View metadata row.
+///
+/// Instants are compared (not raw strings) so equivalent RFC 3339 spellings count as equal and a
+/// skewed `updated_at < created_at` counts as "not updated". If either value fails to parse, raw
+/// strings are compared instead. The `updated` segment is also hidden when its relative label is
+/// identical to the `created` label.
+pub fn item_timestamp_labels(
+    created_at: &str,
+    updated_at: &str,
+    now: DateTime<Utc>,
+) -> ItemTimestampLabels {
+    let created_rel = format_relative_time(created_at, now);
+    let was_updated = match (
+        DateTime::parse_from_rfc3339(created_at),
+        DateTime::parse_from_rfc3339(updated_at),
+    ) {
+        (Ok(c), Ok(u)) => u > c,
+        _ => updated_at != created_at,
+    };
+    let updated = was_updated
+        .then(|| format_relative_time(updated_at, now))
+        .filter(|u_rel| *u_rel != created_rel)
+        .map(|u_rel| format!("updated {u_rel}"));
+    ItemTimestampLabels {
+        created: format!("created {created_rel}"),
+        updated,
+    }
+}
+
 fn kind_badge(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Issue => "ISS",
@@ -327,6 +379,72 @@ mod tests {
             format_relative_time("2026-10-01T12:00:00Z", now),
             "2026-10-01"
         );
+    }
+
+    fn ts_now(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn timestamp_labels_never_updated() {
+        let now = ts_now("2026-12-25T12:00:00Z");
+        let l = item_timestamp_labels(
+            "2026-12-25T10:00:00.000000Z",
+            "2026-12-25T10:00:00.000000Z",
+            now,
+        );
+        assert_eq!(l.created, "created 2h ago");
+        assert_eq!(l.updated, None);
+        assert_eq!(l.joined(), "created 2h ago");
+    }
+
+    #[test]
+    fn timestamp_labels_updated_later() {
+        let now = ts_now("2026-12-25T12:00:00Z");
+        let l = item_timestamp_labels("2026-12-25T10:00:00Z", "2026-12-25T11:46:00Z", now);
+        assert_eq!(l.joined(), "created 2h ago · updated 14m ago");
+    }
+
+    #[test]
+    fn timestamp_labels_same_instant_different_format_and_skew() {
+        let now = ts_now("2026-12-25T12:00:00Z");
+        let same =
+            item_timestamp_labels("2026-12-25T10:00:00Z", "2026-12-25T10:00:00.000000Z", now);
+        assert_eq!(same.updated, None);
+        let skew = item_timestamp_labels("2026-12-25T10:00:00Z", "2026-12-25T09:00:00Z", now);
+        assert_eq!(skew.updated, None);
+    }
+
+    #[test]
+    fn timestamp_labels_hide_identical_relative_labels() {
+        let l = item_timestamp_labels(
+            "2026-12-25T11:55:10Z",
+            "2026-12-25T11:55:50Z",
+            ts_now("2026-12-25T12:00:00Z"),
+        );
+        assert_eq!(l.created, "created 4m ago");
+        assert_eq!(l.updated, None);
+
+        let l = item_timestamp_labels(
+            "2026-12-25T11:59:40Z",
+            "2026-12-25T11:59:50Z",
+            ts_now("2026-12-25T12:00:00Z"),
+        );
+        assert_eq!(l.created, "created just now");
+        assert_eq!(l.updated, None);
+    }
+
+    #[test]
+    fn timestamp_labels_older_than_thirty_days_and_unparseable() {
+        let now = ts_now("2026-12-25T12:00:00Z");
+        let l = item_timestamp_labels("2026-10-01T12:00:00Z", "2026-11-15T12:00:00Z", now);
+        assert_eq!(l.joined(), "created 2026-10-01 · updated 2026-11-15");
+
+        let l = item_timestamp_labels("garbage", "garbage", now);
+        assert_eq!(l.created, "created garbage");
+        assert_eq!(l.updated, None);
+        let l = item_timestamp_labels("garbage", "other", now);
+        assert_eq!(l.updated, Some("updated other".to_string()));
     }
 
     #[test]

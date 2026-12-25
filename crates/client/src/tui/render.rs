@@ -12,7 +12,7 @@ use ratatui::widgets::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::format::format_relative_time;
+use crate::format::{format_relative_time, item_timestamp_labels};
 use crate::tui::highlight::ThreadRenderCache;
 use crate::tui::search::{has_any_match, highlight_str_spans, parse_search_terms};
 use crate::tui::state::{
@@ -503,7 +503,7 @@ fn draw_preview_pane(
         .as_deref()
         .map(parse_search_terms)
         .unwrap_or_default();
-    let meta_lines = build_compact_meta_lines(&detail, &search_terms, now);
+    let meta_lines = build_compact_meta_lines(&detail, &search_terms, now, inner.width);
     // Reserve one empty separator line below the metadata block (including tags when present)
     // so thread content never sits flush against the header, even while scrolling.
     let meta_height = u16::try_from(meta_lines.len() + 1).unwrap_or(4);
@@ -578,6 +578,7 @@ fn build_compact_meta_lines(
     detail: &ThreadDetail,
     search_terms: &[Vec<char>],
     now: DateTime<Utc>,
+    width: u16,
 ) -> Vec<Line<'static>> {
     let item = &detail.item;
     let (kind_str, kind_color) = kind_badge(item.kind);
@@ -623,14 +624,8 @@ fn build_compact_meta_lines(
     info_spans.extend([
         Span::styled("  by ", Style::default().fg(Color::DarkGray)),
         Span::styled(item.author.clone(), Style::default().fg(Color::White)),
-        Span::styled(
-            format!(
-                "  ·  updated {}",
-                format_relative_time(&item.updated_at, now)
-            ),
-            Style::default().fg(Color::DarkGray),
-        ),
     ]);
+    let ts_insert_at = info_spans.len();
     if let Some(branch) = &item.branch {
         info_spans.push(Span::styled(
             "  branch: ",
@@ -649,7 +644,27 @@ fn build_compact_meta_lines(
         ));
     }
 
+    // Timestamps: inline on the info line when everything fits, otherwise on their own line,
+    // otherwise `created`/`updated` stacked on two lines. Never passed through search highlighting.
+    let labels = item_timestamp_labels(&item.created_at, &item.updated_at, now);
+    let max_w = usize::from(width);
+    let ts_style = Style::default().fg(Color::DarkGray);
+    let joined = labels.joined();
+    let inline = format!("  ·  {joined}");
+    let mut ts_lines: Vec<Line<'static>> = Vec::new();
+    if Line::from(info_spans.clone()).width() + Span::raw(inline.clone()).width() <= max_w {
+        info_spans.insert(ts_insert_at, Span::styled(inline, ts_style));
+    } else if labels.updated.is_none() || Span::raw(joined.clone()).width() <= max_w {
+        ts_lines.push(Line::from(Span::styled(joined, ts_style)));
+    } else {
+        ts_lines.push(Line::from(Span::styled(labels.created.clone(), ts_style)));
+        if let Some(updated) = labels.updated.clone() {
+            ts_lines.push(Line::from(Span::styled(updated, ts_style)));
+        }
+    }
+
     let mut lines = vec![Line::from(title_spans), Line::from(info_spans)];
+    lines.extend(ts_lines);
     if !detail.tags.is_empty() {
         let mut tag_spans = vec![Span::styled("tags: ", Style::default().fg(Color::DarkGray))];
         for (i, t) in detail.tags.iter().enumerate() {
@@ -710,7 +725,8 @@ fn draw_thread_view(
     let thread_stale_rev = thread.stale_rev;
     let thread_active_match = thread.active_match;
 
-    let meta_lines = build_compact_meta_lines(&detail, &search_terms, now);
+    let meta_lines =
+        build_compact_meta_lines(&detail, &search_terms, now, area.width.saturating_sub(2));
     let meta_height = u16::try_from(meta_lines.len() + 2).unwrap_or(5);
     let [meta_area, feed_area] =
         Layout::vertical([Constraint::Length(meta_height), Constraint::Min(1)]).areas(area);
@@ -1289,4 +1305,111 @@ fn draw_draft_recovery_overlay(frame: &mut Frame<'_>, pending: &PendingDraft, ar
             .block(block),
         rect,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use lore_protocol::{Item, ThreadDetail};
+
+    use super::*;
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn detail(created: &str, updated: &str) -> ThreadDetail {
+        ThreadDetail {
+            item: Item {
+                id: 42,
+                repo: "billing".to_string(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Retry loop drops backoff".to_string(),
+                body: String::new(),
+                author: "alice".to_string(),
+                branch: Some("feat/retry".to_string()),
+                commit_sha: Some("9f4a21c01234".to_string()),
+                created_at: created.to_string(),
+                updated_at: updated.to_string(),
+            },
+            tags: vec!["bug".to_string(), "ops".to_string()],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![],
+        }
+    }
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn meta_timestamps_inline_on_wide_width() {
+        let d = detail("2026-12-25T10:00:00Z", "2026-12-25T11:30:00Z");
+        let lines = build_compact_meta_lines(&d, &[], now(), 200);
+        assert_eq!(lines.len(), 3);
+        assert!(
+            text(&lines[1])
+                .contains("by alice  ·  created 2h ago · updated 30m ago  branch: feat/retry"),
+            "{:?}",
+            text(&lines[1])
+        );
+    }
+
+    #[test]
+    fn meta_timestamps_own_line_on_medium_width() {
+        let d = detail("2026-12-25T10:00:00Z", "2026-12-25T11:30:00Z");
+        let lines = build_compact_meta_lines(&d, &[], now(), 82);
+        assert_eq!(lines.len(), 4);
+        assert!(!text(&lines[1]).contains("created"));
+        assert_eq!(text(&lines[2]), "created 2h ago · updated 30m ago");
+        assert!(lines[2].width() <= 82);
+        assert!(text(&lines[3]).contains("tags: bug, ops"));
+    }
+
+    #[test]
+    fn meta_timestamps_stack_on_very_narrow_width() {
+        let d = detail("2026-10-01T12:00:00Z", "2026-11-15T12:00:00Z");
+        let lines = build_compact_meta_lines(&d, &[], now(), 30);
+        let texts: Vec<String> = lines.iter().map(text).collect();
+        let c = texts
+            .iter()
+            .position(|t| t == "created 2026-10-01")
+            .unwrap();
+        let u = texts
+            .iter()
+            .position(|t| t == "updated 2026-11-15")
+            .unwrap();
+        assert_ne!(c, u);
+        assert!(lines[c].width() <= 30 && lines[u].width() <= 30);
+    }
+
+    #[test]
+    fn meta_timestamps_omit_updated_when_never_updated() {
+        let d = detail("2026-12-25T10:00:00Z", "2026-12-25T10:00:00Z");
+        for width in [200, 82, 30] {
+            let lines = build_compact_meta_lines(&d, &[], now(), width);
+            assert!(
+                lines.iter().all(|l| !text(l).contains("updated")),
+                "width {width}"
+            );
+            assert!(lines.iter().any(|l| text(l).contains("created 2h ago")));
+        }
+    }
+
+    #[test]
+    fn meta_timestamps_are_not_search_highlighted() {
+        let d = detail("2026-12-25T10:00:00Z", "2026-12-25T11:30:00Z");
+        let terms = parse_search_terms("created");
+        let lines = build_compact_meta_lines(&d, &terms, now(), 82);
+        let span = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.contains("created"))
+            .expect("created span");
+        assert_eq!(span.style, Style::default().fg(Color::DarkGray));
+    }
 }

@@ -944,9 +944,11 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
     });
     for (w, h) in [(80, 24), (140, 36)] {
         let buf = render_to_buffer(&mut thread_app, &mut cache, w, h);
-        // Header is row 0, footer is row h-1, metadata is 3 lines + 2 borders = 5 rows.
-        let meta_rect = Rect::new(0, 1, w, 5);
-        let feed_rect = Rect::new(0, 6, w, h - 7);
+        // Header is row 0, footer is row h-1. Metadata is title + info (+ own timestamp line
+        // when it does not fit inline: 80 cols) + tags + 2 borders = 6 rows at 80 cols, 5 at 140.
+        let meta_h: u16 = if w < 100 { 6 } else { 5 };
+        let meta_rect = Rect::new(0, 1, w, meta_h);
+        let feed_rect = Rect::new(0, 1 + meta_h, w, h - 2 - meta_h);
         assert_rounded_box_color(
             &buf,
             meta_rect,
@@ -987,7 +989,7 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
     let picker_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
     assert_rounded_box_color(
         &picker_buf,
-        Rect::new(0, 6, 80, 17),
+        Rect::new(0, 7, 80, 16),
         Color::DarkGray,
         "thread behind edit picker",
     );
@@ -1013,7 +1015,7 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
     let recovery_buf = render_to_buffer(&mut thread_app, &mut cache, 80, 24);
     assert_rounded_box_color(
         &recovery_buf,
-        Rect::new(0, 6, 80, 17),
+        Rect::new(0, 7, 80, 16),
         Color::DarkGray,
         "thread behind draft recovery",
     );
@@ -1773,7 +1775,7 @@ fn wide_preview_leaves_blank_line_between_metadata_and_content() {
     let px_start = preview_rect.x + 1;
     let px_end = preview_rect.x + preview_rect.width - 1;
 
-    // 1. Tagged item: tags on y+3, blank line on y+4, content on y+5.
+    // 1. Tagged item: info y+2, timestamps y+3, tags y+4, blank line y+5, content y+6.
     let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
         seq: preview_seq,
         target: LoadTarget::PreviewPane,
@@ -1781,19 +1783,24 @@ fn wide_preview_leaves_blank_line_between_metadata_and_content() {
     });
     let tagged_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
     assert!(
-        row_slice(&tagged_buf, preview_rect.y + 3, px_start, px_end).contains("tags: bug, ops"),
-        "expected tags line at preview y+3"
+        row_slice(&tagged_buf, preview_rect.y + 3, px_start, px_end)
+            .contains("created 2h ago · updated 30m ago"),
+        "expected timestamps line at preview y+3"
     );
     assert!(
-        row_slice(&tagged_buf, preview_rect.y + 4, px_start, px_end)
+        row_slice(&tagged_buf, preview_rect.y + 4, px_start, px_end).contains("tags: bug, ops"),
+        "expected tags line at preview y+4"
+    );
+    assert!(
+        row_slice(&tagged_buf, preview_rect.y + 5, px_start, px_end)
             .trim()
             .is_empty(),
-        "expected blank separator line at preview y+4 below tags, got {:?}",
-        row_slice(&tagged_buf, preview_rect.y + 4, px_start, px_end)
+        "expected blank separator line at preview y+5 below tags, got {:?}",
+        row_slice(&tagged_buf, preview_rect.y + 5, px_start, px_end)
     );
     assert!(
-        row_slice(&tagged_buf, preview_rect.y + 5, px_start, px_end).contains("Root cause"),
-        "expected thread content to begin at preview y+5"
+        row_slice(&tagged_buf, preview_rect.y + 6, px_start, px_end).contains("Root cause"),
+        "expected thread content to begin at preview y+6"
     );
 
     // 2. Scrolled overflowing tagged item: blank separator remains intact including scrollbar col.
@@ -1810,22 +1817,22 @@ fn wide_preview_leaves_blank_line_between_metadata_and_content() {
     let _ = render_to_buffer(&mut app, &mut cache, 140, 36);
     app.preview.scroll = 3;
     let scrolled_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
-    let sep_row = row_slice(&scrolled_buf, preview_rect.y + 4, px_start, px_end);
+    let sep_row = row_slice(&scrolled_buf, preview_rect.y + 5, px_start, px_end);
     assert!(
         sep_row.trim().is_empty(),
-        "expected blank separator line at preview y+4 while scrolled (including scrollbar col), got {sep_row:?}"
+        "expected blank separator line at preview y+5 while scrolled (including scrollbar col), got {sep_row:?}"
     );
     let sb_x = preview_rect.x + preview_rect.width - 2;
-    let has_scrollbar = (preview_rect.y + 5..preview_rect.y + preview_rect.height - 1).any(|y| {
+    let has_scrollbar = (preview_rect.y + 6..preview_rect.y + preview_rect.height - 1).any(|y| {
         let sym = scrolled_buf[(sb_x, y)].symbol();
         sym == "█" || sym == "│" || sym == "║"
     });
     assert!(
         has_scrollbar,
-        "expected vertical scrollbar starting at preview y+5"
+        "expected vertical scrollbar starting at preview y+6"
     );
 
-    // 3. Untagged item: info line on y+2, single blank line on y+3, content on y+4.
+    // 3. Untagged item: info y+2, timestamps y+3, single blank line y+4, content y+5.
     let mut untagged_detail = sample_thread_detail();
     untagged_detail.tags.clear();
     let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
@@ -1840,14 +1847,19 @@ fn wide_preview_leaves_blank_line_between_metadata_and_content() {
     );
     assert!(
         row_slice(&untagged_buf, preview_rect.y + 3, px_start, px_end)
-            .trim()
-            .is_empty(),
-        "expected single blank separator line at preview y+3 below info line, got {:?}",
-        row_slice(&untagged_buf, preview_rect.y + 3, px_start, px_end)
+            .contains("created 2h ago · updated 30m ago"),
+        "expected timestamps line at preview y+3 for untagged item"
     );
     assert!(
-        row_slice(&untagged_buf, preview_rect.y + 4, px_start, px_end).contains("Root cause"),
-        "expected thread content to begin at preview y+4 for untagged item"
+        row_slice(&untagged_buf, preview_rect.y + 4, px_start, px_end)
+            .trim()
+            .is_empty(),
+        "expected single blank separator line at preview y+4 below timestamps, got {:?}",
+        row_slice(&untagged_buf, preview_rect.y + 4, px_start, px_end)
+    );
+    assert!(
+        row_slice(&untagged_buf, preview_rect.y + 5, px_start, px_end).contains("Root cause"),
+        "expected thread content to begin at preview y+5 for untagged item"
     );
 }
 
@@ -2071,4 +2083,130 @@ fn thread_view_highlights_wrapped_quoted_phrase_as_single_match() {
         "expected match span to cross wrapped lines: {:?}",
         thread.match_spans
     );
+}
+
+/// Opens the Thread View for `detail` and returns the text rows of the metadata block
+/// (everything between the header row and the "Discussion" pane).
+fn thread_meta_rows(detail: ThreadDetail, width: u16, height: u16) -> Vec<String> {
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let mut cache = ThreadRenderCache::default();
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail,
+    });
+    let buf = render_to_buffer(&mut app, &mut cache, width, height);
+    let rows: Vec<String> = (0..buf.area.height).map(|y| row_text(&buf, y)).collect();
+    let discussion_y = rows
+        .iter()
+        .position(|r| r.contains("Discussion"))
+        .expect("discussion pane title");
+    rows[1..discussion_y].to_vec()
+}
+
+#[test]
+fn preview_and_thread_show_created_and_updated_timestamps_narrow_and_wide() {
+    // Wide split: preview shows the full timestamps; the list row stays unlabeled.
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+    let init_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+    let resize_reqs = app.on_resize(140);
+    let preview_seq = match resize_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            target: LoadTarget::PreviewPane,
+            ..
+        } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: sample_thread_detail(),
+    });
+    let buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    let [list_rect, preview_rect] =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .areas(Rect::new(0, 1, 140, 34));
+    let preview_rows: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            row_slice(
+                &buf,
+                y,
+                preview_rect.x + 1,
+                preview_rect.x + preview_rect.width - 1,
+            )
+        })
+        .collect();
+    assert!(
+        preview_rows
+            .iter()
+            .any(|r| r.contains("created 2h ago · updated 30m ago")),
+        "wide preview must show the full timestamps within its borders"
+    );
+    let list_row = (0..buf.area.height)
+        .map(|y| row_slice(&buf, y, list_rect.x, list_rect.x + list_rect.width))
+        .find(|r| r.contains("* #42"))
+        .expect("list row for #42");
+    assert!(list_row.contains("30m ago"), "list row: {list_row:?}");
+    assert!(
+        !list_row.contains("created") && !list_row.contains("updated"),
+        "list row must stay unlabeled: {list_row:?}"
+    );
+
+    // Thread View at 80 cols: timestamps on their own line.
+    let rows = thread_meta_rows(sample_thread_detail(), 80, 24);
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("created 2h ago · updated 30m ago")),
+        "{rows:#?}"
+    );
+
+    // Thread View at 200 cols: inline on the info row.
+    let rows = thread_meta_rows(sample_thread_detail(), 200, 40);
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("by alice  ·  created 2h ago")),
+        "{rows:#?}"
+    );
+
+    // Never updated: `created` only, no `updated` anywhere in the meta block (all widths).
+    let mut never = sample_thread_detail();
+    never.item.updated_at = never.item.created_at.clone();
+    for (w, h) in [(80, 24), (200, 40), (36, 20)] {
+        let rows = thread_meta_rows(never.clone(), w, h);
+        assert!(
+            rows.iter().any(|r| r.contains("created 2h ago")),
+            "{w}: {rows:#?}"
+        );
+        assert!(
+            rows.iter().all(|r| !r.contains("updated")),
+            "{w}: {rows:#?}"
+        );
+    }
+
+    // Very narrow Thread View with old dates: created/updated stacked on separate rows.
+    let mut old = sample_thread_detail();
+    old.item.created_at = "2026-10-01T12:00:00Z".to_string();
+    old.item.updated_at = "2026-11-15T12:00:00Z".to_string();
+    let rows = thread_meta_rows(old, 36, 20);
+    let c = rows.iter().position(|r| r.contains("created 2026-10-01"));
+    let u = rows.iter().position(|r| r.contains("updated 2026-11-15"));
+    assert!(c.is_some() && u.is_some(), "{rows:#?}");
+    assert_ne!(c, u, "{rows:#?}");
 }
