@@ -32,17 +32,34 @@ Read `SPEC.md` before planning or implementing any feature. Build strictly one s
 - **TUI tests:** Cover state transitions, keybindings, and layout rendering (both narrow and wide terminals) using Ratatui's `TestBackend`.
 - **Keep tests deterministic:** Use `tempfile::TempDir` for all databases and scratch Git repositories; never write test artifacts into the project directory or `$HOME`.
 
-## 5. Verification Before Finishing Any Task
+## 5. Verification & Test Workflow
 
-After every code change, run and ensure zero errors and zero warnings:
+Use `cargo-nextest` with the `agent` profile (defined in `.config/nextest.toml`) to keep passing runs compact while preserving full failure output.
+
+### During Iteration (Fast, Targeted)
+
+- Run only the crate or test you are changing, passing test filters after `--`:
+    ```bash
+    cargo nextest run --profile agent --cargo-quiet -p <crate> -- <test_filter>
+    ```
+- Only use `--no-capture` when actively debugging a single failing test whose `stdout`/`stderr` you need to inspect live:
+    ```bash
+    cargo nextest run --cargo-quiet -p <crate> --no-capture -- <exact_test_name>
+    ```
+
+### Before Finishing Any Task (Full Workspace)
+
+Run all checks below and ensure zero errors and zero warnings:
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --profile agent --cargo-quiet --workspace
+cargo clippy -q --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-When reporting completion, summarize what changed, note any trade-offs or assumptions made, and list any interactive terminal behaviors (such as `$EDITOR` suspend/resume or clipboard copying) that require manual human verification. ## 6. Up-to-Date Crate Documentation - Target `ratatui` 0.30.x (using `ratatui::run()` / `ratatui::init()` / `ratatui::restore()`, not legacy `Terminal::new` boilerplate unless needed for `$EDITOR` suspension).
+- `cargo-nextest` does not run doctests; if you added or modified doc examples, also run `cargo test --doc -q --workspace`.
+
+When reporting completion, summarize what changed, note any trade-offs or assumptions made, and list any interactive terminal behaviors (such as `$EDITOR` suspend/resume or clipboard copying) that require manual human verification.
 
 - Before using unfamiliar APIs in `ratatui`, `tui-markdown`, `syntect`, `clap`, or `rusqlite`, query the `rustdocs` MCP server for the exact version pinned in `Cargo.lock`.
 - If an MCP lookup is unavailable or unclear, inspect the exact installed crate source directly under `~/.cargo/registry/src/` (or check `Cargo.lock`) instead of guessing APIs.

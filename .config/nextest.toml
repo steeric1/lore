@@ -1,0 +1,6 @@
+[profile.agent]
+status-level = "fail"
+final-status-level = "none"
+failure-output = "immediate"
+success-output = "never"
+fail-fast = true
