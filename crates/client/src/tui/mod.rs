@@ -6,7 +6,12 @@ pub mod search;
 pub mod state;
 pub mod worker;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -24,17 +29,85 @@ use crate::editor::{
     DraftFile, NewItemDraftResult, create_draft_file, format_edit_comment_template,
     format_edit_item_template, format_new_item_template, format_reply_template,
     open_file_at_line_in_editor, parse_edit_item_draft, parse_new_item_draft,
-    prepend_error_comment, spawn_editor_on_file, strip_html_comments,
+    prepend_error_comment, resolve_editor_with_source, spawn_editor_on_file, strip_html_comments,
 };
 use crate::git::GitContext;
-use crate::refs::resolve_refs_for_body;
+use crate::refs::{RefResolutionOutput, resolve_refs_for_body_with_log};
 use crate::transport::CreateItemParams;
 use crate::tui::highlight::ThreadRenderCache;
 use crate::tui::state::{App, DraftKind, DraftSubmission, EditorOutcome, PendingDraft, UiAction};
 use crate::tui::worker::{TuiWorker, WorkerRequest};
+use crate::verbose::{LogKind, VerboseLogEntry, VerboseSink, stderr_sink, write_entry_to_stderr};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const INPUT_READER_POLL: Duration = Duration::from_millis(20);
 const MAX_EVENTS_PER_FRAME: usize = 64;
+
+enum LoopEvent {
+    Terminal(Event),
+    TerminalError(std::io::Error),
+    Wake,
+}
+
+struct InputReader {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl InputReader {
+    fn spawn(tx: Sender<LoopEvent>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match event::poll(INPUT_READER_POLL) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if tx.send(LoopEvent::Terminal(ev)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(LoopEvent::TerminalError(err));
+                            break;
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(err) => {
+                        let _ = tx.send(LoopEvent::TerminalError(err));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for InputReader {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn needs_terminal_suspend(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::OpenEditor { .. }
+            | UiAction::ReopenDraft { .. }
+            | UiAction::OpenCodeRefInEditor { .. }
+    )
+}
 
 struct MouseCaptureGuard;
 
@@ -126,11 +199,31 @@ fn failed_draft(kind: DraftKind, draft_path: PathBuf, error_message: String) -> 
     }
 }
 
-fn parse_and_resolve_draft(
-    kind: DraftKind,
-    draft_path: PathBuf,
-    git_ctx: Option<&GitContext>,
-) -> EditorOutcome {
+fn resolve_refs_collecting(
+    app: &mut App,
+    body: &str,
+    repo: &str,
+) -> Result<RefResolutionOutput, crate::error::RefError> {
+    if !app.verbose {
+        return resolve_refs_for_body_with_log(body, repo, app.git_ctx.as_ref(), None);
+    }
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let collected_clone = Arc::clone(&collected);
+    let sink: VerboseSink = Arc::new(move |entry| {
+        if let Ok(mut guard) = collected_clone.lock() {
+            guard.push(entry);
+        }
+    });
+    let res = resolve_refs_for_body_with_log(body, repo, app.git_ctx.as_ref(), Some(&sink));
+    if let Ok(entries) = collected.lock() {
+        for entry in entries.iter() {
+            app.log_verbose(entry.kind, entry.message.clone());
+        }
+    }
+    res
+}
+
+fn parse_and_resolve_draft(app: &mut App, kind: DraftKind, draft_path: PathBuf) -> EditorOutcome {
     let raw = match std::fs::read_to_string(&draft_path) {
         Ok(text) => text,
         Err(err) => {
@@ -147,6 +240,7 @@ fn parse_and_resolve_draft(
             let parsed = match parse_new_item_draft(&raw, default_repo) {
                 Ok(NewItemDraftResult::AbortedEmpty) => {
                     let _ = DraftFile::from_path(draft_path).cleanup_after_success();
+                    app.log_verbose(LogKind::Info, "draft: aborted empty new item (cleaned up)");
                     return EditorOutcome::Aborted {
                         message: "Aborted new item (empty title)".to_string(),
                     };
@@ -162,7 +256,7 @@ fn parse_and_resolve_draft(
                 Err(err) => return failed_draft(kind, draft_path, err),
             };
 
-            let resolved = match resolve_refs_for_body(&parsed.body, &parsed.repo, git_ctx) {
+            let resolved = match resolve_refs_collecting(app, &parsed.body, &parsed.repo) {
                 Ok(res) => res,
                 Err(err) => return failed_draft(kind, draft_path, err.to_string()),
             };
@@ -187,12 +281,13 @@ fn parse_and_resolve_draft(
             let body = strip_html_comments(&raw);
             if body.is_empty() {
                 let _ = DraftFile::from_path(draft_path).cleanup_after_success();
+                app.log_verbose(LogKind::Info, "draft: aborted empty reply (cleaned up)");
                 return EditorOutcome::Aborted {
                     message: "Aborted reply (empty body)".to_string(),
                 };
             }
 
-            let resolved = match resolve_refs_for_body(&body, repo, git_ctx) {
+            let resolved = match resolve_refs_collecting(app, &body, repo) {
                 Ok(res) => res,
                 Err(err) => return failed_draft(kind, draft_path, err.to_string()),
             };
@@ -228,13 +323,14 @@ fn parse_and_resolve_draft(
 
             if !title_changed && !kind_changed && !tags_changed && !body_changed {
                 let _ = DraftFile::from_path(draft_path).cleanup_after_success();
+                app.log_verbose(LogKind::Info, "draft: no changes in edit item (cleaned up)");
                 return EditorOutcome::Aborted {
                     message: "No changes made".to_string(),
                 };
             }
 
             let (code_refs, warnings) = if body_changed {
-                match resolve_refs_for_body(&parsed.body, repo, git_ctx) {
+                match resolve_refs_collecting(app, &parsed.body, repo) {
                     Ok(res) => (Some(res.code_refs), res.warnings),
                     Err(err) => return failed_draft(kind, draft_path, err.to_string()),
                 }
@@ -268,12 +364,16 @@ fn parse_and_resolve_draft(
             }
             if body == *original_body {
                 let _ = DraftFile::from_path(draft_path).cleanup_after_success();
+                app.log_verbose(
+                    LogKind::Info,
+                    "draft: no changes in edit comment (cleaned up)",
+                );
                 return EditorOutcome::Aborted {
                     message: "No changes made".to_string(),
                 };
             }
 
-            let resolved = match resolve_refs_for_body(&body, repo, git_ctx) {
+            let resolved = match resolve_refs_collecting(app, &body, repo) {
                 Ok(res) => res,
                 Err(err) => return failed_draft(kind, draft_path, err.to_string()),
             };
@@ -293,6 +393,23 @@ fn parse_and_resolve_draft(
     }
 }
 
+fn log_resolved_editor(app: &mut App, action: &str) {
+    if !app.verbose {
+        return;
+    }
+    match resolve_editor_with_source() {
+        Ok(ed) => app.log_verbose(
+            LogKind::Info,
+            format!(
+                "editor: {} ({}) -> {action}",
+                ed.display(),
+                ed.source.label()
+            ),
+        ),
+        Err(err) => app.log_verbose(LogKind::Error, format!("editor: {err}")),
+    }
+}
+
 fn execute_ui_action(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -301,8 +418,16 @@ fn execute_ui_action(
     match action {
         UiAction::CopyToClipboard { text } => {
             let mut stdout = std::io::stdout();
-            let result =
-                clipboard::copy_to_clipboard(&mut stdout, &text).map_err(|err| err.to_string());
+            let result = match clipboard::copy_to_clipboard_with_trace(&mut stdout, &text) {
+                Ok(trace) => {
+                    app.log_verbose(LogKind::Info, format!("clipboard: {}", trace.detail));
+                    Ok(trace.method)
+                }
+                Err(err) => {
+                    app.log_verbose(LogKind::Error, format!("clipboard: {err}"));
+                    Err(err.to_string())
+                }
+            };
             app.on_clipboard_result(&text, result);
             Ok(Vec::new())
         }
@@ -311,6 +436,7 @@ fn execute_ui_action(
             path,
             line,
         } => {
+            log_resolved_editor(app, &format!("opening {path}:{line}"));
             let ed_res = suspend_and_run(terminal, || {
                 open_file_at_line_in_editor(&repo_root, &path, line)
             })?;
@@ -318,7 +444,10 @@ fn execute_ui_action(
                 app.terminal_width = size.width;
             }
             if let Err(err) = ed_res {
+                app.log_verbose(LogKind::Error, format!("editor: {err}"));
                 app.on_open_ref_error(err.to_string());
+            } else {
+                app.log_verbose(LogKind::Info, format!("editor: exited ok ({path}:{line})"));
             }
             Ok(Vec::new())
         }
@@ -327,23 +456,41 @@ fn execute_ui_action(
             let draft = match create_draft_file(&template) {
                 Ok(draft) => draft,
                 Err(err) => {
+                    app.log_verbose(LogKind::Error, format!("draft: create failed: {err}"));
                     app.on_open_ref_error(err.to_string());
                     return Ok(Vec::new());
                 }
             };
             let draft_path = draft.path().to_path_buf();
+            log_resolved_editor(app, &format!("{} '{}'", kind.label(), draft_path.display()));
             let ed_res = suspend_and_run(terminal, || spawn_editor_on_file(&draft_path))?;
             if let Ok(size) = terminal.size() {
                 app.terminal_width = size.width;
             }
             let outcome = match ed_res {
-                Ok(()) => parse_and_resolve_draft(kind, draft_path, app.git_ctx.as_ref()),
-                Err(err) => failed_draft(kind, draft_path, err.to_string()),
+                Ok(()) => {
+                    app.log_verbose(
+                        LogKind::Info,
+                        format!("editor: exited ok ('{}')", draft_path.display()),
+                    );
+                    parse_and_resolve_draft(app, kind, draft_path)
+                }
+                Err(err) => {
+                    app.log_verbose(LogKind::Error, format!("editor: {err}"));
+                    failed_draft(kind, draft_path, err.to_string())
+                }
             };
             Ok(app.on_editor_finished(outcome))
         }
         UiAction::ReopenDraft { draft } => {
             if let Err(err) = prepend_error_comment(&draft.draft_path, &draft.error_message) {
+                app.log_verbose(
+                    LogKind::Error,
+                    format!(
+                        "draft: failed to prepend error comment to '{}': {err}",
+                        draft.draft_path.display()
+                    ),
+                );
                 let outcome = failed_draft(
                     draft.kind,
                     draft.draft_path,
@@ -353,15 +500,37 @@ fn execute_ui_action(
             }
             let draft_path = draft.draft_path;
             let kind = draft.kind;
+            log_resolved_editor(
+                app,
+                &format!("reopen {} '{}'", kind.label(), draft_path.display()),
+            );
             let ed_res = suspend_and_run(terminal, || spawn_editor_on_file(&draft_path))?;
             if let Ok(size) = terminal.size() {
                 app.terminal_width = size.width;
             }
             let outcome = match ed_res {
-                Ok(()) => parse_and_resolve_draft(kind, draft_path, app.git_ctx.as_ref()),
-                Err(err) => failed_draft(kind, draft_path, err.to_string()),
+                Ok(()) => {
+                    app.log_verbose(
+                        LogKind::Info,
+                        format!("editor: exited ok ('{}')", draft_path.display()),
+                    );
+                    parse_and_resolve_draft(app, kind, draft_path)
+                }
+                Err(err) => {
+                    app.log_verbose(LogKind::Error, format!("editor: {err}"));
+                    failed_draft(kind, draft_path, err.to_string())
+                }
             };
             Ok(app.on_editor_finished(outcome))
+        }
+    }
+}
+
+fn flush_app_mirror(app: &mut App, mirror_sink: Option<&VerboseSink>) {
+    let entries = app.drain_verbose_mirror();
+    if let Some(sink) = mirror_sink {
+        for entry in entries {
+            sink(entry);
         }
     }
 }
@@ -371,16 +540,58 @@ pub fn run_tui(
     target: TransportTarget,
     git_ctx: Option<GitContext>,
     initial_item_id: Option<i64>,
+    verbose: bool,
+    initial_logs: Vec<VerboseLogEntry>,
 ) -> Result<()> {
-    let worker = TuiWorker::spawn(target);
-    let mut app = App::new(git_ctx, initial_item_id);
-    let mut cache = ThreadRenderCache::with_background_highlighter();
+    let tty_buf: Option<Arc<Mutex<Vec<VerboseLogEntry>>>>;
+    let mirror_sink: Option<VerboseSink>;
+
+    if verbose {
+        if std::io::stderr().is_terminal() {
+            let buf = Arc::new(Mutex::new(initial_logs.clone()));
+            let buf_clone = Arc::clone(&buf);
+            tty_buf = Some(buf);
+            mirror_sink = Some(Arc::new(move |entry| {
+                if let Ok(mut guard) = buf_clone.lock() {
+                    guard.push(entry);
+                }
+            }));
+        } else {
+            for entry in &initial_logs {
+                write_entry_to_stderr(entry);
+            }
+            tty_buf = None;
+            mirror_sink = Some(stderr_sink());
+        }
+    } else {
+        tty_buf = None;
+        mirror_sink = None;
+    }
+
+    let (loop_tx, loop_rx) = mpsc::channel::<LoopEvent>();
+    let wake: Arc<dyn Fn() + Send + Sync> = {
+        let tx = loop_tx.clone();
+        Arc::new(move || {
+            let _ = tx.send(LoopEvent::Wake);
+        })
+    };
+
+    let worker = TuiWorker::spawn_with_options(
+        target,
+        verbose,
+        mirror_sink.clone(),
+        Some(Arc::clone(&wake)),
+    );
+    let mut app = App::new(git_ctx, initial_item_id).with_verbose(verbose);
+    app.seed_verbose_logs(initial_logs);
+    let mut cache = ThreadRenderCache::with_background_highlighter_and_wake(Some(wake));
 
     let result = ratatui::run(|terminal| -> Result<()> {
         let _mouse_guard = MouseCaptureGuard::enable()?;
         if let Ok(size) = terminal.size() {
             app.terminal_width = size.width;
         }
+        let mut input_reader = InputReader::spawn(loop_tx.clone());
 
         loop {
             while let Some(ev) = worker.try_recv() {
@@ -390,43 +601,63 @@ pub fn run_tui(
 
             let tick_reqs = app.tick(Instant::now());
             dispatch_all(&worker, tick_reqs);
+            flush_app_mirror(&mut app, mirror_sink.as_ref());
 
             cache.poll_highlights();
 
             terminal.draw(|frame| render::draw(frame, &mut app, &mut cache, Utc::now()))?;
 
-            if event::poll(POLL_INTERVAL)? {
+            let wait = app.next_deadline().map_or(IDLE_POLL_INTERVAL, |due| {
+                due.saturating_duration_since(Instant::now())
+            });
+            let first_ev = match loop_rx.recv_timeout(wait) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+
+            if let Some(first_ev) = first_ev {
+                let mut next_ev = Some(first_ev);
                 let mut processed = 0usize;
-                loop {
+                while let Some(ev) = next_ev.take() {
                     let mut ran_ui_action = false;
-                    match event::read()? {
-                        Event::Key(key) => {
+                    match ev {
+                        LoopEvent::Wake => {}
+                        LoopEvent::TerminalError(err) => return Err(err.into()),
+                        LoopEvent::Terminal(Event::Key(key)) => {
                             let reqs = app.handle_key(key);
                             dispatch_all(&worker, reqs);
                             while let Some(action) = app.take_ui_action() {
                                 ran_ui_action = true;
-                                let action_reqs = execute_ui_action(terminal, &mut app, action)?;
+                                let suspend = needs_terminal_suspend(&action);
+                                if suspend {
+                                    // Release stdin before suspending raw mode for $EDITOR.
+                                    input_reader.stop();
+                                }
+                                let action_res = execute_ui_action(terminal, &mut app, action);
+                                if suspend {
+                                    input_reader = InputReader::spawn(loop_tx.clone());
+                                }
+                                let action_reqs = action_res?;
                                 dispatch_all(&worker, action_reqs);
                             }
                         }
-                        Event::Mouse(mouse) => {
+                        LoopEvent::Terminal(Event::Mouse(mouse)) => {
                             let reqs = app.handle_mouse(mouse, Instant::now());
                             dispatch_all(&worker, reqs);
                         }
-                        Event::Resize(width, _) => {
+                        LoopEvent::Terminal(Event::Resize(width, _)) => {
                             let reqs = app.on_resize(width);
                             dispatch_all(&worker, reqs);
                         }
-                        _ => {}
+                        LoopEvent::Terminal(_) => {}
                     }
+                    flush_app_mirror(&mut app, mirror_sink.as_ref());
                     processed += 1;
-                    if ran_ui_action
-                        || app.should_quit
-                        || processed >= MAX_EVENTS_PER_FRAME
-                        || !event::poll(Duration::ZERO)?
-                    {
+                    if ran_ui_action || app.should_quit || processed >= MAX_EVENTS_PER_FRAME {
                         break;
                     }
+                    next_ev = loop_rx.try_recv().ok();
                 }
             }
 
@@ -434,9 +665,20 @@ pub fn run_tui(
                 break;
             }
         }
+        input_reader.stop();
         Ok(())
     });
 
     worker.shutdown();
+    flush_app_mirror(&mut app, mirror_sink.as_ref());
+
+    if let Some(buf) = tty_buf
+        && let Ok(entries) = buf.lock()
+    {
+        for entry in entries.iter() {
+            write_entry_to_stderr(entry);
+        }
+    }
+
     result
 }

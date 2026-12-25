@@ -19,6 +19,7 @@ use lore_protocol::{
 
 use crate::error::RefError;
 use crate::git::GitContext;
+use crate::verbose::{LogKind, VerboseSink, emit_log};
 
 /// Output of resolving all `@ref` directives in a body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +110,16 @@ pub fn resolve_refs_for_body(
     target_repo: &str,
     git_ctx: Option<&GitContext>,
 ) -> Result<RefResolutionOutput, RefError> {
+    resolve_refs_for_body_with_log(body, target_repo, git_ctx, None)
+}
+
+/// Variant of [`resolve_refs_for_body`] that emits per-`@ref` diagnostics to `sink`.
+pub fn resolve_refs_for_body_with_log(
+    body: &str,
+    target_repo: &str,
+    git_ctx: Option<&GitContext>,
+    sink: Option<&VerboseSink>,
+) -> Result<RefResolutionOutput, RefError> {
     let specs = extract_inline_ref_specs(body);
     let mut code_refs = Vec::with_capacity(specs.len());
     let mut warnings = Vec::new();
@@ -116,63 +127,125 @@ pub fn resolve_refs_for_body(
     let matching_ctx = git_ctx.filter(|ctx| ctx.repo_name == target_repo);
 
     for raw_spec in specs {
-        let parsed = parse_ref_spec(&raw_spec)?;
+        let parsed = match parse_ref_spec(&raw_spec) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let ref_err = RefError::from(err);
+                emit_log(sink, LogKind::Error, || {
+                    format!("ref: @ref {raw_spec} -> {ref_err}")
+                });
+                return Err(ref_err);
+            }
+        };
 
         let Some(ctx) = matching_ctx else {
             let input = CodeRefInput::Unresolved {
-                ref_key: parsed.ref_key,
-                commit_spec: parsed.commit_spec,
-                path: parsed.path,
+                ref_key: parsed.ref_key.clone(),
+                commit_spec: parsed.commit_spec.clone(),
+                path: parsed.path.clone(),
                 range: parsed.range,
             };
-            validate_code_ref_input(&input)?;
+            if let Err(err) = validate_code_ref_input(&input) {
+                let ref_err = RefError::from(err);
+                emit_log(sink, LogKind::Error, || {
+                    format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
+                });
+                return Err(ref_err);
+            }
+            emit_log(sink, LogKind::Info, || {
+                let reason = match git_ctx {
+                    None => "outside Git repository".to_string(),
+                    Some(ctx) => {
+                        format!("local repo '{}' != target '{target_repo}'", ctx.repo_name)
+                    }
+                };
+                format!(
+                    "ref: @ref {} -> unresolved locally ({reason}), deferring to server",
+                    parsed.ref_key
+                )
+            });
             code_refs.push(input);
             continue;
         };
 
         let commit_label = parsed.commit_spec.as_deref().unwrap_or("HEAD");
         let rev_arg = format!("{commit_label}^{{commit}}");
-        let rev_output = Command::new("git")
+        let rev_output = match Command::new("git")
             .arg("-C")
             .arg(&ctx.repo_root)
             .args(["rev-parse", "--verify", &rev_arg])
             .output()
-            .map_err(|err| RefError::Git {
-                ref_key: parsed.ref_key.clone(),
-                detail: format!("failed to invoke git: {err}"),
-            })?;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let ref_err = RefError::Git {
+                    ref_key: parsed.ref_key.clone(),
+                    detail: format!("failed to invoke git: {err}"),
+                };
+                emit_log(sink, LogKind::Error, || {
+                    format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
+                });
+                return Err(ref_err);
+            }
+        };
 
         if !rev_output.status.success() {
             if parsed.commit_spec.is_some() {
                 // Explicit commit not available locally: defer to lored bare-repo fallback.
                 let input = CodeRefInput::Unresolved {
-                    ref_key: parsed.ref_key,
-                    commit_spec: parsed.commit_spec,
-                    path: parsed.path,
+                    ref_key: parsed.ref_key.clone(),
+                    commit_spec: parsed.commit_spec.clone(),
+                    path: parsed.path.clone(),
                     range: parsed.range,
                 };
-                validate_code_ref_input(&input)?;
+                if let Err(err) = validate_code_ref_input(&input) {
+                    let ref_err = RefError::from(err);
+                    emit_log(sink, LogKind::Error, || {
+                        format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
+                    });
+                    return Err(ref_err);
+                }
+                emit_log(sink, LogKind::Info, || {
+                    format!(
+                        "ref: @ref {} -> commit '{commit_label}' not found locally, deferring to server",
+                        parsed.ref_key
+                    )
+                });
                 code_refs.push(input);
                 continue;
             }
-            return Err(RefError::NoLocalHead {
-                ref_key: parsed.ref_key,
+            let ref_err = RefError::NoLocalHead {
+                ref_key: parsed.ref_key.clone(),
+            };
+            emit_log(sink, LogKind::Error, || {
+                format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
             });
+            return Err(ref_err);
         }
 
-        let commit_sha = String::from_utf8(rev_output.stdout)
-            .map_err(|_| RefError::Git {
-                ref_key: parsed.ref_key.clone(),
-                detail: "git returned non-UTF-8 commit SHA".to_string(),
-            })?
-            .trim()
-            .to_string();
+        let commit_sha = match String::from_utf8(rev_output.stdout) {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => {
+                let ref_err = RefError::Git {
+                    ref_key: parsed.ref_key.clone(),
+                    detail: "git returned non-UTF-8 commit SHA".to_string(),
+                };
+                emit_log(sink, LogKind::Error, || {
+                    format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
+                });
+                return Err(ref_err);
+            }
+        };
 
         if commit_sha.is_empty() {
-            return Err(RefError::Git {
-                ref_key: parsed.ref_key,
+            let ref_err = RefError::Git {
+                ref_key: parsed.ref_key.clone(),
                 detail: "empty commit SHA resolved".to_string(),
+            };
+            emit_log(sink, LogKind::Error, || {
+                format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
             });
+            return Err(ref_err);
         }
 
         // Warn (non-fatal) when resolving from HEAD if the target file has uncommitted edits.
@@ -186,47 +259,97 @@ pub fn resolve_refs_for_body(
             && !status_out.stdout.is_empty()
         {
             let short = &commit_sha[..commit_sha.len().min(12)];
-            warnings.push(format!(
+            let warning = format!(
                 "warning: '{}' has uncommitted local changes; @ref '{}' resolved from HEAD ({short})",
                 parsed.path, parsed.ref_key
-            ));
+            );
+            emit_log(sink, LogKind::Warning, || format!("ref: {warning}"));
+            warnings.push(warning);
         }
 
         let show_spec = format!("{commit_sha}:{}", parsed.path);
-        let show_output = Command::new("git")
+        let show_output = match Command::new("git")
             .arg("-C")
             .arg(&ctx.repo_root)
             .args(["show", &show_spec])
             .output()
-            .map_err(|err| RefError::Git {
-                ref_key: parsed.ref_key.clone(),
-                detail: format!("failed to invoke git show: {err}"),
-            })?;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let ref_err = RefError::Git {
+                    ref_key: parsed.ref_key.clone(),
+                    detail: format!("failed to invoke git show: {err}"),
+                };
+                emit_log(sink, LogKind::Error, || {
+                    format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
+                });
+                return Err(ref_err);
+            }
+        };
 
         if !show_output.status.success() {
-            return Err(RefError::FileNotFound {
-                ref_key: parsed.ref_key,
-                path: parsed.path,
+            let ref_err = RefError::FileNotFound {
+                ref_key: parsed.ref_key.clone(),
+                path: parsed.path.clone(),
                 commit: commit_label.to_string(),
+            };
+            emit_log(sink, LogKind::Error, || {
+                format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
             });
+            return Err(ref_err);
         }
 
-        let file_text = String::from_utf8(show_output.stdout).map_err(|_| RefError::NonUtf8 {
-            ref_key: parsed.ref_key.clone(),
-            path: parsed.path.clone(),
-        })?;
+        let file_text = match String::from_utf8(show_output.stdout) {
+            Ok(text) => text,
+            Err(_) => {
+                let ref_err = RefError::NonUtf8 {
+                    ref_key: parsed.ref_key.clone(),
+                    path: parsed.path.clone(),
+                };
+                emit_log(sink, LogKind::Error, || {
+                    format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
+                });
+                return Err(ref_err);
+            }
+        };
 
-        let sliced = slice_code_ref_lines(&file_text, &parsed.path, parsed.range)?;
+        let sliced = match slice_code_ref_lines(&file_text, &parsed.path, parsed.range) {
+            Ok(sliced) => sliced,
+            Err(err) => {
+                let ref_err = RefError::from(err);
+                emit_log(sink, LogKind::Error, || {
+                    format!("ref: @ref {} -> {ref_err}", parsed.ref_key)
+                });
+                return Err(ref_err);
+            }
+        };
+        let line_count = sliced.end_line.saturating_sub(sliced.start_line) + 1;
+        let short_sha = &commit_sha[..commit_sha.len().min(12)];
+        let ref_key_for_log = parsed.ref_key.clone();
+        let path_for_log = parsed.path.clone();
+        let start_line = sliced.start_line;
+        let end_line = sliced.end_line;
         let input = CodeRefInput::Resolved {
             ref_key: parsed.ref_key,
-            commit_sha,
+            commit_sha: commit_sha.clone(),
             path: parsed.path,
             start_line: sliced.start_line,
             end_line: sliced.end_line,
             highlight_line: sliced.highlight_line,
             content: sliced.content,
         };
-        validate_code_ref_input(&input)?;
+        if let Err(err) = validate_code_ref_input(&input) {
+            let ref_err = RefError::from(err);
+            emit_log(sink, LogKind::Error, || {
+                format!("ref: @ref {ref_key_for_log} -> {ref_err}")
+            });
+            return Err(ref_err);
+        }
+        emit_log(sink, LogKind::Info, || {
+            format!(
+                "ref: @ref {ref_key_for_log} -> resolved locally at {short_sha} ({path_for_log}:{start_line}-{end_line}, {line_count} lines)"
+            )
+        });
         code_refs.push(input);
     }
 
@@ -458,6 +581,55 @@ Inline mention `@ref src/not_standalone.rs:3` stays text.
             no_ctx.code_refs[0],
             CodeRefInput::Unresolved { .. }
         ));
+    }
+
+    #[test]
+    fn resolve_refs_with_log_emits_local_warning_and_fallback_entries() {
+        use std::sync::{Arc, Mutex};
+
+        let parent = TempDir::new().unwrap();
+        let repo_dir = parent.path().join("billing");
+        std::fs::create_dir(&repo_dir).unwrap();
+        git(&repo_dir, &["init"]);
+        let src_dir = repo_dir.join("src");
+        std::fs::create_dir(&src_dir).unwrap();
+        std::fs::write(src_dir.join("lib.rs"), "a\nb\nc\nd\ne\n").unwrap();
+        git(&repo_dir, &["add", "src/lib.rs"]);
+        git(&repo_dir, &["commit", "-m", "init"]);
+        let ctx = detect_git_context(&repo_dir).unwrap();
+        std::fs::write(src_dir.join("lib.rs"), "dirty\n").unwrap();
+
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let logs_clone = Arc::clone(&logs);
+        let sink: VerboseSink = Arc::new(move |entry| {
+            logs_clone.lock().unwrap().push(entry);
+        });
+
+        let _ = resolve_refs_for_body_with_log(
+            "@ref src/lib.rs:2\n@ref deadbeef1234:src/lib.rs:1-2",
+            "billing",
+            Some(&ctx),
+            Some(&sink),
+        )
+        .unwrap();
+
+        let recorded = logs.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == LogKind::Warning
+                    && e.message.contains("uncommitted local changes"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == LogKind::Info && e.message.contains("resolved locally"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == LogKind::Info && e.message.contains("deferring to server"))
+        );
     }
 
     #[test]

@@ -11,17 +11,19 @@ use common::{SmokeEnv, quote_shell_arg};
 
 const PTY_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn spawn_lore_pty(
+fn spawn_lore_pty_with_args(
     env: &SmokeEnv,
     cols: u16,
     rows: u16,
     editor: Option<&Path>,
+    args: &[&str],
 ) -> termlens::Result<Terminal> {
     let mut builder = Terminal::builder()
         .size(cols, rows)
         .current_dir(&env.work_repo)
         .env_clear()
-        .timeout(PTY_TIMEOUT);
+        .timeout(PTY_TIMEOUT)
+        .args(args);
 
     for (key, val) in env.isolated_env() {
         builder = builder.env(key, val);
@@ -33,6 +35,15 @@ fn spawn_lore_pty(
     }
 
     builder.spawn(env!("CARGO_BIN_EXE_lore"))
+}
+
+fn spawn_lore_pty(
+    env: &SmokeEnv,
+    cols: u16,
+    rows: u16,
+    editor: Option<&Path>,
+) -> termlens::Result<Terminal> {
+    spawn_lore_pty_with_args(env, cols, rows, editor, &[])
 }
 
 #[test]
@@ -282,6 +293,49 @@ fn tui_wide_preview_updates_after_reply_and_return() -> termlens::Result<()> {
             && s.contains("Preview — Enter to open")
             && s.contains("PTY_PREVIEW_REPLY_731")
     })?;
+
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_verbose_footer_hint_and_log_modal() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    // Non-verbose PTY omits L:logs in footer.
+    let mut quiet = spawn_lore_pty(&env, 130, 30, None)?;
+    quiet.wait_until(|s| s.contains("Issues & Discussions") && s.contains("● smoke"))?;
+    let quiet_snap = quiet.screen();
+    assert!(
+        !quiet_snap.contains("L:logs"),
+        "non-verbose footer should not show L:logs:\n{quiet_snap}"
+    );
+    quiet.send(Key::Char('q'))?;
+    assert!(quiet.wait_exit()?.success());
+
+    // Verbose PTY renders L:logs and opens the live log modal with `L`.
+    let mut t = spawn_lore_pty_with_args(&env, 130, 30, None, &["--verbose"])?;
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions") && s.contains("● smoke") && s.contains("L:logs")
+    })?;
+
+    t.send(Key::Char('L'))?;
+    t.wait_until(|s| {
+        s.contains("Verbose Log")
+            && s.contains("config:")
+            && s.contains("git:")
+            && s.contains("-->")
+            && s.contains("<--")
+            && s.contains("hello")
+            && s.contains("list_items")
+    })?;
+
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Verbose Log") && s.contains("L:logs"))?;
 
     t.send(Key::Char('q'))?;
     let status = t.wait_exit()?;

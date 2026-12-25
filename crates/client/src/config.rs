@@ -16,6 +16,32 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
+use crate::verbose::format_command_display;
+
+/// Precedence source that supplied the resolved transport target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportSource {
+    LocalCommandEnv,
+    HostEnv,
+    ConfigFile(PathBuf),
+}
+
+impl TransportSource {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::LocalCommandEnv => "LORE_LOCAL_CMD".to_string(),
+            Self::HostEnv => "LORE_HOST".to_string(),
+            Self::ConfigFile(path) => format!("config file '{}'", path.display()),
+        }
+    }
+}
+
+/// Resolved transport target paired with the source that determined it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTransport {
+    pub target: TransportTarget,
+    pub source: TransportSource,
+}
 
 /// Default remote command invoked over SSH when `remote_cmd` is unset.
 pub const DEFAULT_REMOTE_CMD: &str = "lored";
@@ -63,6 +89,11 @@ impl TransportTarget {
                 cmd
             }
         }
+    }
+
+    /// Formats the command line that will be spawned for this target.
+    pub fn display_command(&self) -> String {
+        format_command_display(&self.to_command())
     }
 }
 
@@ -207,12 +238,12 @@ fn read_file_config(path: &Path) -> Result<FileConfig, ConfigError> {
     }
 }
 
-/// Resolves the transport target from explicit inputs for deterministic testing.
-pub fn resolve_transport_target(
+/// Resolves the transport target and records which source won precedence.
+pub fn resolve_transport_target_with_source(
     config_path: Option<&Path>,
     env_local_cmd: Option<&str>,
     env_host: Option<&str>,
-) -> Result<TransportTarget, ConfigError> {
+) -> Result<ResolvedTransport, ConfigError> {
     if let Some(raw_cmd) = env_local_cmd
         && !raw_cmd.trim().is_empty()
     {
@@ -223,9 +254,12 @@ pub fn resolve_transport_target(
                 reason: "command cannot be empty",
             });
         };
-        return Ok(TransportTarget::LocalCommand {
-            program: program.clone(),
-            args: args.to_vec(),
+        return Ok(ResolvedTransport {
+            target: TransportTarget::LocalCommand {
+                program: program.clone(),
+                args: args.to_vec(),
+            },
+            source: TransportSource::LocalCommandEnv,
         });
     }
 
@@ -234,17 +268,22 @@ pub fn resolve_transport_target(
         None => FileConfig::default(),
     };
 
-    let host_candidate = env_host
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .or_else(|| {
-            file_cfg
-                .host
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-        })
-        .ok_or(ConfigError::MissingHost)?;
+    let (host_candidate, source) =
+        if let Some(host) = env_host.map(str::trim).filter(|h| !h.is_empty()) {
+            (host, TransportSource::HostEnv)
+        } else if let Some(host) = file_cfg
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            let src_path = config_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("config.toml"));
+            (host, TransportSource::ConfigFile(src_path))
+        } else {
+            return Err(ConfigError::MissingHost);
+        };
 
     let host = validate_ssh_host(host_candidate)?;
     let remote_cmd = file_cfg
@@ -254,19 +293,36 @@ pub fn resolve_transport_target(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    Ok(TransportTarget::Ssh { host, remote_cmd })
+    Ok(ResolvedTransport {
+        target: TransportTarget::Ssh { host, remote_cmd },
+        source,
+    })
 }
 
-/// Loads the transport target from the current process environment and default config file.
-pub fn load_transport_target() -> Result<TransportTarget, ConfigError> {
+/// Resolves the transport target from explicit inputs for deterministic testing.
+pub fn resolve_transport_target(
+    config_path: Option<&Path>,
+    env_local_cmd: Option<&str>,
+    env_host: Option<&str>,
+) -> Result<TransportTarget, ConfigError> {
+    resolve_transport_target_with_source(config_path, env_local_cmd, env_host).map(|r| r.target)
+}
+
+/// Loads the transport target and its winning source from the current process environment.
+pub fn load_transport_target_with_source() -> Result<ResolvedTransport, ConfigError> {
     let config_path = default_config_path();
     let local_cmd = std::env::var("LORE_LOCAL_CMD").ok();
     let env_host = std::env::var("LORE_HOST").ok();
-    resolve_transport_target(
+    resolve_transport_target_with_source(
         config_path.as_deref(),
         local_cmd.as_deref(),
         env_host.as_deref(),
     )
+}
+
+/// Loads the transport target from the current process environment and default config file.
+pub fn load_transport_target() -> Result<TransportTarget, ConfigError> {
+    load_transport_target_with_source().map(|r| r.target)
 }
 
 #[cfg(test)]
@@ -401,5 +457,35 @@ mod tests {
             resolve_transport_target(Some(&bad_toml), None, None),
             Err(ConfigError::InvalidToml { .. })
         ));
+    }
+
+    #[test]
+    fn resolves_source_metadata_and_display_command() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "host = \"lore@cfg.example\"\n").unwrap();
+
+        let from_file = resolve_transport_target_with_source(Some(&cfg_path), None, None).unwrap();
+        assert_eq!(
+            from_file.source,
+            TransportSource::ConfigFile(cfg_path.clone())
+        );
+        assert!(from_file.source.describe().contains("config.toml"));
+        assert_eq!(
+            from_file.target.display_command(),
+            "ssh -T -o BatchMode=yes lore@cfg.example lored"
+        );
+
+        let from_env =
+            resolve_transport_target_with_source(Some(&cfg_path), None, Some("alice@env")).unwrap();
+        assert_eq!(from_env.source, TransportSource::HostEnv);
+        assert_eq!(from_env.source.describe(), "LORE_HOST");
+
+        let from_local =
+            resolve_transport_target_with_source(Some(&cfg_path), Some("lored --user dev"), None)
+                .unwrap();
+        assert_eq!(from_local.source, TransportSource::LocalCommandEnv);
+        assert_eq!(from_local.source.describe(), "LORE_LOCAL_CMD");
+        assert_eq!(from_local.target.display_command(), "lored --user dev");
     }
 }

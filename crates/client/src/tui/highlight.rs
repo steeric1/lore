@@ -9,8 +9,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use chrono::{DateTime, Utc};
@@ -144,7 +144,7 @@ struct HighlightWorker {
 }
 
 impl HighlightWorker {
-    fn spawn() -> Self {
+    fn spawn(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<HighlightRequest>();
         let (res_tx, res_rx) = mpsc::channel::<HighlightResult>();
         let handle = thread::spawn(move || {
@@ -157,6 +157,9 @@ impl HighlightWorker {
                         let lines = highlight_code_lines_for_hint(&hint, &content);
                         if res_tx.send(HighlightResult { key, lines }).is_err() {
                             break;
+                        }
+                        if let Some(wake) = &wake {
+                            wake();
                         }
                     }
                 }
@@ -225,12 +228,12 @@ impl Default for SnippetHighlightStore {
 }
 
 impl SnippetHighlightStore {
-    fn with_background_highlighter() -> Self {
+    fn with_background_highlighter(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
             cache: HashMap::new(),
             order: VecDeque::new(),
             in_flight: HashSet::new(),
-            worker: Some(HighlightWorker::spawn()),
+            worker: Some(HighlightWorker::spawn(wake)),
             rev: 0,
             max_entries: MAX_HIGHLIGHT_CACHE_ENTRIES,
         }
@@ -1492,12 +1495,18 @@ impl ThreadRenderCache {
     /// Creates a cache backed by a dedicated background `syntect` worker thread so
     /// cold syntax compilation never blocks the Ratatui draw loop.
     pub fn with_background_highlighter() -> Self {
+        Self::with_background_highlighter_and_wake(None)
+    }
+
+    /// Creates a cache backed by a background `syntect` worker that invokes `wake` whenever
+    /// a highlighted snippet becomes ready.
+    pub fn with_background_highlighter_and_wake(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
             thread_key: None,
             thread_val: None,
             preview_key: None,
             preview_val: None,
-            snippets: SnippetHighlightStore::with_background_highlighter(),
+            snippets: SnippetHighlightStore::with_background_highlighter(wake),
         }
     }
 
@@ -1989,7 +1998,7 @@ Outro";
 
     #[test]
     fn highlight_worker_shuts_down_cleanly() {
-        let mut worker = HighlightWorker::spawn();
+        let mut worker = HighlightWorker::spawn(None);
         let key = HighlightKey::new("src/x.rs", "fn x() {}");
         worker.send(HighlightRequest::Highlight {
             key: key.clone(),

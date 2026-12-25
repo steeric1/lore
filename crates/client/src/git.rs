@@ -53,18 +53,61 @@ fn run_git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Detects Git context for `cwd`, returning `None` outside any Git working tree.
-pub fn detect_git_context(cwd: &Path) -> Option<GitContext> {
+/// Source used to derive [`GitContext::repo_name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoNameSource {
+    OriginRemote,
+    DirectoryFallback,
+}
+
+impl RepoNameSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OriginRemote => "origin",
+            Self::DirectoryFallback => "dir fallback",
+        }
+    }
+}
+
+/// Detected Git context paired with diagnostic metadata for verbose logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedGitContext {
+    pub context: GitContext,
+    pub repo_name_source: RepoNameSource,
+}
+
+impl DetectedGitContext {
+    pub fn summary_line(&self) -> String {
+        let branch = self.context.branch.as_deref().unwrap_or("(detached)");
+        let sha = self.context.short_sha.as_deref().unwrap_or("(unborn)");
+        format!(
+            "repo={} ({}) branch={} sha={} root={}",
+            self.context.repo_name,
+            self.repo_name_source.label(),
+            branch,
+            sha,
+            self.context.repo_root.display()
+        )
+    }
+}
+
+/// Detects Git context for `cwd` along with repo-name source diagnostics.
+pub fn detect_git_context_verbose(cwd: &Path) -> Option<DetectedGitContext> {
     let root_str = run_git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
     let repo_root = PathBuf::from(root_str);
 
-    let repo_name = run_git_stdout(&repo_root, &["remote", "get-url", "origin"])
-        .and_then(|url| extract_repo_name_from_url(&url))
-        .or_else(|| {
-            let dir_name = repo_root.file_name()?.to_str()?;
-            let stripped = dir_name.strip_suffix(".git").unwrap_or(dir_name);
-            validate_repo_name(stripped).ok()
-        })?;
+    let (repo_name, repo_name_source) =
+        match run_git_stdout(&repo_root, &["remote", "get-url", "origin"])
+            .and_then(|url| extract_repo_name_from_url(&url))
+        {
+            Some(name) => (name, RepoNameSource::OriginRemote),
+            None => {
+                let dir_name = repo_root.file_name()?.to_str()?;
+                let stripped = dir_name.strip_suffix(".git").unwrap_or(dir_name);
+                let name = validate_repo_name(stripped).ok()?;
+                (name, RepoNameSource::DirectoryFallback)
+            }
+        };
 
     let branch = match run_git_stdout(&repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]) {
         Some(name) if name == "HEAD" => None,
@@ -76,13 +119,21 @@ pub fn detect_git_context(cwd: &Path) -> Option<GitContext> {
     let short_sha = run_git_stdout(&repo_root, &["rev-parse", "--short=12", "HEAD"]);
     let full_sha = run_git_stdout(&repo_root, &["rev-parse", "--verify", "HEAD^{commit}"]);
 
-    Some(GitContext {
-        repo_root,
-        repo_name,
-        branch,
-        short_sha,
-        full_sha,
+    Some(DetectedGitContext {
+        context: GitContext {
+            repo_root,
+            repo_name,
+            branch,
+            short_sha,
+            full_sha,
+        },
+        repo_name_source,
     })
+}
+
+/// Detects Git context for `cwd`, returning `None` outside any Git working tree.
+pub fn detect_git_context(cwd: &Path) -> Option<GitContext> {
+    detect_git_context_verbose(cwd).map(|d| d.context)
 }
 
 #[cfg(test)]
@@ -150,7 +201,14 @@ mod tests {
         git(&repo_dir, &["init"]);
 
         // Unborn repo without origin remote.
-        let unborn = detect_git_context(&repo_dir).expect("unborn context");
+        let unborn_det = detect_git_context_verbose(&repo_dir).expect("unborn context");
+        assert_eq!(
+            unborn_det.repo_name_source,
+            RepoNameSource::DirectoryFallback
+        );
+        assert!(unborn_det.summary_line().contains("dir fallback"));
+        assert!(unborn_det.summary_line().contains("(unborn)"));
+        let unborn = unborn_det.context;
         assert_eq!(unborn.repo_name, "my-service");
         assert_eq!(unborn.branch.as_deref(), Some("main"));
         assert_eq!(unborn.short_sha, None);
@@ -167,7 +225,10 @@ mod tests {
 
         let nested = repo_dir.join("sub").join("dir");
         std::fs::create_dir_all(&nested).unwrap();
-        let ctx = detect_git_context(&nested).expect("committed context");
+        let ctx_det = detect_git_context_verbose(&nested).expect("committed context");
+        assert_eq!(ctx_det.repo_name_source, RepoNameSource::OriginRemote);
+        assert!(ctx_det.summary_line().contains("repo=billing (origin)"));
+        let ctx = ctx_det.context;
         assert_eq!(ctx.repo_name, "billing");
         assert_eq!(ctx.branch.as_deref(), Some("main"));
         assert!(ctx.short_sha.as_deref().is_some_and(|s| s.len() >= 7));

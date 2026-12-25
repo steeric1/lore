@@ -6,7 +6,7 @@
 //! - `lore ls` accepts `--repo <name>` (mutually exclusive with `--all-repos`) in addition to
 //!   the filter flags in `SPEC.md` §5.
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use lore_protocol::{DigestFormat, ItemKind};
 
 fn parse_item_id(raw: &str) -> Result<i64, String> {
@@ -27,16 +27,46 @@ fn parse_item_id(raw: &str) -> Result<i64, String> {
     name = "lore",
     version,
     about = "Lightweight issue & discussion tracker for bare Git repos",
-    args_conflicts_with_subcommands = true,
     subcommand_precedence_over_arg = true
 )]
 pub struct Cli {
+    /// Log protocol requests, responses, and diagnostics with timestamps (and enable the TUI log modal).
+    #[arg(short = 'v', long = "verbose", global = true)]
+    pub verbose: bool,
+
     /// Thread ID to open (or print as Markdown when stdout is not a TTY).
     #[arg(value_name = "ID", value_parser = parse_item_id)]
     pub item_id: Option<i64>,
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// Rejects ambiguous combinations of positional `ID` and a subcommand.
+    pub fn validate_parsed(self) -> Result<Self, clap::Error> {
+        if self.item_id.is_some() && self.command.is_some() {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "cannot specify both an item ID and a subcommand",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Parses and validates CLI arguments from an explicit iterator.
+    pub fn try_parse_validated_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        Self::try_parse_from(itr)?.validate_parsed()
+    }
+
+    /// Parses and validates process CLI arguments, exiting with clap diagnostics on error.
+    pub fn parse_validated() -> Self {
+        Self::try_parse_validated_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
 }
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
@@ -128,29 +158,94 @@ mod tests {
     #[test]
     fn parse_top_level_and_item_id() {
         assert_eq!(
-            Cli::try_parse_from(["lore"]).unwrap(),
+            Cli::try_parse_validated_from(["lore"]).unwrap(),
             Cli {
+                verbose: false,
                 item_id: None,
                 command: None,
             }
         );
         assert_eq!(
-            Cli::try_parse_from(["lore", "42"]).unwrap(),
+            Cli::try_parse_validated_from(["lore", "42"]).unwrap(),
             Cli {
+                verbose: false,
                 item_id: Some(42),
                 command: None,
             }
         );
         assert_eq!(
-            Cli::try_parse_from(["lore", "#42"]).unwrap(),
+            Cli::try_parse_validated_from(["lore", "#42"]).unwrap(),
             Cli {
+                verbose: false,
                 item_id: Some(42),
                 command: None,
             }
         );
-        assert!(Cli::try_parse_from(["lore", "0"]).is_err());
-        assert!(Cli::try_parse_from(["lore", "-5"]).is_err());
-        assert!(Cli::try_parse_from(["lore", "42", "ls"]).is_err());
+        assert!(Cli::try_parse_validated_from(["lore", "0"]).is_err());
+        assert!(Cli::try_parse_validated_from(["lore", "-5"]).is_err());
+        assert!(Cli::try_parse_validated_from(["lore", "42", "ls"]).is_err());
+        assert!(Cli::try_parse_validated_from(["lore", "--verbose", "42", "ls"]).is_err());
+    }
+
+    #[test]
+    fn parse_verbose_flag_positions() {
+        assert_eq!(
+            Cli::try_parse_validated_from(["lore", "--verbose"]).unwrap(),
+            Cli {
+                verbose: true,
+                item_id: None,
+                command: None,
+            }
+        );
+        assert_eq!(
+            Cli::try_parse_validated_from(["lore", "-v"]).unwrap(),
+            Cli {
+                verbose: true,
+                item_id: None,
+                command: None,
+            }
+        );
+        assert_eq!(
+            Cli::try_parse_validated_from(["lore", "--verbose", "42"]).unwrap(),
+            Cli {
+                verbose: true,
+                item_id: Some(42),
+                command: None,
+            }
+        );
+        assert_eq!(
+            Cli::try_parse_validated_from(["lore", "42", "--verbose"]).unwrap(),
+            Cli {
+                verbose: true,
+                item_id: Some(42),
+                command: None,
+            }
+        );
+
+        let ls_before = Cli::try_parse_validated_from(["lore", "--verbose", "ls"]).unwrap();
+        assert!(ls_before.verbose);
+        assert!(matches!(ls_before.command, Some(Command::Ls(_))));
+
+        let ls_after = Cli::try_parse_validated_from(["lore", "ls", "--verbose"]).unwrap();
+        assert!(ls_after.verbose);
+        assert!(matches!(ls_after.command, Some(Command::Ls(_))));
+
+        let new_before =
+            Cli::try_parse_validated_from(["lore", "--verbose", "new", "Title"]).unwrap();
+        assert!(new_before.verbose);
+        assert!(matches!(new_before.command, Some(Command::New(_))));
+
+        let new_after = Cli::try_parse_validated_from(["lore", "new", "-v", "Title"]).unwrap();
+        assert!(new_after.verbose);
+        assert!(matches!(new_after.command, Some(Command::New(_))));
+
+        let digest_before = Cli::try_parse_validated_from(["lore", "--verbose", "digest"]).unwrap();
+        assert!(digest_before.verbose);
+        assert!(matches!(digest_before.command, Some(Command::Digest(_))));
+
+        let digest_after = Cli::try_parse_validated_from(["lore", "digest", "--verbose"]).unwrap();
+        assert!(digest_after.verbose);
+        assert!(matches!(digest_after.command, Some(Command::Digest(_))));
     }
 
     #[test]

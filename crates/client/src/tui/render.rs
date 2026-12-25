@@ -13,18 +13,22 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::format::{format_relative_time, item_timestamp_labels};
-use crate::tui::highlight::ThreadRenderCache;
+use crate::tui::highlight::{ThreadRenderCache, wrap_styled_line};
 use crate::tui::search::{has_any_match, highlight_str_spans, parse_search_terms};
 use crate::tui::state::{
     App, ConnectionState, EditPickerState, InputMode, PendingDraft, RepoScope,
     ThreadSearchOverride, WIDE_SPLIT_THRESHOLD,
 };
+use crate::verbose::LogKind;
 
 const ACCENT_COLOR: Color = Color::Cyan;
 const MUTED_BORDER_COLOR: Color = Color::DarkGray;
 
 fn has_active_modal(app: &App) -> bool {
-    app.show_help || app.draft_recovery.is_some() || app.edit_picker.is_some()
+    app.show_help
+        || app.draft_recovery.is_some()
+        || app.edit_picker.is_some()
+        || app.verbose_log.open
 }
 
 fn pane_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
@@ -115,6 +119,7 @@ pub fn draw(
     app.terminal_width = area.width;
     app.list_area = None;
     app.preview.area = None;
+    app.verbose_log.area = None;
     if let Some(thread) = &mut app.thread {
         thread.feed_area = None;
     }
@@ -150,11 +155,13 @@ pub fn draw(
     draw_footer(frame, app, footer_area);
 
     if app.show_help {
-        draw_help_overlay(frame, area);
+        draw_help_overlay(frame, app.verbose, area);
     } else if let Some(pending) = &app.draft_recovery {
         draw_draft_recovery_overlay(frame, pending, area);
     } else if let Some(picker) = &app.edit_picker {
         draw_edit_picker_overlay(frame, picker, area);
+    } else if app.verbose_log.open {
+        draw_verbose_log_overlay(frame, app, area);
     }
 }
 
@@ -957,6 +964,14 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.edit_picker.is_some() {
         return vec![("j/k", "select"), ("Enter", "open"), ("Esc", "cancel")];
     }
+    if app.verbose_log.open {
+        return vec![
+            ("j/k", "scroll"),
+            ("G", "bottom"),
+            ("c", "clear"),
+            ("L/Esc", "close"),
+        ];
+    }
     match &app.input {
         InputMode::Search { .. } => {
             return vec![("Enter", "search"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
@@ -986,7 +1001,7 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
         .is_some_and(|t| matches!(t.search_override, ThreadSearchOverride::Local(_)));
     let has_thread_search = app.active_thread_search().is_some();
     if matches!(app.connection, ConnectionState::Disconnected { .. }) {
-        return match app.view {
+        let mut hints = match app.view {
             crate::tui::state::View::List if app.filter.search.is_some() => vec![
                 ("R", "reconnect"),
                 ("j/k", "nav"),
@@ -1020,6 +1035,12 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("q", "back"),
             ],
         };
+        if app.verbose
+            && let Some(help_pos) = hints.iter().position(|(k, _)| *k == "?")
+        {
+            hints.insert(help_pos, ("L", "logs"));
+        }
+        return hints;
     }
     match app.view {
         crate::tui::state::View::List => {
@@ -1033,7 +1054,7 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             } else {
                 ("q", "quit")
             };
-            vec![
+            let mut hints = vec![
                 ("j/k", "nav"),
                 ("Enter", "open"),
                 ("n", "new"),
@@ -1044,9 +1065,13 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("t", "tag"),
                 ("p", pin_label),
                 ("R", "refresh"),
-                ("?", "help"),
-                exit_hint,
-            ]
+            ];
+            if app.verbose {
+                hints.push(("L", "logs"));
+            }
+            hints.push(("?", "help"));
+            hints.push(exit_hint);
+            hints
         }
         crate::tui::state::View::Thread => {
             let detail = app.thread.as_ref().and_then(|t| t.detail.as_ref());
@@ -1079,6 +1104,9 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 hints.push(("o", "open ref"));
             }
             hints.push(("R", "refresh"));
+            if app.verbose {
+                hints.push(("L", "logs"));
+            }
             hints.push(("?", "help"));
             hints.push(if has_local_thread_search {
                 ("q/Esc", "clear find")
@@ -1177,9 +1205,14 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 
-fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
+fn draw_help_overlay(frame: &mut Frame<'_>, verbose: bool, area: Rect) {
     let modal_w = area.width.saturating_sub(4).clamp(40, 74).min(area.width);
-    let modal_h = area.height.saturating_sub(2).clamp(12, 28).min(area.height);
+    let max_h = if verbose { 29 } else { 28 };
+    let modal_h = area
+        .height
+        .saturating_sub(2)
+        .clamp(12, max_h)
+        .min(area.height);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
     let rect = Rect::new(x, y, modal_w, modal_h);
@@ -1191,7 +1224,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(Span::styled("Global", sec_style)),
         Line::from(vec![
             Span::styled("  q / Esc     ", key_style),
@@ -1209,6 +1242,14 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             Span::styled("  R           ", key_style),
             Span::raw("Refresh (or reconnect when disconnected)"),
         ]),
+    ];
+    if verbose {
+        lines.push(Line::from(vec![
+            Span::styled("  L           ", key_style),
+            Span::raw("Toggle verbose log modal"),
+        ]));
+    }
+    lines.extend([
         Line::raw(""),
         Line::from(Span::styled("List View", sec_style)),
         Line::from(vec![
@@ -1273,11 +1314,130 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             Span::styled("  o           ", key_style),
             Span::raw("Open focused @ref in $EDITOR +<line>"),
         ]),
-    ];
+    ]);
 
     frame.render_widget(Clear, rect);
     let block = modal_block(" Keybindings (press ? or Esc to close) ", ACCENT_COLOR);
     frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_verbose_log_overlay(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let modal_w = area
+        .width
+        .saturating_sub(4)
+        .max(area.width.min(40))
+        .min(area.width);
+    let modal_h = area
+        .height
+        .saturating_sub(4)
+        .max(area.height.min(10))
+        .min(area.height);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let rect = Rect::new(x, y, modal_w, modal_h);
+
+    let count = app.verbose_log.entries.len();
+    let count_label = if count == 1 {
+        "1 entry".to_string()
+    } else {
+        format!("{count} entries")
+    };
+    let mut status_parts = vec![count_label];
+    if app.verbose_log.dropped_count > 0 {
+        status_parts.push(format!("+{} older dropped", app.verbose_log.dropped_count));
+    }
+    if app.verbose_log.follow && count > 0 {
+        status_parts.push("following".to_string());
+    }
+    let title = format!(" Verbose Log ({}) ", status_parts.join(" · "));
+
+    frame.render_widget(Clear, rect);
+    let block = modal_block(title, ACCENT_COLOR);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    app.verbose_log.area = Some(rect);
+    app.verbose_log.viewport_height = inner.height;
+
+    if inner.width == 0 || inner.height == 0 {
+        app.verbose_log.total_lines = 0;
+        app.verbose_log.scroll = 0;
+        return;
+    }
+
+    if app.verbose_log.entries.is_empty() {
+        app.verbose_log.total_lines = 0;
+        app.verbose_log.scroll = 0;
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No verbose output recorded yet.",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    // Reserve 1 column for scrollbar when overflowing.
+    let wrap_width = usize::from(inner.width.saturating_sub(1).max(1));
+    let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(count);
+    for entry in &app.verbose_log.entries {
+        let (tag_color, msg_color) = match entry.kind {
+            LogKind::Request => (Color::Cyan, Color::White),
+            LogKind::Response => (Color::Green, Color::White),
+            LogKind::Info => (Color::LightBlue, Color::Gray),
+            LogKind::Warning => (Color::Yellow, Color::Yellow),
+            LogKind::Error => (Color::LightRed, Color::LightRed),
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                format!("[{}] ", entry.timestamp_str()),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                format!("{} ", entry.kind.tag()),
+                Style::default().fg(tag_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(entry.message.clone(), Style::default().fg(msg_color)),
+        ]);
+        wrapped.extend(wrap_styled_line(line, wrap_width));
+    }
+
+    let total_lines = u16::try_from(wrapped.len()).unwrap_or(u16::MAX);
+    let viewport_height = inner.height;
+    app.verbose_log.total_lines = total_lines;
+    if app.verbose_log.follow {
+        app.verbose_log.scroll = app.verbose_log.max_scroll();
+    } else {
+        app.verbose_log.clamp_scroll();
+    }
+    let scroll = app.verbose_log.scroll;
+
+    let overflows = total_lines > viewport_height;
+    let text_area = Rect {
+        width: if overflows {
+            inner.width.saturating_sub(1)
+        } else {
+            inner.width
+        },
+        ..inner
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(wrapped)).scroll((scroll, 0)),
+        text_area,
+    );
+
+    if overflows {
+        let mut sb_state =
+            ScrollbarState::new(usize::from(total_lines.saturating_sub(viewport_height)))
+                .position(usize::from(scroll));
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None);
+        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
 }
 
 fn draw_edit_picker_overlay(frame: &mut Frame<'_>, picker: &EditPickerState, area: Rect) {
@@ -1635,5 +1795,46 @@ mod tests {
         assert!(hints.contains(&("o", "open ref")));
         assert!(hints.contains(&("q", "back")));
         assert!(!hints.contains(&("q/Esc", "clear find")));
+    }
+
+    #[test]
+    fn footer_hints_show_logs_only_when_verbose() {
+        let mut quiet = connected_app(None);
+        assert!(!footer_hints(&quiet).contains(&("L", "logs")));
+
+        quiet.connection = ConnectionState::Disconnected {
+            reason: "eof".into(),
+        };
+        assert!(!footer_hints(&quiet).contains(&("L", "logs")));
+
+        let mut verbose_list = connected_app(None).with_verbose(true);
+        let hints = footer_hints(&verbose_list);
+        assert!(hints.contains(&("L", "logs")));
+        let l_pos = hints.iter().position(|(k, _)| *k == "L").unwrap();
+        let h_pos = hints.iter().position(|(k, _)| *k == "?").unwrap();
+        assert!(l_pos < h_pos);
+
+        verbose_list.connection = ConnectionState::Disconnected {
+            reason: "eof".into(),
+        };
+        assert!(footer_hints(&verbose_list).contains(&("L", "logs")));
+
+        let mut verbose_thread = connected_app(Some(42)).with_verbose(true);
+        assert!(footer_hints(&verbose_thread).contains(&("L", "logs")));
+        verbose_thread.connection = ConnectionState::Disconnected {
+            reason: "eof".into(),
+        };
+        assert!(footer_hints(&verbose_thread).contains(&("L", "logs")));
+
+        verbose_thread.verbose_log.open = true;
+        assert_eq!(
+            footer_hints(&verbose_thread),
+            vec![
+                ("j/k", "scroll"),
+                ("G", "bottom"),
+                ("c", "clear"),
+                ("L/Esc", "close"),
+            ]
+        );
     }
 }

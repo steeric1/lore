@@ -17,6 +17,13 @@ pub enum CopyMethod {
     Osc52Only,
 }
 
+/// Outcome of a clipboard copy attempt with diagnostic trace details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyTrace {
+    pub method: CopyMethod,
+    pub detail: String,
+}
+
 /// Encodes `input` using standard RFC 4648 base64 with `=` padding.
 pub fn encode_base64(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -100,51 +107,88 @@ pub fn run_clipboard_command(program: &str, args: &[&str], text: &str) -> bool {
     }
 }
 
-/// Best-effort native OS clipboard copy.
-pub fn copy_native_clipboard(text: &str) -> bool {
+fn copy_native_clipboard_with_trace(text: &str) -> (bool, String) {
     #[cfg(target_os = "macos")]
     {
-        return run_clipboard_command("pbcopy", &[], text);
+        if run_clipboard_command("pbcopy", &[], text) {
+            return (true, "pbcopy ok".to_string());
+        }
+        return (false, "pbcopy unavailable/failed".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
-        return run_clipboard_command("clip", &[], text);
+        if run_clipboard_command("clip", &[], text) {
+            return (true, "clip ok".to_string());
+        }
+        return (false, "clip unavailable/failed".to_string());
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            && run_clipboard_command("wl-copy", &[], text)
-        {
-            return true;
+        let mut attempts = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            if run_clipboard_command("wl-copy", &[], text) {
+                attempts.push("wl-copy ok");
+                return (true, attempts.join(", "));
+            }
+            attempts.push("wl-copy unavailable/failed");
+        } else {
+            attempts.push("wl-copy skipped (WAYLAND_DISPLAY unset)");
         }
         if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
             if run_clipboard_command("xclip", &["-selection", "clipboard"], text) {
-                return true;
+                attempts.push("xclip ok");
+                return (true, attempts.join(", "));
             }
+            attempts.push("xclip unavailable/failed");
             if run_clipboard_command("xsel", &["--clipboard", "--input"], text) {
-                return true;
+                attempts.push("xsel ok");
+                return (true, attempts.join(", "));
             }
+            attempts.push("xsel unavailable/failed");
+        } else {
+            attempts.push("xclip/xsel skipped (DISPLAY unset)");
         }
-        false
+        (false, attempts.join(", "))
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = text;
-        false
+        (
+            false,
+            "native clipboard unsupported on this platform".to_string(),
+        )
     }
+}
+
+/// Best-effort native OS clipboard copy.
+pub fn copy_native_clipboard(text: &str) -> bool {
+    copy_native_clipboard_with_trace(text).0
+}
+
+/// Sends OSC 52 to `writer`, attempts a native clipboard fallback, and records diagnostics.
+pub fn copy_to_clipboard_with_trace<W: Write>(
+    writer: &mut W,
+    text: &str,
+) -> std::io::Result<CopyTrace> {
+    write_osc52(writer, text)?;
+    let (native_ok, native_detail) = copy_native_clipboard_with_trace(text);
+    let method = if native_ok {
+        CopyMethod::NativeAndOsc52
+    } else {
+        CopyMethod::Osc52Only
+    };
+    Ok(CopyTrace {
+        method,
+        detail: format!("osc52 ok; {native_detail}"),
+    })
 }
 
 /// Sends OSC 52 to `writer` and attempts a native clipboard fallback.
 pub fn copy_to_clipboard<W: Write>(writer: &mut W, text: &str) -> std::io::Result<CopyMethod> {
-    write_osc52(writer, text)?;
-    if copy_native_clipboard(text) {
-        Ok(CopyMethod::NativeAndOsc52)
-    } else {
-        Ok(CopyMethod::Osc52Only)
-    }
+    copy_to_clipboard_with_trace(writer, text).map(|t| t.method)
 }
 
 #[cfg(test)]
@@ -200,5 +244,17 @@ mod tests {
             "Refs #42"
         ));
         assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "Refs #42");
+    }
+
+    #[test]
+    fn copy_to_clipboard_with_trace_reports_osc52_and_native_attempts() {
+        let mut buf = Vec::new();
+        let trace = copy_to_clipboard_with_trace(&mut buf, "Refs #7").unwrap();
+        assert!(!buf.is_empty());
+        assert!(trace.detail.starts_with("osc52 ok; "));
+        assert!(matches!(
+            trace.method,
+            CopyMethod::NativeAndOsc52 | CopyMethod::Osc52Only
+        ));
     }
 }

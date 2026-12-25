@@ -502,3 +502,152 @@ fn run_chmod_exec(path: &Path) {
     perms.set_mode(0o755);
     std::fs::set_permissions(path, perms).unwrap();
 }
+
+#[test]
+fn ssh_client_verbose_sink_captures_handshake_crud_latency_stderr_and_eof() {
+    use std::sync::{Arc, Mutex};
+
+    use lore_client::verbose::{LogKind, VerboseSink};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+
+    // 1. Live child stderr + EOF disconnect capture.
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_clone = Arc::clone(&logs);
+    let sink: VerboseSink = Arc::new(move |entry| {
+        logs_clone.lock().unwrap().push(entry);
+    });
+
+    let mut eof_cmd = Command::new("sh");
+    eof_cmd.args(["-c", "echo 'ssh auth notice' >&2; exit 255"]);
+    assert!(SshClient::connect_with_command_and_sink(eof_cmd, Some(sink)).is_err());
+
+    {
+        let recorded = logs.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == LogKind::Info && e.message.contains("transport: spawning"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == LogKind::Request && e.message.contains(r#""type":"hello""#))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == LogKind::Error && e.message.contains("stderr: ssh auth notice"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == LogKind::Error && e.message.contains("disconnected (EOF"))
+        );
+    }
+
+    // 2. Full handshake + CRUD with latency against local lored.
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_clone = Arc::clone(&logs);
+    let sink: VerboseSink = Arc::new(move |entry| {
+        logs_clone.lock().unwrap().push(entry);
+    });
+    let mut cmd = Command::new(lored_bin());
+    cmd.arg("--db").arg(&db_path).args(["--user", "alice"]);
+    let mut client =
+        SshClient::connect_with_command_and_sink(cmd, Some(sink)).expect("connect with sink");
+    let _ = client
+        .list_items(ListItemsFilter::default())
+        .expect("list_items");
+    drop(client);
+
+    let recorded = logs.lock().unwrap();
+    assert!(recorded.iter().any(|e| e.kind == LogKind::Response
+        && e.message.contains("ms)")
+        && e.message.contains(r#""type":"hello_ok""#)));
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e.kind == LogKind::Info && e.message.contains("connected as alice"))
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e.kind == LogKind::Request && e.message.contains(r#""type":"list_items""#))
+    );
+    assert!(recorded.iter().any(|e| e.kind == LogKind::Response
+        && e.message.contains("ms)")
+        && e.message.contains(r#""type":"items""#)));
+}
+
+#[test]
+fn cli_verbose_logs_to_stderr_without_polluting_stdout() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let (repo_dir, _sha) = init_local_repo_with_sample(dir.path(), "billing");
+    let local_cmd = local_cmd_str(&db_path, "alice", None);
+
+    // Non-verbose `ls` emits nothing to stderr.
+    let quiet_ls = run_lore(&repo_dir, &local_cmd, &["ls"]);
+    assert!(quiet_ls.status.success());
+    assert!(
+        quiet_ls.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&quiet_ls.stderr)
+    );
+
+    // Verbose `new` + `ls` + `digest` + non-TTY `<id>` keep stdout clean and log to stderr.
+    let verbose_new = run_lore(
+        &repo_dir,
+        &local_cmd,
+        &[
+            "--verbose",
+            "new",
+            "--ref",
+            "src/lib.rs:2-3",
+            "Verbose test",
+        ],
+    );
+    assert!(verbose_new.status.success());
+    assert!(String::from_utf8_lossy(&verbose_new.stdout).contains("Created issue #1 in billing"));
+    let new_err = String::from_utf8_lossy(&verbose_new.stderr);
+    assert!(
+        new_err.contains("INF config: LORE_LOCAL_CMD ->"),
+        "{new_err}"
+    );
+    assert!(
+        new_err.contains("INF ref: @ref src/lib.rs:2-3 -> resolved locally"),
+        "{new_err}"
+    );
+    assert!(
+        new_err.contains("--> {\"req_id\":1,\"type\":\"hello\""),
+        "{new_err}"
+    );
+    assert!(new_err.contains("<-- ("), "{new_err}");
+    assert!(new_err.contains("create_item"), "{new_err}");
+
+    let verbose_ls = run_lore(&repo_dir, &local_cmd, &["ls", "--verbose"]);
+    assert!(verbose_ls.status.success());
+    let ls_out = String::from_utf8_lossy(&verbose_ls.stdout);
+    assert!(
+        !ls_out.contains("-->") && !ls_out.contains("INF config:"),
+        "{ls_out}"
+    );
+    let ls_err = String::from_utf8_lossy(&verbose_ls.stderr);
+    assert!(ls_err.contains("INF git: repo=billing"), "{ls_err}");
+    assert!(ls_err.contains("list_items"), "{ls_err}");
+
+    let verbose_show = run_lore(&repo_dir, &local_cmd, &["--verbose", "1"]);
+    assert!(verbose_show.status.success());
+    assert!(String::from_utf8_lossy(&verbose_show.stdout).contains("#1"));
+    assert!(String::from_utf8_lossy(&verbose_show.stderr).contains("get_item"));
+
+    let verbose_digest = run_lore(
+        &repo_dir,
+        &local_cmd,
+        &["--verbose", "digest", "--since", "24h"],
+    );
+    assert!(verbose_digest.status.success());
+    assert!(String::from_utf8_lossy(&verbose_digest.stderr).contains("digest"));
+}

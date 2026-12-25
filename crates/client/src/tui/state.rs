@@ -4,7 +4,7 @@
 //! cycling, stale-response suppression, preview debouncing, disconnect preservation, and
 //! mutation auto-refresh live here so they are deterministically unit-testable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -22,12 +22,21 @@ use crate::transport::CreateItemParams;
 use crate::tui::highlight::collect_ordered_code_refs;
 use crate::tui::search::{has_any_match, parse_search_terms};
 use crate::tui::worker::{LoadTarget, MutationKind, WorkerEvent, WorkerRequest};
+use crate::verbose::{LogKind, VerboseLogEntry};
 
 /// Minimum terminal width (columns) to show the List + Thread Preview split pane.
 pub const WIDE_SPLIT_THRESHOLD: u16 = 120;
 
-/// Delay before fetching the Thread Preview pane while moving selection in wide mode.
+/// Delay before fetching the Thread Preview pane when selections change rapidly.
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Window within which consecutive selection changes count as a rapid burst, regardless of
+/// which navigation control triggered them.
+pub const PREVIEW_BURST_WINDOW: Duration = Duration::from_millis(250);
+
+/// Number of consecutive rapid selection changes fetched immediately before engaging
+/// [`PREVIEW_DEBOUNCE`].
+pub const PREVIEW_IMMEDIATE_BURST_LIMIT: u8 = 2;
 
 /// Lines scrolled per mouse wheel notch in Preview and Thread views.
 pub const MOUSE_SCROLL_LINES: u16 = 3;
@@ -36,11 +45,69 @@ pub const MOUSE_SCROLL_LINES: u16 = 3;
 /// (e.g. Zed / Alacritty default 3x) into a single logical wheel tick.
 pub const MOUSE_SCROLL_COALESCE: Duration = Duration::from_millis(25);
 
+/// Maximum number of entries retained in the TUI verbose log ring buffer.
+pub const MAX_VERBOSE_LOG_ENTRIES: usize = 1000;
+
+/// Scrollable ring-buffer state for the toggleable verbose log modal (`L`).
+#[derive(Debug, Clone)]
+pub struct VerboseLogState {
+    pub open: bool,
+    pub entries: VecDeque<VerboseLogEntry>,
+    pub dropped_count: usize,
+    pub scroll: u16,
+    pub follow: bool,
+    pub total_lines: u16,
+    pub viewport_height: u16,
+    pub area: Option<Rect>,
+}
+
+impl Default for VerboseLogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            entries: VecDeque::new(),
+            dropped_count: 0,
+            scroll: 0,
+            follow: true,
+            total_lines: 0,
+            viewport_height: 0,
+            area: None,
+        }
+    }
+}
+
+impl VerboseLogState {
+    pub fn push_entry(&mut self, entry: VerboseLogEntry) {
+        if self.entries.len() >= MAX_VERBOSE_LOG_ENTRIES {
+            self.entries.pop_front();
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+        self.entries.push_back(entry);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.dropped_count = 0;
+        self.scroll = 0;
+        self.total_lines = 0;
+        self.follow = true;
+    }
+
+    pub fn max_scroll(&self) -> u16 {
+        self.total_lines.saturating_sub(self.viewport_height)
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseScrollTarget {
     List,
     Preview,
     Thread,
+    VerboseLog,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,11 +654,15 @@ pub struct App {
     pub pending_ui_action: Option<UiAction>,
     pub status: Option<StatusMessage>,
     pub show_help: bool,
+    pub verbose: bool,
+    pub verbose_log: VerboseLogState,
     pub should_quit: bool,
     pub terminal_width: u16,
     pub list_area: Option<Rect>,
     pending_refresh: Option<PendingRefresh>,
     pending_reconnect: bool,
+    pending_verbose_mirror: Vec<VerboseLogEntry>,
+    last_preview_burst: Option<(u8, Instant)>,
     last_mouse_scroll: Option<(MouseScrollTarget, MouseScrollDir, Instant)>,
     next_seq: u64,
     list_seq: u64,
@@ -640,11 +711,15 @@ impl App {
             pending_ui_action: None,
             status: None,
             show_help: false,
+            verbose: false,
+            verbose_log: VerboseLogState::default(),
             should_quit: false,
             terminal_width: 0,
             list_area: None,
             pending_refresh: None,
             pending_reconnect: false,
+            pending_verbose_mirror: Vec::new(),
+            last_preview_burst: None,
             last_mouse_scroll: None,
             next_seq: 1,
             list_seq: 0,
@@ -654,6 +729,36 @@ impl App {
             staleness_thread_seq: 0,
             staleness_preview_seq: 0,
         }
+    }
+
+    pub fn with_verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    /// Seeds pre-collected startup log entries into the modal without queuing them for mirroring.
+    pub fn seed_verbose_logs(&mut self, entries: Vec<VerboseLogEntry>) {
+        if !self.verbose {
+            return;
+        }
+        for entry in entries {
+            self.verbose_log.push_entry(entry);
+        }
+    }
+
+    /// Records a UI-side verbose diagnostic entry in both the modal and the mirror queue.
+    pub fn log_verbose(&mut self, kind: LogKind, message: impl Into<String>) {
+        if !self.verbose {
+            return;
+        }
+        let entry = VerboseLogEntry::now(kind, message);
+        self.verbose_log.push_entry(entry.clone());
+        self.pending_verbose_mirror.push(entry);
+    }
+
+    /// Drains UI-side verbose entries queued for mirroring to `stderr` or the TTY exit buffer.
+    pub fn drain_verbose_mirror(&mut self) -> Vec<VerboseLogEntry> {
+        std::mem::take(&mut self.pending_verbose_mirror)
     }
 
     pub fn take_ui_action(&mut self) -> Option<UiAction> {
@@ -801,6 +906,7 @@ impl App {
                 self.preview.detail = Some(detail.clone());
                 self.preview.loading = false;
                 self.preview.pending_fetch = None;
+                self.last_preview_burst = None;
                 self.preview.stale_badges = thread.stale_badges.clone();
                 self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
                 self.preview_seq = self.preview_seq.max(self.thread_seq);
@@ -835,9 +941,19 @@ impl App {
         Vec::new()
     }
 
-    fn schedule_preview_for_selection(&mut self) {
+    /// Moves List View selection to `next` and updates the wide preview pane through the shared
+    /// burst-debounce policy. All List View navigation controls should route through this helper.
+    fn select_list_index(&mut self, next: usize, now: Instant) -> Vec<WorkerRequest> {
+        if self.selected_idx == Some(next) {
+            return Vec::new();
+        }
+        self.selected_idx = Some(next);
+        self.update_preview_for_selection(now)
+    }
+
+    fn update_preview_for_selection(&mut self, now: Instant) -> Vec<WorkerRequest> {
         if !self.is_wide() || self.view != View::List {
-            return;
+            return Vec::new();
         }
         let Some(selected) = self.selected_item().cloned() else {
             self.preview.item_id = None;
@@ -845,15 +961,34 @@ impl App {
             self.preview.loading = false;
             self.preview.pending_fetch = None;
             self.preview.reset_scroll();
-            return;
+            return Vec::new();
         };
         if !self.preview_needs_refresh(&selected)
             || (self.preview.item_id == Some(selected.id) && self.preview.loading)
         {
             self.preview.pending_fetch = None;
-            return;
+            return Vec::new();
         }
-        self.preview.pending_fetch = Some((selected.id, Instant::now() + PREVIEW_DEBOUNCE));
+        if !matches!(self.connection, ConnectionState::Connected { .. }) {
+            self.preview.pending_fetch = None;
+            return Vec::new();
+        }
+        let streak = match self.last_preview_burst {
+            Some((count, prev_at))
+                if now.saturating_duration_since(prev_at) <= PREVIEW_BURST_WINDOW =>
+            {
+                count.saturating_add(1)
+            }
+            _ => 1,
+        };
+        self.last_preview_burst = Some((streak, now));
+
+        if streak > PREVIEW_IMMEDIATE_BURST_LIMIT {
+            self.preview.pending_fetch = Some((selected.id, now + PREVIEW_DEBOUNCE));
+            Vec::new()
+        } else {
+            vec![self.request_preview(selected.id)]
+        }
     }
 
     /// Handles terminal resize events, fetching a preview if entering wide split mode.
@@ -861,15 +996,37 @@ impl App {
         let was_wide = self.is_wide();
         self.terminal_width = width;
         if !was_wide && self.is_wide() && self.view == View::List {
-            if let Some(selected) = self.selected_item().cloned()
-                && self.preview_needs_refresh(&selected)
+            self.last_preview_burst = None;
+            let Some(selected) = self.selected_item().cloned() else {
+                self.preview.item_id = None;
+                self.preview.detail = None;
+                self.preview.loading = false;
+                self.preview.pending_fetch = None;
+                self.preview.reset_scroll();
+                return Vec::new();
+            };
+            if self.preview_needs_refresh(&selected)
                 && matches!(self.connection, ConnectionState::Connected { .. })
             {
                 return vec![self.request_preview(selected.id)];
             }
-            self.schedule_preview_for_selection();
         }
         Vec::new()
+    }
+
+    /// Returns the earliest pending timer deadline (preview debounce or status expiration).
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let preview_due = if self.is_wide() && self.view == View::List {
+            self.preview.pending_fetch.map(|(_, due_at)| due_at)
+        } else {
+            None
+        };
+        let status_due = self.status.as_ref().and_then(|s| s.expires_at);
+        match (preview_due, status_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
     }
 
     /// Expires due transient status notices and fires due debounced preview fetches.
@@ -908,6 +1065,11 @@ impl App {
 
     /// Handles a single Crossterm key event and returns any worker requests to dispatch.
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    /// Handles a single Crossterm key event at an explicit `now` timestamp for deterministic tests.
+    pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Vec<WorkerRequest> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -936,6 +1098,10 @@ impl App {
             return self.handle_edit_picker_key(key);
         }
 
+        if self.verbose_log.open {
+            return self.handle_verbose_log_key(key);
+        }
+
         if !matches!(self.input, InputMode::None) {
             return self.handle_input_key(key);
         }
@@ -946,6 +1112,10 @@ impl App {
                 self.show_help = true;
                 return Vec::new();
             }
+            KeyCode::Char('L') if self.verbose => {
+                self.verbose_log.open = true;
+                return Vec::new();
+            }
             KeyCode::Char('R') => {
                 return self.handle_refresh_or_reconnect();
             }
@@ -953,7 +1123,7 @@ impl App {
         }
 
         match self.view {
-            View::List => self.handle_list_key(key),
+            View::List => self.handle_list_key(key, now),
             View::Thread => self.handle_thread_key(key),
         }
     }
@@ -990,6 +1160,26 @@ impl App {
         };
         let pos = Position::new(mouse.column, mouse.row);
 
+        if self.verbose_log.open {
+            if self.verbose_log.area.is_some_and(|r| r.contains(pos))
+                && self.accept_mouse_scroll(MouseScrollTarget::VerboseLog, dir, now)
+            {
+                if dir == MouseScrollDir::Down {
+                    self.verbose_log.scroll =
+                        self.verbose_log.scroll.saturating_add(MOUSE_SCROLL_LINES);
+                    self.verbose_log.clamp_scroll();
+                    if self.verbose_log.scroll >= self.verbose_log.max_scroll() {
+                        self.verbose_log.follow = true;
+                    }
+                } else {
+                    self.verbose_log.scroll =
+                        self.verbose_log.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+                    self.verbose_log.follow = false;
+                }
+            }
+            return Vec::new();
+        }
+
         match self.view {
             View::List => {
                 if self.preview.area.is_some_and(|r| r.contains(pos))
@@ -1017,10 +1207,7 @@ impl App {
                     } else {
                         self.selected_idx.map_or(0, |i| i.saturating_sub(1))
                     };
-                    if self.selected_idx != Some(next) {
-                        self.selected_idx = Some(next);
-                        self.schedule_preview_for_selection();
-                    }
+                    return self.select_list_index(next, now);
                 }
             }
             View::Thread => {
@@ -1087,6 +1274,51 @@ impl App {
             }
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.edit_picker = None;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_verbose_log_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
+        match key.code {
+            KeyCode::Char('L') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.verbose_log.open = false;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.verbose_log.scroll = self.verbose_log.scroll.saturating_add(1);
+                self.verbose_log.clamp_scroll();
+                if self.verbose_log.scroll >= self.verbose_log.max_scroll() {
+                    self.verbose_log.follow = true;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.verbose_log.scroll = self.verbose_log.scroll.saturating_sub(1);
+                self.verbose_log.follow = false;
+            }
+            KeyCode::PageDown => {
+                let step = self.verbose_log.viewport_height.saturating_sub(2).max(1);
+                self.verbose_log.scroll = self.verbose_log.scroll.saturating_add(step);
+                self.verbose_log.clamp_scroll();
+                if self.verbose_log.scroll >= self.verbose_log.max_scroll() {
+                    self.verbose_log.follow = true;
+                }
+            }
+            KeyCode::PageUp => {
+                let step = self.verbose_log.viewport_height.saturating_sub(2).max(1);
+                self.verbose_log.scroll = self.verbose_log.scroll.saturating_sub(step);
+                self.verbose_log.follow = false;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.verbose_log.scroll = 0;
+                self.verbose_log.follow = false;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.verbose_log.scroll = self.verbose_log.max_scroll();
+                self.verbose_log.follow = true;
+            }
+            KeyCode::Char('c') => {
+                self.verbose_log.clear();
             }
             _ => {}
         }
@@ -1297,7 +1529,7 @@ impl App {
         }
     }
 
-    fn handle_list_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
+    fn handle_list_key(&mut self, key: KeyEvent, now: Instant) -> Vec<WorkerRequest> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
                 if self.filter.search.is_some() {
@@ -1313,30 +1545,27 @@ impl App {
                     let next = self
                         .selected_idx
                         .map_or(0, |i| (i + 1).min(self.items.len() - 1));
-                    self.selected_idx = Some(next);
-                    self.schedule_preview_for_selection();
+                    return self.select_list_index(next, now);
                 }
                 Vec::new()
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if !self.items.is_empty() {
                     let next = self.selected_idx.map_or(0, |i| i.saturating_sub(1));
-                    self.selected_idx = Some(next);
-                    self.schedule_preview_for_selection();
+                    return self.select_list_index(next, now);
                 }
                 Vec::new()
             }
             KeyCode::Home => {
                 if !self.items.is_empty() {
-                    self.selected_idx = Some(0);
-                    self.schedule_preview_for_selection();
+                    return self.select_list_index(0, now);
                 }
                 Vec::new()
             }
             KeyCode::End => {
                 if !self.items.is_empty() {
-                    self.selected_idx = Some(self.items.len() - 1);
-                    self.schedule_preview_for_selection();
+                    let next = self.items.len() - 1;
+                    return self.select_list_index(next, now);
                 }
                 Vec::new()
             }
@@ -1345,6 +1574,7 @@ impl App {
                     return Vec::new();
                 };
                 self.preview.pending_fetch = None;
+                self.last_preview_burst = None;
                 let mut thread = if self.preview.item_id == Some(id)
                     && let Some(detail) = self.preview.detail.clone()
                 {
@@ -1878,6 +2108,15 @@ impl App {
                 Vec::new()
             }
             EditorOutcome::Failed { draft } => {
+                self.log_verbose(
+                    LogKind::Warning,
+                    format!(
+                        "draft: preserved {} at '{}' ({})",
+                        draft.kind.label(),
+                        draft.draft_path.display(),
+                        draft.error_message
+                    ),
+                );
                 self.status = Some(StatusMessage::error(format!(
                     "{} (draft preserved at {})",
                     draft.error_message,
@@ -1971,6 +2210,12 @@ impl App {
     /// Reduces a worker event into state updates and optional follow-up requests.
     pub fn handle_worker_event(&mut self, event: WorkerEvent) -> Vec<WorkerRequest> {
         match event {
+            WorkerEvent::VerboseLog(entry) => {
+                if self.verbose {
+                    self.verbose_log.push_entry(entry);
+                }
+                Vec::new()
+            }
             WorkerEvent::Connected {
                 user,
                 server_version,
@@ -2004,6 +2249,7 @@ impl App {
                 }
                 self.preview.loading = false;
                 self.preview.pending_fetch = None;
+                self.last_preview_burst = None;
                 let had_refresh = self.pending_refresh.take().is_some();
                 let had_reconnect = std::mem::take(&mut self.pending_reconnect);
                 // Hard Invariant #7: preserve any in-flight draft on disconnect.
@@ -2013,6 +2259,14 @@ impl App {
                         draft_path: draft.draft_path,
                         error_message: format!("Disconnected while submitting: {message}"),
                     };
+                    self.log_verbose(
+                        LogKind::Warning,
+                        format!(
+                            "draft: preserved {} at '{}' (disconnected)",
+                            pending.kind.label(),
+                            pending.draft_path.display()
+                        ),
+                    );
                     self.status = Some(StatusMessage::error(format!(
                         "{} (draft preserved at {})",
                         pending.error_message,
@@ -2033,6 +2287,13 @@ impl App {
             WorkerEvent::ItemsLoaded { seq, items } => {
                 self.settle_refresh_seq(seq, None);
                 if seq < self.list_seq {
+                    self.log_verbose(
+                        LogKind::Info,
+                        format!(
+                            "state: dropped stale ItemsLoaded (seq={seq} < list_seq={})",
+                            self.list_seq
+                        ),
+                    );
                     return Vec::new();
                 }
                 let prev_id = self.selected_item().map(|it| it.id);
@@ -2076,6 +2337,13 @@ impl App {
                 let stale_req = match target {
                     LoadTarget::ThreadView => {
                         if seq < self.thread_seq {
+                            self.log_verbose(
+                                LogKind::Info,
+                                format!(
+                                    "state: dropped stale ThreadView ItemLoaded (seq={seq} < thread_seq={})",
+                                    self.thread_seq
+                                ),
+                            );
                             return Vec::new();
                         }
                         let mut updated_thread = false;
@@ -2107,6 +2375,13 @@ impl App {
                     }
                     LoadTarget::PreviewPane => {
                         if seq < self.preview_seq {
+                            self.log_verbose(
+                                LogKind::Info,
+                                format!(
+                                    "state: dropped stale PreviewPane ItemLoaded (seq={seq} < preview_seq={})",
+                                    self.preview_seq
+                                ),
+                            );
                             return Vec::new();
                         }
                         let switching =
@@ -2130,7 +2405,24 @@ impl App {
                 detail,
             } => {
                 let warnings = if let Some(draft) = self.take_matching_in_flight(seq) {
-                    let _ = DraftFile::from_path(draft.draft_path).cleanup_after_success();
+                    let draft_path = draft.draft_path.clone();
+                    let label = draft.kind.label();
+                    match DraftFile::from_path(draft.draft_path).cleanup_after_success() {
+                        Ok(()) => self.log_verbose(
+                            LogKind::Info,
+                            format!(
+                                "draft: removed {label} temp file '{}' after submit",
+                                draft_path.display()
+                            ),
+                        ),
+                        Err(err) => self.log_verbose(
+                            LogKind::Warning,
+                            format!(
+                                "draft: failed to remove {label} temp file '{}': {err}",
+                                draft_path.display()
+                            ),
+                        ),
+                    }
                     draft.warnings
                 } else {
                     Vec::new()
@@ -2207,7 +2499,24 @@ impl App {
                 comment,
             } => {
                 let warnings = if let Some(draft) = self.take_matching_in_flight(seq) {
-                    let _ = DraftFile::from_path(draft.draft_path).cleanup_after_success();
+                    let draft_path = draft.draft_path.clone();
+                    let label = draft.kind.label();
+                    match DraftFile::from_path(draft.draft_path).cleanup_after_success() {
+                        Ok(()) => self.log_verbose(
+                            LogKind::Info,
+                            format!(
+                                "draft: removed {label} temp file '{}' after submit",
+                                draft_path.display()
+                            ),
+                        ),
+                        Err(err) => self.log_verbose(
+                            LogKind::Warning,
+                            format!(
+                                "draft: failed to remove {label} temp file '{}': {err}",
+                                draft_path.display()
+                            ),
+                        ),
+                    }
                     draft.warnings
                 } else {
                     Vec::new()
@@ -2257,6 +2566,14 @@ impl App {
                                 self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
                                 self.staleness_preview_seq = self.staleness_preview_seq.max(seq);
                             }
+                        } else {
+                            self.log_verbose(
+                                LogKind::Info,
+                                format!(
+                                    "state: dropped stale ThreadView StalenessChecked (seq={seq} < {})",
+                                    self.staleness_thread_seq
+                                ),
+                            );
                         }
                     }
                     LoadTarget::PreviewPane => {
@@ -2273,6 +2590,14 @@ impl App {
                                 thread.stale_rev = thread.stale_rev.wrapping_add(1);
                                 self.staleness_thread_seq = self.staleness_thread_seq.max(seq);
                             }
+                        } else {
+                            self.log_verbose(
+                                LogKind::Info,
+                                format!(
+                                    "state: dropped stale PreviewPane StalenessChecked (seq={seq} < {})",
+                                    self.staleness_preview_seq
+                                ),
+                            );
                         }
                     }
                 }
@@ -2297,6 +2622,14 @@ impl App {
                         draft_path: draft.draft_path,
                         error_message: message.clone(),
                     };
+                    self.log_verbose(
+                        LogKind::Warning,
+                        format!(
+                            "draft: preserved {} at '{}' ({message})",
+                            pending.kind.label(),
+                            pending.draft_path.display()
+                        ),
+                    );
                     self.status = Some(StatusMessage::error(format!(
                         "{message} (draft preserved at {})",
                         pending.draft_path.display()
@@ -2573,16 +2906,16 @@ mod tests {
             seq: app.list_seq,
             items: vec![sample_summary(1, false), sample_summary(2, false)],
         });
-        let _ = app.handle_key(key(KeyCode::Down));
-        let flushed = app.flush_preview_debounce();
+        let moved = app.handle_key(key(KeyCode::Down));
         assert!(matches!(
-            flushed.as_slice(),
+            moved.as_slice(),
             [WorkerRequest::GetItem {
                 id: 2,
                 target: LoadTarget::PreviewPane,
                 ..
             }]
         ));
+        assert!(app.preview.pending_fetch.is_none());
 
         // Disconnect preserves items and selection.
         let _ = app.handle_worker_event(WorkerEvent::Disconnected {
@@ -3313,14 +3646,22 @@ mod tests {
         assert_eq!(app.preview.scroll, 0);
         app.draft_recovery = None;
 
-        // Scroll over list moves selection by 1 and schedules preview fetch only on change.
-        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 5), tick());
+        // Scroll over list moves selection by 1 and fetches preview immediately on first move.
+        let wheel_reqs = app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 5), tick());
         assert_eq!(app.selected_idx, Some(1));
-        assert!(matches!(app.preview.pending_fetch, Some((2, _))));
-        app.preview.pending_fetch = None;
-        // At bottom bound: no change and no new debounce scheduled.
-        app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 5), tick());
+        assert!(matches!(
+            wheel_reqs.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 2,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        assert!(app.preview.pending_fetch.is_none());
+        // At bottom bound: no change and no new request or debounce scheduled.
+        let bottom_reqs = app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 10, 5), tick());
         assert_eq!(app.selected_idx, Some(1));
+        assert!(bottom_reqs.is_empty());
         assert!(app.preview.pending_fetch.is_none());
         app.handle_mouse(mouse_scroll(MouseEventKind::ScrollUp, 10, 5), tick());
         assert_eq!(app.selected_idx, Some(0));
@@ -3378,6 +3719,13 @@ mod tests {
             );
         }
         assert_eq!(app.selected_idx, Some(1));
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(2, ItemStatus::Open, false, vec!["bug"]),
+        });
+        app.preview.total_lines = 40;
+        app.preview.viewport_height = 5;
 
         // Switching to Preview within 1 ms is accepted immediately, and its 3-event burst
         // scrolls by exactly MOUSE_SCROLL_LINES (3).
@@ -3402,6 +3750,13 @@ mod tests {
             t0 + MOUSE_SCROLL_COALESCE,
         );
         assert_eq!(app.selected_idx, Some(2));
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(3, ItemStatus::Open, false, vec!["bug"]),
+        });
+        app.preview.total_lines = 40;
+        app.preview.viewport_height = 5;
 
         // Continuous events every 10 ms advance at accepted timestamps (0 ms, 30 ms) without stalling.
         let t1 = t0 + Duration::from_secs(1);
@@ -3488,8 +3843,15 @@ mod tests {
         assert_eq!(app.preview.scroll, 6);
 
         // Switching to a different item resets preview.scroll to 0.
-        let _ = app.handle_key(key(KeyCode::Char('j')));
-        let _ = app.flush_preview_debounce();
+        let switched = app.handle_key(key(KeyCode::Char('j')));
+        assert!(matches!(
+            switched.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 2,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
         assert_eq!(app.preview.scroll, 0);
     }
 
@@ -4017,8 +4379,8 @@ mod tests {
         });
         let _ = wide.handle_key(key(KeyCode::Char('R')));
         let (refresh_list_seq, refresh_preview_seq) = (wide.list_seq, wide.preview_seq);
-        let _ = wide.handle_key(key(KeyCode::Char('j')));
-        let _ = wide.flush_preview_debounce();
+        let move_reqs = wide.handle_key(key(KeyCode::Char('j')));
+        assert!(!move_reqs.is_empty());
         assert!(wide.preview_seq > refresh_preview_seq);
         // Even though refresh_preview_seq is now stale relative to wide.preview_seq, it settles.
         let _ = wide.handle_worker_event(WorkerEvent::ItemLoaded {
@@ -4077,5 +4439,410 @@ mod tests {
         let err_exp = err.expires_at.unwrap();
         let _ = app.tick(err_exp);
         assert!(app.status.is_none());
+    }
+
+    #[test]
+    fn verbose_log_modal_gating_ring_buffer_scroll_follow_and_precedence() {
+        // Non-verbose mode ignores `L` and discards VerboseLog events.
+        let mut quiet = App::new(Some(sample_git_ctx("billing")), None);
+        let _ = quiet.handle_key(key(KeyCode::Char('L')));
+        assert!(!quiet.verbose_log.open);
+        let _ = quiet.handle_worker_event(WorkerEvent::VerboseLog(VerboseLogEntry::now(
+            LogKind::Info,
+            "should be ignored",
+        )));
+        assert!(quiet.verbose_log.entries.is_empty());
+
+        // Verbose mode opens/closes with `L`, `Esc`, and `q`, and enforces ring-buffer cap.
+        let mut app = App::new(Some(sample_git_ctx("billing")), None).with_verbose(true);
+        for i in 0..(MAX_VERBOSE_LOG_ENTRIES + 5) {
+            let _ = app.handle_worker_event(WorkerEvent::VerboseLog(VerboseLogEntry::now(
+                LogKind::Request,
+                format!("req-{i}"),
+            )));
+        }
+        assert_eq!(app.verbose_log.entries.len(), MAX_VERBOSE_LOG_ENTRIES);
+        assert_eq!(app.verbose_log.dropped_count, 5);
+        assert_eq!(app.verbose_log.entries.front().unwrap().message, "req-5");
+
+        let _ = app.handle_key(key(KeyCode::Char('L')));
+        assert!(app.verbose_log.open);
+        app.verbose_log.area = Some(Rect::new(0, 0, 80, 20));
+        app.verbose_log.viewport_height = 10;
+        app.verbose_log.total_lines = 40;
+        app.verbose_log.scroll = 30;
+        app.verbose_log.follow = true;
+
+        // Scrolling up disables follow; scrolling back to bottom re-enables it.
+        let _ = app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.verbose_log.scroll, 29);
+        assert!(!app.verbose_log.follow);
+        let _ = app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.verbose_log.scroll, 30);
+        assert!(app.verbose_log.follow);
+
+        let _ = app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.verbose_log.scroll, 0);
+        assert!(!app.verbose_log.follow);
+        let _ = app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.verbose_log.scroll, 30);
+        assert!(app.verbose_log.follow);
+
+        let _ = app.handle_key(key(KeyCode::PageUp));
+        assert!(!app.verbose_log.follow);
+        let _ = app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.verbose_log.scroll, 30);
+
+        // Mouse wheel scrolls inside modal and pauses follow.
+        let t0 = Instant::now();
+        let _ = app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        assert_eq!(app.verbose_log.scroll, 27);
+        assert!(!app.verbose_log.follow);
+
+        // Clear resets entries, dropped count, scroll, and re-enables follow.
+        let _ = app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.verbose_log.entries.is_empty());
+        assert_eq!(app.verbose_log.dropped_count, 0);
+        assert_eq!(app.verbose_log.scroll, 0);
+        assert!(app.verbose_log.follow);
+
+        // Close with Esc, reopen with L, close with q, reopen with L, close with L.
+        let _ = app.handle_key(key(KeyCode::Esc));
+        assert!(!app.verbose_log.open);
+        let _ = app.handle_key(key(KeyCode::Char('L')));
+        assert!(app.verbose_log.open);
+        let _ = app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.verbose_log.open);
+        assert!(!app.should_quit);
+        let _ = app.handle_key(key(KeyCode::Char('L')));
+        assert!(app.verbose_log.open);
+        let _ = app.handle_key(key(KeyCode::Char('L')));
+        assert!(!app.verbose_log.open);
+
+        // Draft recovery takes priority over open verbose modal.
+        let _ = app.handle_key(key(KeyCode::Char('L')));
+        assert!(app.verbose_log.open);
+        let _ = app.on_editor_finished(EditorOutcome::Failed {
+            draft: PendingDraft {
+                kind: DraftKind::NewItem {
+                    default_repo: "billing".into(),
+                    branch: None,
+                    commit_sha: None,
+                },
+                draft_path: PathBuf::from("/tmp/preserved.md"),
+                error_message: "bad @ref".into(),
+            },
+        });
+        assert!(app.draft_recovery.is_some());
+        let _ = app.handle_key(key(KeyCode::Esc));
+        assert!(app.draft_recovery.is_none());
+        assert!(app.verbose_log.open);
+
+        // Stale response drop emits a diagnostic log and queues it for mirroring.
+        app.list_seq = 5;
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: 2,
+            items: vec![],
+        });
+        assert!(
+            app.verbose_log
+                .entries
+                .iter()
+                .any(|e| e.message.contains("dropped stale ItemsLoaded"))
+        );
+        let mirrored = app.drain_verbose_mirror();
+        assert!(
+            mirrored
+                .iter()
+                .any(|e| e.message.contains("dropped stale ItemsLoaded"))
+        );
+        assert!(app.drain_verbose_mirror().is_empty());
+    }
+
+    #[test]
+    fn preview_navigation_first_two_immediate_third_rapid_debounced() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let items: Vec<_> = (1..=6).map(|id| sample_summary(id, false)).collect();
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items,
+        });
+
+        let t0 = Instant::now();
+
+        // 1st `j`: immediate fetch for #2.
+        let r1 = app.handle_key_at(key(KeyCode::Char('j')), t0);
+        assert!(matches!(
+            r1.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 2,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        assert!(app.preview.pending_fetch.is_none());
+
+        // 2nd rapid `j`: immediate fetch for #3.
+        let r2 = app.handle_key_at(key(KeyCode::Char('j')), t0 + Duration::from_millis(50));
+        assert!(matches!(
+            r2.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 3,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        assert!(app.preview.pending_fetch.is_none());
+
+        // 3rd rapid `j`: debounced for #4.
+        let t3 = t0 + Duration::from_millis(100);
+        let r3 = app.handle_key_at(key(KeyCode::Char('j')), t3);
+        assert!(r3.is_empty());
+        assert_eq!(app.preview.pending_fetch, Some((4, t3 + PREVIEW_DEBOUNCE)));
+        assert_eq!(app.next_deadline(), Some(t3 + PREVIEW_DEBOUNCE));
+
+        // 4th rapid `j`: replaces pending fetch with #5 and extends deadline.
+        let t4 = t0 + Duration::from_millis(150);
+        let r4 = app.handle_key_at(key(KeyCode::Char('j')), t4);
+        assert!(r4.is_empty());
+        assert_eq!(app.preview.pending_fetch, Some((5, t4 + PREVIEW_DEBOUNCE)));
+
+        // Earlier than deadline does not fire; exact deadline fetches #5.
+        assert!(
+            app.tick(t4 + PREVIEW_DEBOUNCE - Duration::from_millis(1))
+                .is_empty()
+        );
+        let fired = app.tick(t4 + PREVIEW_DEBOUNCE);
+        assert!(matches!(
+            fired.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 5,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        assert!(app.preview.pending_fetch.is_none());
+
+        // After a pause, mixed directions (`k`, `j`, `k`) within PREVIEW_BURST_WINDOW debounce on #3.
+        let t_mix = t4 + PREVIEW_BURST_WINDOW + Duration::from_millis(10);
+        let rm1 = app.handle_key_at(key(KeyCode::Char('k')), t_mix);
+        assert!(matches!(
+            rm1.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 4,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        let rm2 = app.handle_key_at(key(KeyCode::Char('j')), t_mix + Duration::from_millis(40));
+        assert!(matches!(
+            rm2.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 5,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        let rm3 = app.handle_key_at(key(KeyCode::Char('k')), t_mix + Duration::from_millis(80));
+        assert!(rm3.is_empty());
+        assert_eq!(
+            app.preview.pending_fetch,
+            Some((4, t_mix + Duration::from_millis(80) + PREVIEW_DEBOUNCE))
+        );
+
+        // Pause longer than PREVIEW_BURST_WINDOW resets streak even across mixed controls.
+        let after_pause =
+            t_mix + Duration::from_millis(80) + PREVIEW_BURST_WINDOW + Duration::from_millis(10);
+        let rc1 = app.handle_key_at(key(KeyCode::Char('k')), after_pause);
+        assert!(matches!(
+            rc1.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 3,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        // Home is the 2nd actual change -> still immediate.
+        let rc2 = app.handle_key_at(key(KeyCode::Home), after_pause + Duration::from_millis(20));
+        assert!(matches!(
+            rc2.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 1,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        // Home when already at 0 is a no-op; End right after is the 3rd actual change -> debounced!
+        let noop_home =
+            app.handle_key_at(key(KeyCode::Home), after_pause + Duration::from_millis(30));
+        assert!(noop_home.is_empty());
+        let rc3 = app.handle_key_at(key(KeyCode::End), after_pause + Duration::from_millis(40));
+        assert!(rc3.is_empty());
+        assert_eq!(
+            app.preview.pending_fetch,
+            Some((
+                6,
+                after_pause + Duration::from_millis(40) + PREVIEW_DEBOUNCE
+            ))
+        );
+        // End when already at last item is also a boundary no-op.
+        let noop_end =
+            app.handle_key_at(key(KeyCode::End), after_pause + Duration::from_millis(50));
+        assert!(noop_end.is_empty());
+
+        // Mixed keyboard + mouse wheel shares the same burst counter.
+        let t_wm = after_pause + Duration::from_secs(1);
+        app.list_area = Some(Rect::new(0, 1, 50, 20));
+        let wm1 = app.handle_key_at(key(KeyCode::Char('k')), t_wm);
+        assert!(matches!(
+            wm1.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 5,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        let wm2 = app.handle_key_at(key(KeyCode::Char('k')), t_wm + Duration::from_millis(40));
+        assert!(matches!(
+            wm2.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 4,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        let wm3 = app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            t_wm + Duration::from_millis(80),
+        );
+        assert!(wm3.is_empty());
+        assert_eq!(
+            app.preview.pending_fetch,
+            Some((3, t_wm + Duration::from_millis(80) + PREVIEW_DEBOUNCE))
+        );
+
+        // Resizing into wide mode resets burst and fetches immediately without consuming a slot.
+        let mut narrow = App::new(Some(sample_git_ctx("billing")), None);
+        narrow.terminal_width = 80;
+        let _ = narrow.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = narrow.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: narrow.list_seq,
+            items: (1..=4).map(|id| sample_summary(id, false)).collect(),
+        });
+        let resize_reqs = narrow.on_resize(140);
+        assert!(matches!(
+            resize_reqs.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 1,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        assert!(narrow.last_preview_burst.is_none());
+        let tn = Instant::now();
+        assert!(!narrow.handle_key_at(key(KeyCode::Char('j')), tn).is_empty());
+        assert!(
+            !narrow
+                .handle_key_at(key(KeyCode::Char('j')), tn + Duration::from_millis(20))
+                .is_empty()
+        );
+        assert!(
+            narrow
+                .handle_key_at(key(KeyCode::Char('j')), tn + Duration::from_millis(40))
+                .is_empty()
+        );
+
+        // next_deadline picks earliest of preview pending_fetch and status.expires_at.
+        let soon = t4 + Duration::from_millis(500);
+        let later = t4 + Duration::from_millis(900);
+        app.preview.pending_fetch = Some((6, later));
+        app.status = Some(StatusMessage {
+            text: "info".into(),
+            is_error: false,
+            expires_at: Some(soon),
+        });
+        assert_eq!(app.next_deadline(), Some(soon));
+        app.preview.pending_fetch = Some((6, soon));
+        app.status.as_mut().unwrap().expires_at = Some(later);
+        assert_eq!(app.next_deadline(), Some(soon));
+    }
+
+    #[test]
+    fn mouse_wheel_list_navigation_first_two_immediate_third_debounced() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        app.list_area = Some(Rect::new(0, 1, 50, 20));
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let items: Vec<_> = (1..=5).map(|id| sample_summary(id, false)).collect();
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items,
+        });
+
+        let wheel_down = |t| {
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }
+            .pipe(t)
+        };
+        trait Pipe: Sized {
+            fn pipe(self, t: Instant) -> (Self, Instant) {
+                (self, t)
+            }
+        }
+        impl Pipe for MouseEvent {}
+
+        let t0 = Instant::now();
+        let (e1, ts1) = wheel_down(t0);
+        let r1 = app.handle_mouse(e1, ts1);
+        assert!(matches!(
+            r1.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 2,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        let (e2, ts2) = wheel_down(t0 + Duration::from_millis(60));
+        let r2 = app.handle_mouse(e2, ts2);
+        assert!(matches!(
+            r2.as_slice(),
+            [WorkerRequest::GetItem {
+                id: 3,
+                target: LoadTarget::PreviewPane,
+                ..
+            }]
+        ));
+        let (e3, ts3) = wheel_down(t0 + Duration::from_millis(120));
+        let r3 = app.handle_mouse(e3, ts3);
+        assert!(r3.is_empty());
+        assert_eq!(app.preview.pending_fetch, Some((4, ts3 + PREVIEW_DEBOUNCE)));
     }
 }

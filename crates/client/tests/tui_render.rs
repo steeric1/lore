@@ -1779,14 +1779,19 @@ fn mouse_wheel_scrolls_dual_pane_preview_list_and_thread_view() {
     );
     assert_eq!(app.preview.scroll, 3);
     let list_burst_t = next_notch();
+    let mut list_reqs = Vec::new();
     for ms in [0, 0, 1] {
-        let _ = app.handle_mouse(
+        list_reqs.extend(app.handle_mouse(
             mouse_scroll(MouseEventKind::ScrollDown, list_area.x + 2, list_area.y + 2),
             list_burst_t + Duration::from_millis(ms),
-        );
+        ));
     }
     assert_eq!(app.selected_idx, Some(1));
-    let flush_reqs = app.flush_preview_debounce();
+    let flush_reqs = if list_reqs.is_empty() {
+        app.flush_preview_debounce()
+    } else {
+        list_reqs
+    };
     let second_seq = match flush_reqs[0] {
         WorkerRequest::GetItem {
             seq,
@@ -2842,4 +2847,264 @@ fn thread_view_header_shows_repo_and_id_breadcrumb() {
             "{w}: header={list_header:?}"
         );
     }
+}
+
+#[test]
+fn verbose_footer_hint_help_overlay_and_modal_rendering() {
+    use lore_client::verbose::{LogKind, VerboseLogEntry};
+
+    let mut cache = ThreadRenderCache::default();
+
+    // Non-verbose omits L:logs from footer and L from help overlay.
+    let mut quiet = App::new(Some(sample_git_ctx()), None);
+    let _ = quiet.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let quiet_buf = render_to_buffer(&mut quiet, &mut cache, 140, 30);
+    let quiet_text = buffer_text(&quiet_buf);
+    assert!(!quiet_text.contains("L:logs"));
+
+    let _ = quiet.handle_key(key(KeyCode::Char('?')));
+    let quiet_help = buffer_text(&render_to_buffer(&mut quiet, &mut cache, 80, 28));
+    assert!(!quiet_help.contains("Toggle verbose log modal"));
+
+    // Verbose renders L:logs in footer and L in help overlay.
+    let mut app = App::new(Some(sample_git_ctx()), None).with_verbose(true);
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let wide_buf = render_to_buffer(&mut app, &mut cache, 140, 30);
+    assert!(buffer_text(&wide_buf).contains("L:logs"));
+
+    let _ = app.handle_key(key(KeyCode::Char('?')));
+    let help_text = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 28));
+    assert!(help_text.contains("Toggle verbose log modal"));
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // Open empty verbose modal.
+    let _ = app.handle_key(key(KeyCode::Char('L')));
+    let empty_text = buffer_text(&render_to_buffer(&mut app, &mut cache, 90, 24));
+    assert!(empty_text.contains("Verbose Log (0 entries)"));
+    assert!(empty_text.contains("No verbose output recorded yet."));
+    assert!(empty_text.contains("L/Esc:close"));
+
+    // Populate with long entries and verify wrapping, timestamp formatting, and clear.
+    app.seed_verbose_logs(vec![
+        VerboseLogEntry::now(
+            LogKind::Info,
+            "config: LORE_LOCAL_CMD -> lored --db /tmp/lore.db --user alice",
+        ),
+        VerboseLogEntry::now(
+            LogKind::Request,
+            r#"{"req_id":1,"type":"list_items","filter":{"repo":"billing","status":"open","search":"very_long_search_query_wrapping_test"}}"#,
+        ),
+        VerboseLogEntry::now(
+            LogKind::Response,
+            r#"(12ms) {"req_id":1,"type":"items","items":[]}"#,
+        ),
+    ]);
+    let populated_text = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 24));
+    assert!(populated_text.contains("3 entries · following"));
+    assert!(populated_text.contains("INF config:"));
+    assert!(populated_text.contains("-->"));
+    assert!(populated_text.contains("<-- (12ms)"));
+    assert!(populated_text.contains("very_long_search_query_wrapping_test"));
+}
+
+#[test]
+fn worker_emits_verbose_events_only_when_enabled() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let lored = lored_bin();
+    assert!(lored.exists(), "lored binary missing");
+
+    let target = TransportTarget::LocalCommand {
+        program: lored.to_string_lossy().into_owned(),
+        args: vec![
+            "--db".into(),
+            db_path.to_string_lossy().into_owned(),
+            "--user".into(),
+            "alice".into(),
+        ],
+    };
+
+    // Verbose disabled: no VerboseLog events emitted.
+    let quiet_worker = TuiWorker::spawn_with_verbose(target.clone(), false, None);
+    let timeout = Duration::from_secs(5);
+    match quiet_worker.recv_timeout(timeout).expect("Connected") {
+        WorkerEvent::Connected { .. } => {}
+        other => panic!("expected Connected directly, got {other:?}"),
+    }
+    quiet_worker.shutdown();
+
+    // Verbose enabled: emits spawning, hello, hello_ok, connected, and staleness timing.
+    let verbose_worker = TuiWorker::spawn_with_verbose(target, true, None);
+    let mut seen_logs = Vec::new();
+    let mut connected = false;
+    while !connected {
+        match verbose_worker.recv_timeout(timeout).expect("event") {
+            WorkerEvent::VerboseLog(entry) => seen_logs.push(entry),
+            WorkerEvent::Connected { .. } => connected = true,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert!(
+        seen_logs
+            .iter()
+            .any(|e| e.message.contains("transport: spawning")),
+        "logs={seen_logs:?}"
+    );
+    assert!(
+        seen_logs
+            .iter()
+            .any(|e| e.message.contains(r#""type":"hello""#)),
+        "logs={seen_logs:?}"
+    );
+    assert!(
+        seen_logs
+            .iter()
+            .any(|e| e.message.contains(r#""type":"hello_ok""#)),
+        "logs={seen_logs:?}"
+    );
+
+    verbose_worker.send(WorkerRequest::CheckStaleness {
+        seq: 1,
+        item_id: 42,
+        target: LoadTarget::ThreadView,
+        repo_root: dir.path().to_path_buf(),
+        code_refs: vec![],
+    });
+    let mut saw_staleness_log = false;
+    loop {
+        match verbose_worker.recv_timeout(timeout).expect("event") {
+            WorkerEvent::VerboseLog(entry) => {
+                if entry.message.contains("staleness: item #42") {
+                    saw_staleness_log = true;
+                }
+            }
+            WorkerEvent::StalenessChecked { .. } => break,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert!(saw_staleness_log);
+    verbose_worker.shutdown();
+}
+
+#[test]
+fn worker_wakes_callback_and_coalesces_superseded_preview_fetches() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new().expect("tempdir");
+    // Mock NDJSON server that sleeps briefly on `list_items` so the queued preview fetches
+    // build up in the worker backlog, then records every `get_item` id it actually receives.
+    let seen_file = dir.path().join("seen_get_item.txt");
+    let script = dir.path().join("slow_mock_server.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               req_id=$(printf '%s' \"$line\" | sed -n 's/.*\"req_id\":\\([0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"type\":\"hello\"'*)\n\
+                   printf '{{\"req_id\":%s,\"type\":\"hello_ok\",\"server_version\":1,\"user\":\"alice\"}}\\n' \"$req_id\"\n\
+                   ;;\n\
+                 *'\"type\":\"list_items\"'*)\n\
+                   sleep 0.15\n\
+                   printf '{{\"req_id\":%s,\"type\":\"items\",\"items\":[]}}\\n' \"$req_id\"\n\
+                   ;;\n\
+                 *'\"type\":\"get_item\"'*)\n\
+                   item_id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n\
+                   printf '%s\\n' \"$item_id\" >> '{}'\n\
+                   printf '{{\"req_id\":%s,\"type\":\"item_detail\",\"detail\":{{\"item\":{{\"id\":%s,\"repo\":\"billing\",\"kind\":\"issue\",\"status\":\"open\",\"pinned\":false,\"title\":\"T\",\"body\":\"B\",\"author\":\"alice\",\"branch\":null,\"commit_sha\":null,\"created_at\":\"2026-12-25T10:00:00Z\",\"updated_at\":\"2026-12-25T10:00:00Z\"}},\"tags\":[],\"code_refs\":[],\"comments\":[],\"commit_links\":[]}}}}\\n' \"$req_id\" \"$item_id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            seen_file.display()
+        ),
+    )
+    .expect("write mock server");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_clone = Arc::clone(&wake_count);
+    let wake = Arc::new(move || {
+        wake_clone.fetch_add(1, Ordering::Relaxed);
+    });
+
+    let target = TransportTarget::LocalCommand {
+        program: script.to_string_lossy().into_owned(),
+        args: vec![],
+    };
+    let worker = TuiWorker::spawn_with_options(target, true, None, Some(wake));
+    let timeout = Duration::from_secs(5);
+
+    // Wait for Connected.
+    loop {
+        match worker.recv_timeout(timeout).expect("event") {
+            WorkerEvent::Connected { .. } => break,
+            WorkerEvent::VerboseLog(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(wake_count.load(Ordering::Relaxed) >= 1);
+
+    // Enqueue a slow non-preview ListItems, then 3 back-to-back PreviewPane GetItems, then another
+    // non-preview ListItems. While ListItems #1 blocks the worker, previews #1 and #2 must be
+    // coalesced away, leaving only preview #3 and both ListItems responses.
+    worker.send(WorkerRequest::ListItems {
+        seq: 1,
+        filter: ListItemsFilter::default(),
+    });
+    worker.send(WorkerRequest::GetItem {
+        seq: 2,
+        id: 101,
+        target: LoadTarget::PreviewPane,
+    });
+    worker.send(WorkerRequest::GetItem {
+        seq: 3,
+        id: 102,
+        target: LoadTarget::PreviewPane,
+    });
+    worker.send(WorkerRequest::GetItem {
+        seq: 4,
+        id: 103,
+        target: LoadTarget::PreviewPane,
+    });
+    worker.send(WorkerRequest::ListItems {
+        seq: 5,
+        filter: ListItemsFilter::default(),
+    });
+
+    let mut list_seqs = Vec::new();
+    let mut loaded_ids = Vec::new();
+    let mut skipped_logs = 0usize;
+    while list_seqs.len() < 2 {
+        match worker.recv_timeout(timeout).expect("event") {
+            WorkerEvent::ItemsLoaded { seq, .. } => list_seqs.push(seq),
+            WorkerEvent::ItemLoaded { detail, .. } => loaded_ids.push(detail.item.id),
+            WorkerEvent::VerboseLog(entry) => {
+                if entry.message.contains("skipped superseded preview fetch") {
+                    skipped_logs += 1;
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    assert_eq!(list_seqs, vec![1, 5]);
+    assert_eq!(loaded_ids, vec![103]);
+    assert_eq!(skipped_logs, 2);
+    let seen = std::fs::read_to_string(&seen_file).expect("read seen ids");
+    assert_eq!(seen.trim(), "103");
+    worker.shutdown();
 }

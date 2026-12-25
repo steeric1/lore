@@ -26,8 +26,10 @@ use lore_protocol::{
 
 use crate::config::TransportTarget;
 use crate::error::TransportError;
+use crate::verbose::{LogKind, VerboseSink, emit_log, format_command_display};
 
 const MAX_STDERR_BYTES: usize = 8192;
+const MAX_STDERR_LINE_BYTES: usize = 4096;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 /// Parameters for `SshClient::create_item`.
@@ -54,24 +56,53 @@ pub struct SshClient {
     server_version: u32,
     user: String,
     disconnected: bool,
+    verbose_sink: Option<VerboseSink>,
 }
 
 impl SshClient {
     /// Connects using a resolved `TransportTarget` (SSH or local command override).
     pub fn connect(target: &TransportTarget) -> Result<Self, TransportError> {
-        Self::connect_with_command(target.to_command())
+        Self::connect_with_sink(target, None)
+    }
+
+    /// Connects using a resolved `TransportTarget` and optional verbose diagnostic sink.
+    pub fn connect_with_sink(
+        target: &TransportTarget,
+        sink: Option<VerboseSink>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_with_command_and_sink(target.to_command(), sink)
     }
 
     /// Spawns an arbitrary `Command` speaking NDJSON over stdio and runs the `hello` handshake.
     ///
     /// Tests use this (or `LORE_LOCAL_CMD`) to talk to a local `lored` binary without invoking SSH.
-    pub fn connect_with_command(mut cmd: Command) -> Result<Self, TransportError> {
-        let mut child = cmd
+    pub fn connect_with_command(cmd: Command) -> Result<Self, TransportError> {
+        Self::connect_with_command_and_sink(cmd, None)
+    }
+
+    /// Spawns an arbitrary `Command` speaking NDJSON over stdio with an optional verbose sink.
+    pub fn connect_with_command_and_sink(
+        mut cmd: Command,
+        sink: Option<VerboseSink>,
+    ) -> Result<Self, TransportError> {
+        emit_log(sink.as_ref(), LogKind::Info, || {
+            format!("transport: spawning {}", format_command_display(&cmd))
+        });
+
+        let mut child = match cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(TransportError::Spawn)?;
+        {
+            Ok(child) => child,
+            Err(err) => {
+                emit_log(sink.as_ref(), LogKind::Error, || {
+                    format!("transport: spawn failed: {err}")
+                });
+                return Err(TransportError::Spawn(err));
+            }
+        };
 
         let stdin = child
             .stdin
@@ -88,8 +119,9 @@ impl SshClient {
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let stderr_sink = sink.clone();
         let stderr_thread = thread::spawn(move || {
-            drain_stderr(stderr, stderr_buf_clone);
+            drain_stderr(stderr, stderr_buf_clone, stderr_sink);
         });
 
         let mut client = Self {
@@ -102,6 +134,7 @@ impl SshClient {
             server_version: 0,
             user: String::new(),
             disconnected: false,
+            verbose_sink: sink,
         };
 
         let resp = match client.call(Request::Hello {
@@ -122,6 +155,12 @@ impl SshClient {
             } => {
                 client.server_version = server_version;
                 client.user = user;
+                emit_log(client.verbose_sink.as_ref(), LogKind::Info, || {
+                    format!(
+                        "transport: connected as {} (protocol v{server_version})",
+                        client.user
+                    )
+                });
                 Ok(client)
             }
             _ => Err(TransportError::UnexpectedResponse),
@@ -151,9 +190,16 @@ impl SshClient {
 
         let line = encode_ndjson_line(&RequestEnvelope::new(req_id, request))
             .map_err(TransportError::Encode)?;
+        emit_log(self.verbose_sink.as_ref(), LogKind::Request, || {
+            line.trim_end_matches(['\r', '\n']).to_string()
+        });
+        let started = Instant::now();
 
         let Some(stdin) = self.stdin.as_mut() else {
             self.disconnected = true;
+            emit_log(self.verbose_sink.as_ref(), LogKind::Error, || {
+                "transport: disconnected (stdin closed)".to_string()
+            });
             return Err(TransportError::Disconnected {
                 stderr: self.captured_stderr(),
             });
@@ -164,6 +210,9 @@ impl SshClient {
             .and_then(|()| stdin.flush())
         {
             self.disconnected = true;
+            emit_log(self.verbose_sink.as_ref(), LogKind::Error, || {
+                format!("transport: write failed: {err}")
+            });
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
@@ -177,21 +226,56 @@ impl SshClient {
         }
 
         let mut resp_line = String::new();
-        let bytes = self
-            .stdout
-            .read_line(&mut resp_line)
-            .map_err(TransportError::Io)?;
+        let bytes = match self.stdout.read_line(&mut resp_line) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                emit_log(self.verbose_sink.as_ref(), LogKind::Error, || {
+                    format!("transport: read failed: {err}")
+                });
+                return Err(TransportError::Io(err));
+            }
+        };
         if bytes == 0 {
             self.disconnected = true;
             self.wait_briefly_for_stderr();
+            let exit_status = self.child.try_wait().ok().flatten();
+            emit_log(
+                self.verbose_sink.as_ref(),
+                LogKind::Error,
+                || match exit_status {
+                    Some(status) => format!("transport: disconnected (EOF, exit {status})"),
+                    None => "transport: disconnected (EOF)".to_string(),
+                },
+            );
             return Err(TransportError::Disconnected {
                 stderr: self.captured_stderr(),
             });
         }
 
-        let env: ResponseEnvelope =
-            decode_ndjson_line(&resp_line).map_err(TransportError::Decode)?;
+        let elapsed_ms = started.elapsed().as_millis();
+        emit_log(self.verbose_sink.as_ref(), LogKind::Response, || {
+            format!(
+                "({elapsed_ms}ms) {}",
+                resp_line.trim_end_matches(['\r', '\n'])
+            )
+        });
+
+        let env: ResponseEnvelope = match decode_ndjson_line(&resp_line) {
+            Ok(env) => env,
+            Err(err) => {
+                emit_log(self.verbose_sink.as_ref(), LogKind::Error, || {
+                    format!("transport: decode failed: {err}")
+                });
+                return Err(TransportError::Decode(err));
+            }
+        };
         if env.req_id != req_id {
+            emit_log(self.verbose_sink.as_ref(), LogKind::Error, || {
+                format!(
+                    "transport: req_id mismatch (expected {req_id}, got {})",
+                    env.req_id
+                )
+            });
             return Err(TransportError::ReqIdMismatch {
                 expected: req_id,
                 got: env.req_id,
@@ -412,23 +496,48 @@ impl Drop for SshClient {
     }
 }
 
-fn drain_stderr<R: Read>(mut reader: R, buf: Arc<Mutex<String>>) {
+fn emit_stderr_line(sink: Option<&VerboseSink>, line_acc: &mut Vec<u8>) {
+    if line_acc.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(line_acc);
+    let trimmed = text.trim_end_matches('\r');
+    emit_log(sink, LogKind::Error, || format!("stderr: {trimmed}"));
+    line_acc.clear();
+}
+
+fn drain_stderr<R: Read>(mut reader: R, buf: Arc<Mutex<String>>, sink: Option<VerboseSink>) {
     let mut chunk = [0u8; 1024];
     let mut captured = Vec::new();
+    let mut line_acc = Vec::new();
 
     loop {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let data = &chunk[..n];
                 let remaining = MAX_STDERR_BYTES.saturating_sub(captured.len());
                 if remaining > 0 {
                     let take = n.min(remaining);
-                    captured.extend_from_slice(&chunk[..take]);
+                    captured.extend_from_slice(&data[..take]);
                     if let Ok(mut guard) = buf.lock() {
                         *guard = String::from_utf8_lossy(&captured).into_owned();
                     }
                 }
+                if sink.is_some() {
+                    for &byte in data {
+                        if byte == b'\n' {
+                            emit_stderr_line(sink.as_ref(), &mut line_acc);
+                        } else if line_acc.len() < MAX_STDERR_LINE_BYTES {
+                            line_acc.push(byte);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    if sink.is_some() {
+        emit_stderr_line(sink.as_ref(), &mut line_acc);
     }
 }

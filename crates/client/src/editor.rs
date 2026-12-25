@@ -77,19 +77,52 @@ pub struct ParsedEditItem {
     pub body: String,
 }
 
-/// Resolves the editor command words using `$VISUAL`, then `$EDITOR`, falling back to `vi`.
-pub fn resolve_editor() -> Result<Vec<String>, EditorError> {
-    let raw = std::env::var("VISUAL")
+/// Source that supplied the editor command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    VisualEnv,
+    EditorEnv,
+    DefaultVi,
+}
+
+impl EditorSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VisualEnv => "$VISUAL",
+            Self::EditorEnv => "$EDITOR",
+            Self::DefaultVi => "default vi",
+        }
+    }
+}
+
+/// Resolved editor command words along with the environment source used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEditor {
+    pub words: Vec<String>,
+    pub source: EditorSource,
+}
+
+impl ResolvedEditor {
+    pub fn display(&self) -> String {
+        self.words.join(" ")
+    }
+}
+
+/// Resolves the editor command and source using `$VISUAL`, then `$EDITOR`, falling back to `vi`.
+pub fn resolve_editor_with_source() -> Result<ResolvedEditor, EditorError> {
+    let candidate = std::env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .map(|spec| (spec, EditorSource::VisualEnv))
         .or_else(|| {
             std::env::var("EDITOR")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
+                .map(|spec| (spec, EditorSource::EditorEnv))
         });
 
-    match raw {
-        Some(spec) => {
+    match candidate {
+        Some((spec, source)) => {
             let words = split_command_words(&spec).map_err(|err| EditorError::InvalidCommand {
                 input: spec.clone(),
                 reason: match err {
@@ -98,13 +131,24 @@ pub fn resolve_editor() -> Result<Vec<String>, EditorError> {
                 },
             })?;
             if words.is_empty() {
-                Ok(vec!["vi".to_string()])
+                Ok(ResolvedEditor {
+                    words: vec!["vi".to_string()],
+                    source: EditorSource::DefaultVi,
+                })
             } else {
-                Ok(words)
+                Ok(ResolvedEditor { words, source })
             }
         }
-        None => Ok(vec!["vi".to_string()]),
+        None => Ok(ResolvedEditor {
+            words: vec!["vi".to_string()],
+            source: EditorSource::DefaultVi,
+        }),
     }
+}
+
+/// Resolves the editor command words using `$VISUAL`, then `$EDITOR`, falling back to `vi`.
+pub fn resolve_editor() -> Result<Vec<String>, EditorError> {
+    resolve_editor_with_source().map(|r| r.words)
 }
 
 /// Strips HTML comment blocks (`<!-- ... -->`, including multi-line) and trims outer blank lines.

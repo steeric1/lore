@@ -5,11 +5,12 @@
 //! `std::thread`, communicating with the UI render loop over `std::sync::mpsc` channels
 //! (no `tokio`, no blocking calls on the UI loop).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lore_protocol::{
     CodeRef, CodeRefInput, CommentDetail, ItemKind, ItemStatus, ItemSummary, ListItemsFilter,
@@ -20,6 +21,26 @@ use crate::config::TransportTarget;
 use crate::error::TransportError;
 use crate::refs::check_code_refs_staleness;
 use crate::transport::{CreateItemParams, SshClient};
+use crate::verbose::{LogKind, VerboseLogEntry, VerboseSink, emit_log};
+
+/// Callback invoked immediately after a background thread enqueues an event for the UI loop.
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+struct EventEmitter {
+    tx: Sender<WorkerEvent>,
+    wake: Option<WakeCallback>,
+}
+
+impl EventEmitter {
+    fn send(&self, event: WorkerEvent) {
+        if self.tx.send(event).is_ok()
+            && let Some(wake) = &self.wake
+        {
+            wake();
+        }
+    }
+}
 
 /// Destination for an item detail or staleness fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +165,7 @@ pub enum WorkerEvent {
         seq: u64,
         message: String,
     },
+    VerboseLog(VerboseLogEntry),
 }
 
 /// Handle to the dedicated background worker thread owning `Option<SshClient>`.
@@ -156,11 +178,32 @@ pub struct TuiWorker {
 impl TuiWorker {
     /// Spawns the background worker thread and immediately attempts to connect to `target`.
     pub fn spawn(target: TransportTarget) -> Self {
+        Self::spawn_with_verbose(target, false, None)
+    }
+
+    /// Spawns the background worker thread, optionally emitting timestamped verbose diagnostics
+    /// over the event channel and mirroring them to `mirror_sink`.
+    pub fn spawn_with_verbose(
+        target: TransportTarget,
+        verbose: bool,
+        mirror_sink: Option<VerboseSink>,
+    ) -> Self {
+        Self::spawn_with_options(target, verbose, mirror_sink, None)
+    }
+
+    /// Spawns the background worker thread with optional verbose logging and an immediate UI
+    /// wakeup callback invoked after every enqueued [`WorkerEvent`].
+    pub fn spawn_with_options(
+        target: TransportTarget,
+        verbose: bool,
+        mirror_sink: Option<VerboseSink>,
+        wake: Option<WakeCallback>,
+    ) -> Self {
         let (req_tx, req_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
 
         let handle = thread::spawn(move || {
-            worker_loop(target, req_rx, ev_tx);
+            worker_loop(target, req_rx, ev_tx, verbose, mirror_sink, wake);
         });
 
         Self {
@@ -215,17 +258,21 @@ fn is_disconnect_error(err: &TransportError) -> bool {
     )
 }
 
-fn connect_into(target: &TransportTarget, ev_tx: &Sender<WorkerEvent>) -> Option<SshClient> {
-    match SshClient::connect(target) {
+fn connect_into(
+    target: &TransportTarget,
+    emitter: &EventEmitter,
+    sink: Option<VerboseSink>,
+) -> Option<SshClient> {
+    match SshClient::connect_with_sink(target, sink) {
         Ok(client) => {
-            let _ = ev_tx.send(WorkerEvent::Connected {
+            emitter.send(WorkerEvent::Connected {
                 user: client.user().to_string(),
                 server_version: client.server_version(),
             });
             Some(client)
         }
         Err(err) => {
-            let _ = ev_tx.send(WorkerEvent::Disconnected {
+            emitter.send(WorkerEvent::Disconnected {
                 message: err.to_string(),
             });
             None
@@ -235,17 +282,17 @@ fn connect_into(target: &TransportTarget, ev_tx: &Sender<WorkerEvent>) -> Option
 
 fn emit_transport_error(
     client: &mut Option<SshClient>,
-    ev_tx: &Sender<WorkerEvent>,
+    emitter: &EventEmitter,
     seq: u64,
     err: TransportError,
 ) {
     if is_disconnect_error(&err) {
         *client = None;
-        let _ = ev_tx.send(WorkerEvent::Disconnected {
+        emitter.send(WorkerEvent::Disconnected {
             message: err.to_string(),
         });
     } else {
-        let _ = ev_tx.send(WorkerEvent::RequestError {
+        emitter.send(WorkerEvent::RequestError {
             seq,
             message: err.to_string(),
         });
@@ -256,16 +303,71 @@ fn worker_loop(
     target: TransportTarget,
     req_rx: Receiver<WorkerRequest>,
     ev_tx: Sender<WorkerEvent>,
+    verbose: bool,
+    mirror_sink: Option<VerboseSink>,
+    wake: Option<WakeCallback>,
 ) {
-    let mut client = connect_into(&target, &ev_tx);
+    let emitter = EventEmitter { tx: ev_tx, wake };
+    let sink: Option<VerboseSink> = verbose.then(|| {
+        let emitter = emitter.clone();
+        Arc::new(move |entry: VerboseLogEntry| {
+            if let Some(mirror) = &mirror_sink {
+                mirror(entry.clone());
+            }
+            emitter.send(WorkerEvent::VerboseLog(entry));
+        }) as VerboseSink
+    });
 
-    while let Ok(req) = req_rx.recv() {
+    let mut client = connect_into(&target, &emitter, sink.clone());
+    let mut backlog: VecDeque<WorkerRequest> = VecDeque::new();
+
+    loop {
+        let req = match backlog.pop_front() {
+            Some(req) => req,
+            None => match req_rx.recv() {
+                Ok(req) => req,
+                Err(_) => break,
+            },
+        };
+        while let Ok(more) = req_rx.try_recv() {
+            backlog.push_back(more);
+        }
+
+        if let WorkerRequest::GetItem {
+            seq,
+            id,
+            target: LoadTarget::PreviewPane,
+        } = &req
+            && backlog.iter().any(|queued| {
+                matches!(
+                    queued,
+                    WorkerRequest::GetItem {
+                        target: LoadTarget::PreviewPane,
+                        ..
+                    } | WorkerRequest::Reconnect
+                        | WorkerRequest::Shutdown
+                )
+            })
+        {
+            let skipped_id = *id;
+            let skipped_seq = *seq;
+            emit_log(sink.as_ref(), LogKind::Info, || {
+                format!(
+                    "worker: skipped superseded preview fetch #{skipped_id} (seq={skipped_seq})"
+                )
+            });
+            continue;
+        }
+
         match req {
             WorkerRequest::Shutdown => break,
             WorkerRequest::Reconnect => {
                 // Drop any stale session before establishing a new connection.
                 drop(client.take());
-                client = connect_into(&target, &ev_tx);
+                emit_log(sink.as_ref(), LogKind::Info, || {
+                    "transport: reconnecting".to_string()
+                });
+                client = connect_into(&target, &emitter, sink.clone());
             }
             WorkerRequest::CheckStaleness {
                 seq,
@@ -274,8 +376,17 @@ fn worker_loop(
                 repo_root,
                 code_refs,
             } => {
+                let ref_count = code_refs.len();
+                let started = Instant::now();
                 let badges = check_code_refs_staleness(&repo_root, &code_refs);
-                let _ = ev_tx.send(WorkerEvent::StalenessChecked {
+                let elapsed_ms = started.elapsed().as_millis();
+                emit_log(sink.as_ref(), LogKind::Info, || {
+                    format!(
+                        "staleness: item #{item_id} ({target:?}) checked {ref_count} refs in {elapsed_ms}ms ({} stale)",
+                        badges.len()
+                    )
+                });
+                emitter.send(WorkerEvent::StalenessChecked {
                     seq,
                     item_id,
                     target,
@@ -284,52 +395,52 @@ fn worker_loop(
             }
             WorkerRequest::ListItems { seq, filter } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.list_items(filter) {
                     Ok(items) => {
-                        let _ = ev_tx.send(WorkerEvent::ItemsLoaded { seq, items });
+                        emitter.send(WorkerEvent::ItemsLoaded { seq, items });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
             WorkerRequest::GetItem { seq, id, target } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.get_item(id) {
                     Ok(detail) => {
-                        let _ = ev_tx.send(WorkerEvent::ItemLoaded {
+                        emitter.send(WorkerEvent::ItemLoaded {
                             seq,
                             target,
                             detail,
                         });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
             WorkerRequest::CreateItem { seq, params } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.create_item(params) {
                     Ok(detail) => {
-                        let _ = ev_tx.send(WorkerEvent::ItemMutated {
+                        emitter.send(WorkerEvent::ItemMutated {
                             seq,
                             action: MutationKind::Created,
                             detail,
                         });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
             WorkerRequest::UpdateItem {
@@ -342,7 +453,7 @@ fn worker_loop(
                 tags,
             } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
@@ -350,7 +461,7 @@ fn worker_loop(
                 let updated = match sess.update_item(id, title, body, kind, code_refs) {
                     Ok(detail) => detail,
                     Err(err) => {
-                        emit_transport_error(&mut client, &ev_tx, seq, err);
+                        emit_transport_error(&mut client, &emitter, seq, err);
                         continue;
                     }
                 };
@@ -358,13 +469,13 @@ fn worker_loop(
                     Some(new_tags) => match sess.set_item_tags(id, new_tags) {
                         Ok(detail) => detail,
                         Err(err) => {
-                            emit_transport_error(&mut client, &ev_tx, seq, err);
+                            emit_transport_error(&mut client, &emitter, seq, err);
                             continue;
                         }
                     },
                     None => updated,
                 };
-                let _ = ev_tx.send(WorkerEvent::ItemMutated {
+                emitter.send(WorkerEvent::ItemMutated {
                     seq,
                     action: MutationKind::EditedItem,
                     detail: final_detail,
@@ -372,56 +483,56 @@ fn worker_loop(
             }
             WorkerRequest::SetItemStatus { seq, id, status } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.set_item_status(id, status) {
                     Ok(detail) => {
-                        let _ = ev_tx.send(WorkerEvent::ItemMutated {
+                        emitter.send(WorkerEvent::ItemMutated {
                             seq,
                             action: MutationKind::Status(status),
                             detail,
                         });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
             WorkerRequest::SetItemPinned { seq, id, pinned } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.set_item_pinned(id, pinned) {
                     Ok(detail) => {
-                        let _ = ev_tx.send(WorkerEvent::ItemMutated {
+                        emitter.send(WorkerEvent::ItemMutated {
                             seq,
                             action: MutationKind::Pinned(pinned),
                             detail,
                         });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
             WorkerRequest::SetItemTags { seq, id, tags } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.set_item_tags(id, tags) {
                     Ok(detail) => {
-                        let _ = ev_tx.send(WorkerEvent::ItemMutated {
+                        emitter.send(WorkerEvent::ItemMutated {
                             seq,
                             action: MutationKind::Tags,
                             detail,
                         });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
             WorkerRequest::AddComment {
@@ -431,21 +542,21 @@ fn worker_loop(
                 code_refs,
             } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.add_comment(item_id, body, code_refs) {
                     Ok(comment) => {
-                        let _ = ev_tx.send(WorkerEvent::CommentMutated {
+                        emitter.send(WorkerEvent::CommentMutated {
                             seq,
                             item_id,
                             action: MutationKind::AddedComment,
                             comment,
                         });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
             WorkerRequest::UpdateComment {
@@ -456,21 +567,21 @@ fn worker_loop(
                 code_refs,
             } => {
                 let Some(sess) = client.as_mut() else {
-                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                    emitter.send(WorkerEvent::Disconnected {
                         message: "not connected".to_string(),
                     });
                     continue;
                 };
                 match sess.update_comment(id, body, code_refs) {
                     Ok(comment) => {
-                        let _ = ev_tx.send(WorkerEvent::CommentMutated {
+                        emitter.send(WorkerEvent::CommentMutated {
                             seq,
                             item_id,
                             action: MutationKind::EditedComment,
                             comment,
                         });
                     }
-                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                    Err(err) => emit_transport_error(&mut client, &emitter, seq, err),
                 }
             }
         }
