@@ -1,0 +1,383 @@
+//! Inline `@ref` extraction and local Git snippet snapshotting.
+//!
+//! # Resolution Order
+//! 1. Standalone `@ref <spec>` lines are extracted from Markdown (skipping fenced code blocks).
+//! 2. If the user is inside the matching local Git repo (`git_ctx.repo_name == target_repo`),
+//!    resolve via `git show <commit>:<path>` and slice with `lore_protocol::slice_code_ref_lines`
+//!    (emitting a non-fatal warning if the file has uncommitted changes when resolving `HEAD`).
+//! 3. If outside the target repo, or if an explicit `<commit>` is missing locally, emit
+//!    `CodeRefInput::Unresolved` so `lored` can attempt fallback resolution from `--repos-dir`.
+
+use std::process::Command;
+
+use lore_protocol::{CodeRefInput, parse_ref_spec, slice_code_ref_lines, validate_code_ref_input};
+
+use crate::error::RefError;
+use crate::git::GitContext;
+
+/// Output of resolving all `@ref` directives in a body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefResolutionOutput {
+    pub code_refs: Vec<CodeRefInput>,
+    pub warnings: Vec<String>,
+}
+
+fn parse_fence_marker(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+/// Extracts unique standalone `@ref <spec>` directive strings from Markdown,
+/// skipping lines inside fenced code blocks (```` ``` ```` and `~~~`).
+pub fn extract_inline_ref_specs(body: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some((fence_char, fence_len)) = active_fence {
+            if let Some((ch, len)) = parse_fence_marker(trimmed)
+                && ch == fence_char
+                && len >= fence_len
+                && trimmed[len..].trim().is_empty()
+            {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(fence) = parse_fence_marker(trimmed) {
+            active_fence = Some(fence);
+            continue;
+        }
+
+        let rest = trimmed
+            .strip_prefix("@ref ")
+            .or_else(|| trimmed.strip_prefix("@ref\t"));
+        if let Some(raw_spec) = rest {
+            let spec = raw_spec.trim();
+            if !spec.is_empty() && !specs.iter().any(|s| s == spec) {
+                specs.push(spec.to_string());
+            }
+        }
+    }
+
+    specs
+}
+
+/// Validates CLI `--ref` specs up front and appends any not already present inline to `body`.
+pub fn append_cli_refs(body: &str, cli_refs: &[String]) -> Result<String, RefError> {
+    let mut existing = extract_inline_ref_specs(body);
+    let mut to_append = Vec::new();
+
+    for raw in cli_refs {
+        let parsed = parse_ref_spec(raw)?;
+        if !existing.iter().any(|s| s == &parsed.ref_key) {
+            existing.push(parsed.ref_key.clone());
+            to_append.push(format!("@ref {}", parsed.ref_key));
+        }
+    }
+
+    if to_append.is_empty() {
+        return Ok(body.to_string());
+    }
+
+    let trimmed_end = body.trim_end_matches(['\r', '\n']);
+    if trimmed_end.is_empty() {
+        Ok(to_append.join("\n"))
+    } else {
+        Ok(format!("{trimmed_end}\n\n{}", to_append.join("\n")))
+    }
+}
+
+/// Extracts, validates, and resolves all `@ref` directives in `body` against `target_repo`.
+pub fn resolve_refs_for_body(
+    body: &str,
+    target_repo: &str,
+    git_ctx: Option<&GitContext>,
+) -> Result<RefResolutionOutput, RefError> {
+    let specs = extract_inline_ref_specs(body);
+    let mut code_refs = Vec::with_capacity(specs.len());
+    let mut warnings = Vec::new();
+
+    let matching_ctx = git_ctx.filter(|ctx| ctx.repo_name == target_repo);
+
+    for raw_spec in specs {
+        let parsed = parse_ref_spec(&raw_spec)?;
+
+        let Some(ctx) = matching_ctx else {
+            let input = CodeRefInput::Unresolved {
+                ref_key: parsed.ref_key,
+                commit_spec: parsed.commit_spec,
+                path: parsed.path,
+                range: parsed.range,
+            };
+            validate_code_ref_input(&input)?;
+            code_refs.push(input);
+            continue;
+        };
+
+        let commit_label = parsed.commit_spec.as_deref().unwrap_or("HEAD");
+        let rev_arg = format!("{commit_label}^{{commit}}");
+        let rev_output = Command::new("git")
+            .arg("-C")
+            .arg(&ctx.repo_root)
+            .args(["rev-parse", "--verify", &rev_arg])
+            .output()
+            .map_err(|err| RefError::Git {
+                ref_key: parsed.ref_key.clone(),
+                detail: format!("failed to invoke git: {err}"),
+            })?;
+
+        if !rev_output.status.success() {
+            if parsed.commit_spec.is_some() {
+                // Explicit commit not available locally: defer to lored bare-repo fallback.
+                let input = CodeRefInput::Unresolved {
+                    ref_key: parsed.ref_key,
+                    commit_spec: parsed.commit_spec,
+                    path: parsed.path,
+                    range: parsed.range,
+                };
+                validate_code_ref_input(&input)?;
+                code_refs.push(input);
+                continue;
+            }
+            return Err(RefError::NoLocalHead {
+                ref_key: parsed.ref_key,
+            });
+        }
+
+        let commit_sha = String::from_utf8(rev_output.stdout)
+            .map_err(|_| RefError::Git {
+                ref_key: parsed.ref_key.clone(),
+                detail: "git returned non-UTF-8 commit SHA".to_string(),
+            })?
+            .trim()
+            .to_string();
+
+        if commit_sha.is_empty() {
+            return Err(RefError::Git {
+                ref_key: parsed.ref_key,
+                detail: "empty commit SHA resolved".to_string(),
+            });
+        }
+
+        // Warn (non-fatal) when resolving from HEAD if the target file has uncommitted edits.
+        if parsed.commit_spec.is_none()
+            && let Ok(status_out) = Command::new("git")
+                .arg("-C")
+                .arg(&ctx.repo_root)
+                .args(["status", "--porcelain", "--", &parsed.path])
+                .output()
+            && status_out.status.success()
+            && !status_out.stdout.is_empty()
+        {
+            let short = &commit_sha[..commit_sha.len().min(12)];
+            warnings.push(format!(
+                "warning: '{}' has uncommitted local changes; @ref '{}' resolved from HEAD ({short})",
+                parsed.path, parsed.ref_key
+            ));
+        }
+
+        let show_spec = format!("{commit_sha}:{}", parsed.path);
+        let show_output = Command::new("git")
+            .arg("-C")
+            .arg(&ctx.repo_root)
+            .args(["show", &show_spec])
+            .output()
+            .map_err(|err| RefError::Git {
+                ref_key: parsed.ref_key.clone(),
+                detail: format!("failed to invoke git show: {err}"),
+            })?;
+
+        if !show_output.status.success() {
+            return Err(RefError::FileNotFound {
+                ref_key: parsed.ref_key,
+                path: parsed.path,
+                commit: commit_label.to_string(),
+            });
+        }
+
+        let file_text = String::from_utf8(show_output.stdout).map_err(|_| RefError::NonUtf8 {
+            ref_key: parsed.ref_key.clone(),
+            path: parsed.path.clone(),
+        })?;
+
+        let sliced = slice_code_ref_lines(&file_text, &parsed.path, parsed.range)?;
+        let input = CodeRefInput::Resolved {
+            ref_key: parsed.ref_key,
+            commit_sha,
+            path: parsed.path,
+            start_line: sliced.start_line,
+            end_line: sliced.end_line,
+            highlight_line: sliced.highlight_line,
+            content: sliced.content,
+        };
+        validate_code_ref_input(&input)?;
+        code_refs.push(input);
+    }
+
+    Ok(RefResolutionOutput {
+        code_refs,
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use lore_protocol::{ProtocolError, RefRange};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::git::detect_git_context;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn extract_inline_refs_skips_fences_and_dedups() {
+        let body = "\
+Check this out:
+@ref src/a.rs:10
+```markdown
+@ref src/inside_backticks.rs:1
+```
+~~~
+@ref src/inside_tildes.rs:2
+~~~
+  @ref\tsrc/b.rs:1-4
+@ref src/a.rs:10
+Inline mention `@ref src/not_standalone.rs:3` stays text.
+";
+        assert_eq!(
+            extract_inline_ref_specs(body),
+            vec!["src/a.rs:10", "src/b.rs:1-4"]
+        );
+    }
+
+    #[test]
+    fn append_cli_refs_validates_and_avoids_dups() {
+        let body = "Intro\n@ref src/a.rs:1-2";
+        let updated = append_cli_refs(
+            body,
+            &["src/a.rs:1-2".to_string(), "src/b.rs:5".to_string()],
+        )
+        .unwrap();
+        assert_eq!(updated, "Intro\n@ref src/a.rs:1-2\n\n@ref src/b.rs:5");
+
+        let from_empty = append_cli_refs("", &["src/b.rs:5".to_string()]).unwrap();
+        assert_eq!(from_empty, "@ref src/b.rs:5");
+
+        assert!(matches!(
+            append_cli_refs("", &["src/a.rs:1-61".to_string()]),
+            Err(RefError::Protocol(ProtocolError::RefTooLarge { .. }))
+        ));
+    }
+
+    #[test]
+    fn resolve_refs_local_dirty_warning_and_fallbacks() {
+        let parent = TempDir::new().unwrap();
+        let repo_dir = parent.path().join("billing");
+        std::fs::create_dir(&repo_dir).unwrap();
+        git(&repo_dir, &["init"]);
+
+        // Unborn repo fails for default HEAD ref.
+        let unborn_ctx = detect_git_context(&repo_dir).unwrap();
+        assert!(matches!(
+            resolve_refs_for_body("@ref src/lib.rs:1", "billing", Some(&unborn_ctx)),
+            Err(RefError::NoLocalHead { .. })
+        ));
+
+        let src_dir = repo_dir.join("src");
+        std::fs::create_dir(&src_dir).unwrap();
+        let content = (1..=10)
+            .map(|i| format!("line_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(src_dir.join("lib.rs"), &content).unwrap();
+        git(&repo_dir, &["add", "src/lib.rs"]);
+        git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let ctx = detect_git_context(&repo_dir).unwrap();
+
+        // Dirty file produces warning while still resolving from HEAD.
+        std::fs::write(src_dir.join("lib.rs"), "dirty modification\n").unwrap();
+        let out = resolve_refs_for_body(
+            "@ref src/lib.rs:5\n@ref deadbeef1234:src/lib.rs:2-3",
+            "billing",
+            Some(&ctx),
+        )
+        .unwrap();
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("uncommitted local changes"));
+        assert_eq!(out.code_refs.len(), 2);
+        match &out.code_refs[0] {
+            CodeRefInput::Resolved {
+                start_line,
+                end_line,
+                highlight_line,
+                content,
+                ..
+            } => {
+                assert_eq!((*start_line, *end_line, *highlight_line), (2, 8, Some(5)));
+                assert!(content.contains("line_5"));
+                assert!(!content.contains("dirty modification"));
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+        assert!(matches!(
+            &out.code_refs[1],
+            CodeRefInput::Unresolved {
+                commit_spec: Some(c),
+                range: RefRange::Range { start_line: 2, end_line: 3 },
+                ..
+            } if c == "deadbeef1234"
+        ));
+
+        // Cross-repo target emits Unresolved without warning.
+        let cross = resolve_refs_for_body("@ref src/lib.rs:5", "other-repo", Some(&ctx)).unwrap();
+        assert!(cross.warnings.is_empty());
+        assert!(matches!(
+            cross.code_refs[0],
+            CodeRefInput::Unresolved { .. }
+        ));
+
+        // No git context emits Unresolved.
+        let no_ctx = resolve_refs_for_body("@ref src/lib.rs:5", "billing", None).unwrap();
+        assert!(matches!(
+            no_ctx.code_refs[0],
+            CodeRefInput::Unresolved { .. }
+        ));
+    }
+}

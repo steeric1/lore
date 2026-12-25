@@ -1,17 +1,20 @@
+pub mod digest;
 pub mod error;
 pub mod types;
 pub mod validation;
 pub mod wire;
 
+pub use digest::{format_digest, parse_duration_secs};
 pub use error::ProtocolError;
 pub use types::{
-    CodeRef, CodeRefInput, Comment, CommentDetail, CommitAction, CommitLink, ErrorCode, Item,
-    ItemKind, ItemStatus, ItemSummary, ListItemsFilter, MAX_CODE_REF_LINES, MAX_REPO_NAME_LEN,
-    MAX_TAG_LEN, PROTOCOL_VERSION, ParsedRefSpec, RefRange, ThreadDetail,
+    CodeRef, CodeRefInput, Comment, CommentDetail, CommitAction, CommitLink, DigestEntry,
+    DigestFormat, DigestRepoGroup, DigestReport, ErrorCode, Item, ItemKind, ItemStatus,
+    ItemSummary, ListItemsFilter, MAX_CODE_REF_LINES, MAX_REPO_NAME_LEN, MAX_TAG_LEN,
+    PROTOCOL_VERSION, ParsedRefSpec, RefRange, ThreadDetail,
 };
 pub use validation::{
-    normalize_tag, normalize_tags, parse_ref_spec, validate_code_ref_input, validate_repo_name,
-    validate_repo_relative_path,
+    SlicedCodeRef, normalize_tag, normalize_tags, parse_ref_spec, slice_code_ref_lines,
+    validate_code_ref_input, validate_repo_name, validate_repo_relative_path,
 };
 pub use wire::{
     Request, RequestEnvelope, Response, ResponseEnvelope, decode_ndjson_line, encode_ndjson_line,
@@ -194,6 +197,13 @@ mod tests {
                 },
             ),
             ("delete_comment", Request::DeleteComment { id: 9 }),
+            (
+                "digest",
+                Request::Digest {
+                    since_secs: 86_400,
+                    repo: Some("billing".to_string()),
+                },
+            ),
         ];
 
         for (idx, (expected_type, payload)) in requests.into_iter().enumerate() {
@@ -273,6 +283,30 @@ mod tests {
                 },
             ),
             ("deleted", Response::Deleted { id: 42 }),
+            (
+                "digest",
+                Response::Digest {
+                    report: DigestReport {
+                        since: "2026-12-24T10:00:00.000000Z".to_string(),
+                        repos: vec![DigestRepoGroup {
+                            repo: "billing".to_string(),
+                            entries: vec![DigestEntry {
+                                id: 42,
+                                repo: "billing".to_string(),
+                                kind: ItemKind::Issue,
+                                status: ItemStatus::Open,
+                                title: "Retry loop".to_string(),
+                                author: "alice".to_string(),
+                                created_in_window: true,
+                                closed_in_window: false,
+                                new_comment_count: 2,
+                                new_commit_link_count: 1,
+                                updated_at: "2026-12-25T10:05:00.000000Z".to_string(),
+                            }],
+                        }],
+                    },
+                },
+            ),
             (
                 "error",
                 Response::Error {
@@ -559,6 +593,184 @@ mod tests {
                 range: RefRange::SingleLine { line: 1 },
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn digest_format_enum_and_duration_parsing() {
+        assert_eq!(DigestFormat::from_str("text").unwrap(), DigestFormat::Text);
+        assert_eq!(
+            DigestFormat::from_str("slack-mrkdwn").unwrap(),
+            DigestFormat::SlackMrkdwn
+        );
+        assert_eq!(DigestFormat::Text.as_str(), "text");
+        assert_eq!(DigestFormat::SlackMrkdwn.as_str(), "slack-mrkdwn");
+        assert!(DigestFormat::from_str("json").is_err());
+
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("7d").unwrap(), 604_800);
+        assert_eq!(parse_duration_secs("2w").unwrap(), 1_209_600);
+        assert_eq!(parse_duration_secs(" 1D12H ").unwrap(), 129_600);
+
+        for bad in [
+            "",
+            "   ",
+            "0h",
+            "0s0m",
+            "24",
+            "h",
+            "-5h",
+            "5x",
+            "9999999999999999999w",
+        ] {
+            assert!(
+                parse_duration_secs(bad).is_err(),
+                "expected invalid duration for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_digest_text_slack_and_empty() {
+        let empty = DigestReport {
+            since: "2026-12-24T10:00:00.000000Z".to_string(),
+            repos: vec![],
+        };
+        assert_eq!(format_digest(&empty, DigestFormat::Text), "");
+        assert_eq!(format_digest(&empty, DigestFormat::SlackMrkdwn), "");
+
+        let report = DigestReport {
+            since: "2026-12-24T10:00:00.000000Z".to_string(),
+            repos: vec![DigestRepoGroup {
+                repo: "billing&ops".to_string(),
+                entries: vec![
+                    DigestEntry {
+                        id: 1,
+                        repo: "billing&ops".to_string(),
+                        kind: ItemKind::Issue,
+                        status: ItemStatus::Closed,
+                        title: "Fix <a & b>".to_string(),
+                        author: "alice".to_string(),
+                        created_in_window: true,
+                        closed_in_window: true,
+                        new_comment_count: 1,
+                        new_commit_link_count: 1,
+                        updated_at: "2026-12-25T10:00:00.000000Z".to_string(),
+                    },
+                    DigestEntry {
+                        id: 2,
+                        repo: "billing&ops".to_string(),
+                        kind: ItemKind::Discussion,
+                        status: ItemStatus::Open,
+                        title: "Notes".to_string(),
+                        author: "bob".to_string(),
+                        created_in_window: false,
+                        closed_in_window: false,
+                        new_comment_count: 0,
+                        new_commit_link_count: 0,
+                        updated_at: "2026-12-25T09:00:00.000000Z".to_string(),
+                    },
+                ],
+            }],
+        };
+
+        let text = format_digest(&report, DigestFormat::Text);
+        assert!(text.contains("Lore digest (since 2026-12-24T10:00:00.000000Z)"));
+        assert!(text.contains("[billing&ops]"));
+        assert!(
+            text.contains("#1 [ISS] Fix <a & b> — opened & closed, +1 reply, +1 commit (alice)")
+        );
+        assert!(text.contains("#2 [DISC] Notes — updated (bob)"));
+
+        let slack = format_digest(&report, DigestFormat::SlackMrkdwn);
+        assert!(slack.contains("*Lore digest* (since 2026-12-24T10:00:00.000000Z)"));
+        assert!(slack.contains("*billing&amp;ops*"));
+        assert!(slack.contains(
+            "• `#1` [ISS] Fix &lt;a &amp; b&gt; — opened & closed, +1 reply, +1 commit (alice)"
+        ));
+    }
+
+    #[test]
+    fn slice_code_ref_lines_edge_cases() {
+        let crlf_text = (1..=10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+
+        let start = slice_code_ref_lines(&crlf_text, "a.rs", RefRange::SingleLine { line: 1 })
+            .expect("start clamp");
+        assert_eq!(start.start_line, 1);
+        assert_eq!(start.end_line, 4);
+        assert_eq!(start.highlight_line, Some(1));
+        assert_eq!(start.content, "line 1\nline 2\nline 3\nline 4");
+
+        let end = slice_code_ref_lines(&crlf_text, "a.rs", RefRange::SingleLine { line: 10 })
+            .expect("end clamp");
+        assert_eq!(end.start_line, 7);
+        assert_eq!(end.end_line, 10);
+        assert_eq!(end.highlight_line, Some(10));
+        assert_eq!(end.content, "line 7\nline 8\nline 9\nline 10");
+
+        let range = slice_code_ref_lines(
+            &crlf_text,
+            "a.rs",
+            RefRange::Range {
+                start_line: 3,
+                end_line: 5,
+            },
+        )
+        .expect("range");
+        assert_eq!(range.highlight_line, None);
+        assert_eq!(range.content, "line 3\nline 4\nline 5");
+
+        assert!(matches!(
+            slice_code_ref_lines("", "empty.rs", RefRange::SingleLine { line: 1 }),
+            Err(ProtocolError::CodeRefOutOfRange { .. })
+        ));
+        assert!(matches!(
+            slice_code_ref_lines(&crlf_text, "a.rs", RefRange::SingleLine { line: 11 }),
+            Err(ProtocolError::CodeRefOutOfRange { .. })
+        ));
+        assert!(matches!(
+            slice_code_ref_lines(
+                &crlf_text,
+                "a.rs",
+                RefRange::Range {
+                    start_line: 1,
+                    end_line: 11,
+                },
+            ),
+            Err(ProtocolError::CodeRefOutOfRange { .. })
+        ));
+
+        let big_file = (1..=65)
+            .map(|i| format!("L{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            slice_code_ref_lines(
+                &big_file,
+                "big.rs",
+                RefRange::Range {
+                    start_line: 1,
+                    end_line: 60,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            slice_code_ref_lines(
+                &big_file,
+                "big.rs",
+                RefRange::Range {
+                    start_line: 1,
+                    end_line: 61,
+                },
+            ),
+            Err(ProtocolError::RefTooLarge { count: 61, max: 60 })
         );
     }
 }

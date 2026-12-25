@@ -2,7 +2,8 @@ use std::path::Path;
 use std::process::Command;
 
 use lore_protocol::{
-    CodeRefInput, MAX_CODE_REF_LINES, RefRange, validate_code_ref_input, validate_repo_name,
+    CodeRefInput, ProtocolError, RefRange, slice_code_ref_lines, validate_code_ref_input,
+    validate_repo_name,
 };
 
 use crate::error::ServerError;
@@ -138,56 +139,21 @@ fn resolve_from_bare_repo(
         ServerError::RefResolutionFailed(format!("file '{path}' is not valid UTF-8"))
     })?;
 
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
-        return Err(ServerError::RefResolutionFailed(format!(
-            "file '{path}' is empty"
-        )));
-    }
-
-    let total = u32::try_from(lines.len()).map_err(|_| {
-        ServerError::RefResolutionFailed(format!("file '{path}' has too many lines"))
+    let sliced = slice_code_ref_lines(&text, path, range).map_err(|err| match err {
+        ProtocolError::RefTooLarge { .. } => ServerError::RefTooLarge(err.to_string()),
+        ProtocolError::CodeRefOutOfRange { .. } => {
+            ServerError::RefResolutionFailed(err.to_string())
+        }
+        other => ServerError::InvalidRequest(other.to_string()),
     })?;
-
-    let (start_line, end_line, highlight_line) = match range {
-        RefRange::SingleLine { line } => {
-            if line < 1 || line > total {
-                return Err(ServerError::RefResolutionFailed(format!(
-                    "line {line} is out of range for '{path}' (1..={total})"
-                )));
-            }
-            let start = line.saturating_sub(3).max(1);
-            let end = line.saturating_add(3).min(total);
-            (start, end, Some(line))
-        }
-        RefRange::Range {
-            start_line,
-            end_line,
-        } => {
-            if start_line < 1 || end_line < start_line || end_line > total {
-                return Err(ServerError::RefResolutionFailed(format!(
-                    "line range {start_line}-{end_line} is out of range for '{path}' (1..={total})"
-                )));
-            }
-            let count = (u64::from(end_line) - u64::from(start_line)) + 1;
-            if count > MAX_CODE_REF_LINES as u64 {
-                return Err(ServerError::RefTooLarge(format!(
-                    "code ref has {count} lines, exceeding maximum of {MAX_CODE_REF_LINES}"
-                )));
-            }
-            (start_line, end_line, None)
-        }
-    };
-
-    let content = lines[(start_line - 1) as usize..end_line as usize].join("\n");
 
     Ok(ResolvedCodeRef {
         ref_key: ref_key.to_string(),
         commit_sha,
         path: path.to_string(),
-        start_line,
-        end_line,
-        highlight_line,
-        content,
+        start_line: sliced.start_line,
+        end_line: sliced.end_line,
+        highlight_line: sliced.highlight_line,
+        content: sliced.content,
     })
 }

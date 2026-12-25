@@ -343,3 +343,80 @@ pub fn validate_code_ref_input(input: &CodeRefInput) -> Result<(), ProtocolError
         }
     }
 }
+
+/// Result of slicing a file's contents for an `@ref` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlicedCodeRef {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub highlight_line: Option<u32>,
+    pub content: String,
+}
+
+/// Slices a UTF-8 file's lines according to `range`, normalizing line endings to `\n`,
+/// expanding single-line refs by ±3 lines clamped to file bounds, and enforcing `MAX_CODE_REF_LINES`.
+///
+/// Shared by both `lore-client` (local `git show`) and `lore-server` (bare-repo fallback)
+/// so snapshotting behavior stays identical.
+pub fn slice_code_ref_lines(
+    file_text: &str,
+    path: &str,
+    range: RefRange,
+) -> Result<SlicedCodeRef, ProtocolError> {
+    let lines: Vec<&str> = file_text.lines().collect();
+    if lines.is_empty() {
+        return Err(ProtocolError::CodeRefOutOfRange {
+            path: path.to_string(),
+            detail: "file is empty".to_string(),
+        });
+    }
+
+    let total = u32::try_from(lines.len()).map_err(|_| ProtocolError::CodeRefOutOfRange {
+        path: path.to_string(),
+        detail: "file has too many lines".to_string(),
+    })?;
+
+    let (start_line, end_line, highlight_line) = match range {
+        RefRange::SingleLine { line } => {
+            if line < 1 || line > total {
+                return Err(ProtocolError::CodeRefOutOfRange {
+                    path: path.to_string(),
+                    detail: format!("line {line} is out of range (1..={total})"),
+                });
+            }
+            let start = line.saturating_sub(3).max(1);
+            let end = line.saturating_add(3).min(total);
+            (start, end, Some(line))
+        }
+        RefRange::Range {
+            start_line,
+            end_line,
+        } => {
+            if start_line < 1 || end_line < start_line || end_line > total {
+                return Err(ProtocolError::CodeRefOutOfRange {
+                    path: path.to_string(),
+                    detail: format!(
+                        "line range {start_line}-{end_line} is out of range (1..={total})"
+                    ),
+                });
+            }
+            let count = (u64::from(end_line) - u64::from(start_line)) + 1;
+            if count > MAX_CODE_REF_LINES as u64 {
+                return Err(ProtocolError::RefTooLarge {
+                    count: usize::try_from(count).unwrap_or(usize::MAX),
+                    max: MAX_CODE_REF_LINES,
+                });
+            }
+            (start_line, end_line, None)
+        }
+    };
+
+    let content = lines[(start_line - 1) as usize..end_line as usize].join("\n");
+
+    Ok(SlicedCodeRef {
+        start_line,
+        end_line,
+        highlight_line,
+        content,
+    })
+}

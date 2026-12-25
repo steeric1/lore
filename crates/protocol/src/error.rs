@@ -12,6 +12,12 @@ pub enum ProtocolError {
     #[error("invalid commit action '{0}'; expected 'refs' or 'fixes'")]
     InvalidCommitAction(String),
 
+    #[error("invalid digest format '{0}'; expected 'text' or 'slack-mrkdwn'")]
+    InvalidDigestFormat(String),
+
+    #[error("invalid duration '{input}': {reason}")]
+    InvalidDuration { input: String, reason: &'static str },
+
     #[error("invalid tag '{input}': {reason}")]
     InvalidTag { input: String, reason: &'static str },
 
@@ -29,4 +35,7 @@ pub enum ProtocolError {
 
     #[error("code ref has {count} lines, exceeding maximum of {max}")]
     RefTooLarge { count: usize, max: usize },
+
+    #[error("code ref out of range for '{path}': {detail}")]
+    CodeRefOutOfRange { path: String, detail: String },
 }

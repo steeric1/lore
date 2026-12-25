@@ -6,7 +6,7 @@ use lore_protocol::{
     decode_ndjson_line, encode_ndjson_line, validate_repo_name,
 };
 
-use crate::db::Store;
+use crate::db::{Store, compute_since_utc};
 use crate::error::ServerError;
 use crate::git_ref::resolve_code_refs;
 
@@ -242,5 +242,11 @@ fn handle_request(
         Request::DeleteComment { id } => Ok(Response::Deleted {
             id: store.delete_comment(user, id)?,
         }),
+        Request::Digest { since_secs, repo } => {
+            let since_utc = compute_since_utc(since_secs)?;
+            Ok(Response::Digest {
+                report: store.digest(&since_utc, repo.as_deref())?,
+            })
+        }
     }
 }

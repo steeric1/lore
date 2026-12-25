@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{SecondsFormat, TimeDelta, Utc};
 use lore_protocol::{
-    CodeRef, Comment, CommentDetail, CommitAction, CommitLink, Item, ItemKind, ItemStatus,
-    ItemSummary, ListItemsFilter, ThreadDetail, normalize_tag, normalize_tags, validate_repo_name,
+    CodeRef, Comment, CommentDetail, CommitAction, CommitLink, DigestEntry, DigestRepoGroup,
+    DigestReport, Item, ItemKind, ItemStatus, ItemSummary, ListItemsFilter, ThreadDetail,
+    normalize_tag, normalize_tags, validate_repo_name,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{
@@ -892,6 +893,90 @@ impl Store {
 
         Ok(CommentDetail { comment, code_refs })
     }
+
+    pub fn digest(&self, since_utc: &str, repo: Option<&str>) -> Result<DigestReport, ServerError> {
+        let mut sql = String::from(
+            "SELECT i.id, i.repo, i.kind, i.status, i.title, i.author, i.created_at, i.updated_at,
+                    (SELECT COUNT(*) FROM comments c WHERE c.item_id = i.id AND c.created_at >= ?1) AS new_comment_count,
+                    (SELECT COUNT(*) FROM commit_links cl WHERE cl.item_id = i.id AND cl.created_at >= ?1) AS new_commit_link_count
+             FROM items i
+             WHERE (i.created_at >= ?1
+                 OR i.updated_at >= ?1
+                 OR EXISTS (SELECT 1 FROM comments c WHERE c.item_id = i.id AND c.created_at >= ?1))",
+        );
+        let mut bind: Vec<SqlValue> = vec![SqlValue::Text(since_utc.to_string())];
+
+        if let Some(raw_repo) = repo {
+            let safe_repo = validate_repo_name(raw_repo)?;
+            sql.push_str(" AND i.repo = ?2");
+            bind.push(SqlValue::Text(safe_repo));
+        }
+
+        sql.push_str(" ORDER BY i.repo ASC, i.updated_at DESC, i.id DESC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            let kind_str: String = r.get(2)?;
+            let status_str: String = r.get(3)?;
+            let created_at: String = r.get(6)?;
+            let updated_at: String = r.get(7)?;
+            let new_comment_count: i64 = r.get(8)?;
+            let new_commit_link_count: i64 = r.get(9)?;
+            let status: ItemStatus = parse_enum(&status_str, "status")?;
+            let created_in_window = created_at.as_str() >= since_utc;
+            let closed_in_window = status == ItemStatus::Closed && updated_at.as_str() >= since_utc;
+
+            Ok(DigestEntry {
+                id: r.get(0)?,
+                repo: r.get(1)?,
+                kind: parse_enum(&kind_str, "kind")?,
+                status,
+                title: r.get(4)?,
+                author: r.get(5)?,
+                created_in_window,
+                closed_in_window,
+                new_comment_count: u32::try_from(new_comment_count).unwrap_or(u32::MAX),
+                new_commit_link_count: u32::try_from(new_commit_link_count).unwrap_or(u32::MAX),
+                updated_at,
+            })
+        })?;
+
+        let mut repos: Vec<DigestRepoGroup> = Vec::new();
+        for row in rows {
+            let entry = row?;
+            if let Some(last) = repos.last_mut()
+                && last.repo == entry.repo
+            {
+                last.entries.push(entry);
+            } else {
+                let repo_name = entry.repo.clone();
+                repos.push(DigestRepoGroup {
+                    repo: repo_name,
+                    entries: vec![entry],
+                });
+            }
+        }
+
+        Ok(DigestReport {
+            since: since_utc.to_string(),
+            repos,
+        })
+    }
+}
+
+/// Computes an ISO-8601 UTC cutoff timestamp `since_secs` seconds before now.
+pub fn compute_since_utc(since_secs: u64) -> Result<String, ServerError> {
+    if since_secs == 0 {
+        return Err(ServerError::InvalidRequest(
+            "digest duration must be greater than 0".to_string(),
+        ));
+    }
+    let secs = i64::try_from(since_secs)
+        .map_err(|_| ServerError::InvalidRequest("digest duration is too large".to_string()))?;
+    let delta = TimeDelta::try_seconds(secs).ok_or_else(|| {
+        ServerError::InvalidRequest("digest duration is out of range".to_string())
+    })?;
+    Ok((Utc::now() - delta).to_rfc3339_opts(SecondsFormat::Micros, true))
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -1089,5 +1174,138 @@ mod tests {
             build_fts_query("\"unclosed quote"),
             FtsQuery::Match("\"unclosed\"* \"quote\"*".to_string())
         );
+    }
+
+    #[test]
+    fn digest_window_grouping_counts_and_repo_filter() {
+        let (_dir, mut store) = open_temp_store();
+
+        let old_ts = "2020-01-01T00:00:00.000000Z";
+        let mid_ts = "2026-06-01T12:00:00.000000Z";
+        let new_ts = "2026-06-02T12:00:00.000000Z";
+
+        let item1 = store
+            .create_item(
+                "alice",
+                "alpha",
+                ItemKind::Issue,
+                "Old untouched",
+                "body",
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .unwrap()
+            .item
+            .id;
+        store
+            .conn
+            .execute(
+                "UPDATE items SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![old_ts, item1],
+            )
+            .unwrap();
+
+        let item2 = store
+            .create_item(
+                "bob",
+                "alpha",
+                ItemKind::Issue,
+                "Closed with reply and commit",
+                "body",
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .unwrap()
+            .item
+            .id;
+        store
+            .conn
+            .execute(
+                "UPDATE items SET created_at = ?1, updated_at = ?2, status = 'closed' WHERE id = ?3",
+                params![old_ts, new_ts, item2],
+            )
+            .unwrap();
+        let c_old = store
+            .add_comment("alice", item2, "old reply", &[])
+            .unwrap()
+            .comment
+            .id;
+        let c_new = store
+            .add_comment("carol", item2, "new reply", &[])
+            .unwrap()
+            .comment
+            .id;
+        store
+            .conn
+            .execute(
+                "UPDATE comments SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![old_ts, c_old],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE comments SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![new_ts, c_new],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO commit_links (item_id, repo, commit_sha, author, summary, action, created_at)
+                 VALUES (?1, 'alpha', 'abc123', 'dave', 'Fixes #2', 'fixes', ?2)",
+                params![item2, new_ts],
+            )
+            .unwrap();
+
+        let item3 = store
+            .create_item(
+                "alice",
+                "beta",
+                ItemKind::Discussion,
+                "Brand new discussion",
+                "body",
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .unwrap()
+            .item
+            .id;
+        store
+            .conn
+            .execute(
+                "UPDATE items SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![new_ts, item3],
+            )
+            .unwrap();
+
+        let report = store.digest(mid_ts, None).unwrap();
+        assert_eq!(report.repos.len(), 2);
+        assert_eq!(report.repos[0].repo, "alpha");
+        assert_eq!(report.repos[0].entries.len(), 1);
+        let e2 = &report.repos[0].entries[0];
+        assert_eq!(e2.id, item2);
+        assert!(!e2.created_in_window);
+        assert!(e2.closed_in_window);
+        assert_eq!(e2.new_comment_count, 1);
+        assert_eq!(e2.new_commit_link_count, 1);
+
+        assert_eq!(report.repos[1].repo, "beta");
+        assert_eq!(report.repos[1].entries.len(), 1);
+        assert!(report.repos[1].entries[0].created_in_window);
+        assert!(!report.repos[1].entries[0].closed_in_window);
+
+        let filtered = store.digest(mid_ts, Some("beta")).unwrap();
+        assert_eq!(filtered.repos.len(), 1);
+        assert_eq!(filtered.repos[0].repo, "beta");
+
+        let empty = store.digest("2027-01-01T00:00:00.000000Z", None).unwrap();
+        assert!(empty.repos.is_empty());
     }
 }

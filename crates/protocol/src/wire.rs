@@ -2,8 +2,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    CodeRefInput, CommentDetail, ErrorCode, ItemKind, ItemStatus, ItemSummary, ListItemsFilter,
-    ThreadDetail,
+    CodeRefInput, CommentDetail, DigestReport, ErrorCode, ItemKind, ItemStatus, ItemSummary,
+    ListItemsFilter, ThreadDetail,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +111,11 @@ pub enum Request {
     DeleteComment {
         id: i64,
     },
+    Digest {
+        since_secs: u64,
+        #[serde(default)]
+        repo: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,6 +127,7 @@ pub enum Response {
     ItemDetail { detail: ThreadDetail },
     CommentDetail { comment: CommentDetail },
     Deleted { id: i64 },
+    Digest { report: DigestReport },
     Error { code: ErrorCode, message: String },
 }
 

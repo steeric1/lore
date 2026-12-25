@@ -285,3 +285,64 @@ pub enum CodeRefInput {
         range: RefRange,
     },
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DigestFormat {
+    Text,
+    SlackMrkdwn,
+}
+
+impl DigestFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::SlackMrkdwn => "slack-mrkdwn",
+        }
+    }
+}
+
+impl fmt::Display for DigestFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DigestFormat {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "text" => Ok(Self::Text),
+            "slack-mrkdwn" => Ok(Self::SlackMrkdwn),
+            other => Err(ProtocolError::InvalidDigestFormat(other.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DigestEntry {
+    pub id: i64,
+    pub repo: String,
+    pub kind: ItemKind,
+    pub status: ItemStatus,
+    pub title: String,
+    pub author: String,
+    pub created_in_window: bool,
+    pub closed_in_window: bool,
+    pub new_comment_count: u32,
+    pub new_commit_link_count: u32,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DigestRepoGroup {
+    pub repo: String,
+    pub entries: Vec<DigestEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DigestReport {
+    pub since: String,
+    pub repos: Vec<DigestRepoGroup>,
+}

@@ -1,10 +1,11 @@
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use lore_server::db::Store;
+use lore_protocol::{DigestFormat, format_digest, parse_duration_secs};
+use lore_server::db::{Store, compute_since_utc};
 use lore_server::server::{ServerConfig, run_session};
 
 #[derive(Debug, Parser)]
@@ -30,19 +31,31 @@ struct Cli {
 enum Command {
     /// Run the NDJSON server loop over stdin/stdout (default).
     Serve,
+    /// Print an activity digest directly from the SQLite database.
+    Digest {
+        /// Activity lookback duration (e.g. 24h, 7d, 30m).
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// Optional repository filter.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Output format: text or slack-mrkdwn.
+        #[arg(long, default_value = "text")]
+        format: DigestFormat,
+    },
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let user = cli
-        .user
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty());
-    let Some(user) = user else {
-        bail!("user identity must be provided via --user or $USER");
-    };
-
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
+            let user = cli
+                .user
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
+            let Some(user) = user else {
+                bail!("user identity must be provided via --user or $USER");
+            };
+
             let mut store = Store::open(&cli.db)
                 .with_context(|| format!("failed to open database at '{}'", cli.db.display()))?;
             let config = ServerConfig {
@@ -53,6 +66,28 @@ fn run(cli: Cli) -> Result<()> {
             let stdout = BufWriter::new(std::io::stdout().lock());
             run_session(stdin, stdout, &mut store, &config)
                 .context("NDJSON server session failed")?;
+        }
+        Command::Digest {
+            since,
+            repo,
+            format,
+        } => {
+            let since_secs = parse_duration_secs(&since)
+                .with_context(|| format!("invalid --since value '{since}'"))?;
+            let since_utc = compute_since_utc(since_secs).context("invalid digest window")?;
+            let store = Store::open(&cli.db)
+                .with_context(|| format!("failed to open database at '{}'", cli.db.display()))?;
+            let report = store
+                .digest(&since_utc, repo.as_deref())
+                .context("failed to query digest")?;
+            let formatted = format_digest(&report, format);
+            if !formatted.is_empty() {
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(formatted.as_bytes())
+                    .context("failed to write digest to stdout")?;
+                stdout.flush().context("failed to flush stdout")?;
+            }
         }
     }
 

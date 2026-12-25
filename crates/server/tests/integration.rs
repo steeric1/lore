@@ -946,3 +946,153 @@ fn fts5_search_indexing_updates_filters_and_special_chars() {
 
     assert!(proc.finish().success());
 }
+
+#[test]
+fn digest_over_ndjson_and_cli_subcommand() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+
+    // Empty database: CLI digest exits 0 with empty stdout and needs no --user/$USER.
+    let empty_out = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .args(["digest", "--db"])
+        .arg(&db_path)
+        .args(["--since", "24h", "--format", "slack-mrkdwn"])
+        .env_remove("USER")
+        .output()
+        .expect("run lored digest");
+    assert!(
+        empty_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+    assert!(
+        empty_out.stdout.is_empty(),
+        "expected empty stdout on idle digest"
+    );
+
+    // Populate items via NDJSON session.
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+
+    let id_billing = match proc
+        .call(Request::CreateItem {
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            title: "Retry <loop>".to_string(),
+            body: "body".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail.item.id,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+
+    assert!(matches!(
+        proc.call(Request::CreateItem {
+            repo: "core".to_string(),
+            kind: ItemKind::Discussion,
+            title: "RFC notes".to_string(),
+            body: "body".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![],
+        })
+        .payload,
+        Response::ItemDetail { .. }
+    ));
+
+    assert!(matches!(
+        proc.call(Request::AddComment {
+            item_id: id_billing,
+            body: "investigating".to_string(),
+            code_refs: vec![],
+        })
+        .payload,
+        Response::CommentDetail { .. }
+    ));
+
+    // Zero duration is rejected.
+    assert!(matches!(
+        proc.call(Request::Digest {
+            since_secs: 0,
+            repo: None,
+        })
+        .payload,
+        Response::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+
+    // Full digest via NDJSON.
+    let report = match proc
+        .call(Request::Digest {
+            since_secs: 86_400,
+            repo: None,
+        })
+        .payload
+    {
+        Response::Digest { report } => report,
+        other => panic!("expected Digest, got {other:?}"),
+    };
+    assert_eq!(report.repos.len(), 2);
+    assert_eq!(report.repos[0].repo, "billing");
+    assert_eq!(report.repos[0].entries[0].new_comment_count, 1);
+    assert_eq!(report.repos[1].repo, "core");
+
+    // Repo-filtered digest via NDJSON.
+    let filtered = match proc
+        .call(Request::Digest {
+            since_secs: 86_400,
+            repo: Some("billing".to_string()),
+        })
+        .payload
+    {
+        Response::Digest { report } => report,
+        other => panic!("expected Digest, got {other:?}"),
+    };
+    assert_eq!(filtered.repos.len(), 1);
+    assert_eq!(filtered.repos[0].repo, "billing");
+
+    assert!(proc.finish().success());
+
+    // CLI text digest (no --user / $USER).
+    let text_out = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .args(["digest", "--db"])
+        .arg(&db_path)
+        .args(["--since", "24h", "--format", "text"])
+        .env_remove("USER")
+        .output()
+        .expect("run lored digest text");
+    assert!(text_out.status.success());
+    let text = String::from_utf8(text_out.stdout).expect("utf8");
+    assert!(text.contains("[billing]"));
+    assert!(text.contains("Retry <loop> — new, +1 reply (alice)"));
+    assert!(text.contains("[core]"));
+
+    // CLI slack-mrkdwn digest filtered to billing.
+    let slack_out = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .args(["digest", "--db"])
+        .arg(&db_path)
+        .args([
+            "--since",
+            "24h",
+            "--repo",
+            "billing",
+            "--format",
+            "slack-mrkdwn",
+        ])
+        .env_remove("USER")
+        .output()
+        .expect("run lored digest slack");
+    assert!(slack_out.status.success());
+    let slack = String::from_utf8(slack_out.stdout).expect("utf8");
+    assert!(slack.contains("*billing*"));
+    assert!(slack.contains("Retry &lt;loop&gt;"));
+    assert!(!slack.contains("*core*"));
+}

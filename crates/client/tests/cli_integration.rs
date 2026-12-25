@@ -1,0 +1,505 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use lore_client::error::TransportError;
+use lore_client::transport::{CreateItemParams, SshClient};
+use lore_protocol::{ItemKind, ItemStatus, ListItemsFilter};
+use tempfile::TempDir;
+
+fn lored_bin() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_lore"))
+        .parent()
+        .expect("lore parent dir")
+        .join(format!("lored{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn quote_shell_arg(s: &str) -> String {
+    let escaped = s.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+fn local_cmd_str(db_path: &Path, user: &str, repos_dir: Option<&Path>) -> String {
+    let lored = lored_bin();
+    assert!(
+        lored.exists(),
+        "lored binary not found at '{}' (run `cargo build --bin lored` first)",
+        lored.display()
+    );
+    let mut parts = vec![
+        quote_shell_arg(&lored.to_string_lossy()),
+        "--db".to_string(),
+        quote_shell_arg(&db_path.to_string_lossy()),
+        "--user".to_string(),
+        quote_shell_arg(user),
+    ];
+    if let Some(dir) = repos_dir {
+        parts.push("--repos-dir".to_string());
+        parts.push(quote_shell_arg(&dir.to_string_lossy()));
+    }
+    parts.join(" ")
+}
+
+fn run_lore(cwd: &Path, local_cmd: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(cwd)
+        .env("LORE_LOCAL_CMD", local_cmd)
+        .env_remove("LORE_HOST")
+        .args(args)
+        .output()
+        .expect("run lore")
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_local_repo_with_sample(parent: &Path, name: &str) -> (PathBuf, String) {
+    let repo_dir = parent.join(name);
+    std::fs::create_dir_all(repo_dir.join("src")).expect("create src");
+    run_git(&repo_dir, &["init"]);
+    let code = (1..=12)
+        .map(|i| format!("let line_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(repo_dir.join("src/lib.rs"), code).expect("write src/lib.rs");
+    run_git(&repo_dir, &["add", "src/lib.rs"]);
+    run_git(&repo_dir, &["commit", "-m", "initial commit"]);
+    let sha = run_git(&repo_dir, &["rev-parse", "--short=12", "HEAD"]);
+    (repo_dir, sha)
+}
+
+#[test]
+fn ssh_client_handshake_crud_digest_and_errors() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+
+    // Version mismatch error during handshake.
+    let mut mismatch_cmd = Command::new("sh");
+    mismatch_cmd.args([
+        "-c",
+        r#"read line; printf '{"req_id":1,"type":"error","code":"version_mismatch","message":"expected v99"}\n'"#,
+    ]);
+    match SshClient::connect_with_command(mismatch_cmd) {
+        Err(TransportError::VersionMismatch(msg)) => assert!(msg.contains("expected v99")),
+        Ok(_) => panic!("expected VersionMismatch error"),
+        Err(other) => panic!("expected VersionMismatch, got {other:?}"),
+    }
+
+    // Immediate EOF captures stderr diagnostics.
+    let mut eof_cmd = Command::new("sh");
+    eof_cmd.args(["-c", "echo 'boom from remote' >&2; exit 255"]);
+    match SshClient::connect_with_command(eof_cmd) {
+        Err(TransportError::Disconnected { stderr }) => {
+            assert!(stderr.contains("boom from remote"), "stderr={stderr:?}");
+        }
+        Ok(_) => panic!("expected Disconnected error"),
+        Err(other) => panic!("expected Disconnected, got {other:?}"),
+    }
+
+    // Full CRUD + digest round-trip against local lored.
+    let mut cmd = Command::new(lored_bin());
+    cmd.arg("--db").arg(&db_path).args(["--user", "alice"]);
+    let mut client = SshClient::connect_with_command(cmd).expect("connect lored");
+    assert_eq!(client.user(), "alice");
+    assert_eq!(client.server_version(), lore_protocol::PROTOCOL_VERSION);
+
+    let created = client
+        .create_item(CreateItemParams {
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            title: "Retry backoff".to_string(),
+            body: "details".to_string(),
+            branch: Some("main".to_string()),
+            commit_sha: Some("abcdef123456".to_string()),
+            tags: vec!["bug".to_string()],
+            code_refs: vec![],
+        })
+        .expect("create_item");
+    let id = created.item.id;
+
+    assert_eq!(client.list_repos().expect("list_repos"), vec!["billing"]);
+    assert_eq!(
+        client
+            .list_items(ListItemsFilter::default())
+            .expect("list_items")
+            .len(),
+        1
+    );
+
+    let pinned = client.set_item_pinned(id, true).expect("pin");
+    assert!(pinned.item.pinned);
+
+    let tagged = client
+        .set_item_tags(id, vec!["bug".to_string(), "ops".to_string()])
+        .expect("tags");
+    assert_eq!(tagged.tags, vec!["bug", "ops"]);
+
+    let comment = client
+        .add_comment(id, "looking into it".to_string(), vec![])
+        .expect("add_comment");
+    let edited_comment = client
+        .update_comment(comment.comment.id, "found root cause".to_string(), None)
+        .expect("update_comment");
+    assert_eq!(edited_comment.comment.body, "found root cause");
+
+    let updated = client
+        .update_item(id, Some("Retry backoff v2".to_string()), None, None, None)
+        .expect("update_item");
+    assert_eq!(updated.item.title, "Retry backoff v2");
+
+    let closed = client
+        .set_item_status(id, ItemStatus::Closed)
+        .expect("close");
+    assert_eq!(closed.item.status, ItemStatus::Closed);
+
+    let report = client.digest(86_400, None).expect("digest");
+    assert_eq!(report.repos.len(), 1);
+    assert_eq!(report.repos[0].entries[0].new_comment_count, 1);
+
+    let loaded = client.get_item(id).expect("get_item");
+    assert_eq!(loaded.comments.len(), 1);
+
+    assert_eq!(
+        client
+            .delete_comment(comment.comment.id)
+            .expect("del comment"),
+        comment.comment.id
+    );
+    assert_eq!(client.delete_item(id).expect("del item"), id);
+}
+
+#[test]
+fn cli_new_ls_show_digest_and_bare_repo_fallback() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let repos_dir = dir.path().join("bare-repos");
+    std::fs::create_dir(&repos_dir).expect("create repos dir");
+
+    // Set up local repo `billing` and push to bare repo for fallback resolution.
+    let (billing_dir, billing_sha) = init_local_repo_with_sample(dir.path(), "billing");
+    let billing_bare = repos_dir.join("billing.git");
+    run_git(
+        billing_bare.parent().unwrap(),
+        &["init", "--bare", "billing.git"],
+    );
+    run_git(
+        &billing_dir,
+        &["remote", "add", "origin", &billing_bare.to_string_lossy()],
+    );
+    run_git(&billing_dir, &["push", "origin", "main"]);
+
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir(&outside_dir).expect("create outside");
+
+    let local_cmd = local_cmd_str(&db_path, "alice", Some(&repos_dir));
+
+    // Bare `lore` exits non-zero with Slice 3 message.
+    let bare_out = run_lore(&outside_dir, &local_cmd, &[]);
+    assert!(!bare_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bare_out.stderr).contains("Slice 3"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+
+    // Idle digest exits 0 with empty stdout.
+    let idle = run_lore(&outside_dir, &local_cmd, &["digest", "--since", "24h"]);
+    assert!(idle.status.success());
+    assert!(idle.stdout.is_empty());
+
+    // Modify local file (dirty) before creating issue with --ref.
+    std::fs::write(billing_dir.join("src/lib.rs"), "dirty working tree\n").expect("dirty file");
+
+    let new_out = run_lore(
+        &billing_dir,
+        &local_cmd,
+        &[
+            "new",
+            "-t",
+            "bug",
+            "-t",
+            "Backend",
+            "--ref",
+            "src/lib.rs:5",
+            "Retry drops backoff",
+        ],
+    );
+    assert!(
+        new_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let new_stderr = String::from_utf8_lossy(&new_out.stderr);
+    assert!(
+        new_stderr.contains("uncommitted local changes"),
+        "expected dirty-file warning, got: {new_stderr}"
+    );
+    assert!(String::from_utf8_lossy(&new_out.stdout).contains("Created issue #1 in billing"));
+
+    // Create discussion in `billing` from outside repo using server bare-repo fallback @ref.
+    let fallback_out = run_lore(
+        &outside_dir,
+        &local_cmd,
+        &[
+            "new",
+            "-d",
+            "--repo",
+            "billing",
+            "-t",
+            "rfc",
+            "--ref",
+            "src/lib.rs:2-4",
+            "Design notes",
+        ],
+    );
+    assert!(
+        fallback_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fallback_out.stderr)
+    );
+
+    // Create issue in another repo `core`.
+    let core_out = run_lore(
+        &outside_dir,
+        &local_cmd,
+        &["new", "--repo", "core", "-t", "ops", "Core alert"],
+    );
+    assert!(
+        core_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&core_out.stderr)
+    );
+
+    // Close item #2 directly via SshClient to test --closed and --all-status.
+    let mut client = SshClient::connect_with_command({
+        let mut c = Command::new(lored_bin());
+        c.arg("--db").arg(&db_path).args(["--user", "alice"]);
+        c
+    })
+    .expect("connect");
+    client
+        .set_item_status(2, ItemStatus::Closed)
+        .expect("close #2");
+    drop(client);
+
+    // `lore ls` inside billing shows only open billing items (#1).
+    let ls_local = run_lore(&billing_dir, &local_cmd, &["ls"]);
+    assert!(ls_local.status.success());
+    let ls_local_text = String::from_utf8_lossy(&ls_local.stdout);
+    assert!(ls_local_text.contains("#1"));
+    assert!(!ls_local_text.contains("#2"));
+    assert!(!ls_local_text.contains("#3"));
+
+    // `--closed` shows #2.
+    let ls_closed = run_lore(&billing_dir, &local_cmd, &["ls", "--closed"]);
+    let ls_closed_text = String::from_utf8_lossy(&ls_closed.stdout);
+    assert!(ls_closed_text.contains("#2"));
+    assert!(!ls_closed_text.contains("#1"));
+
+    // `--all-repos --all-status` shows #1, #2, #3 and REPO column.
+    let ls_all = run_lore(
+        &outside_dir,
+        &local_cmd,
+        &["ls", "--all-repos", "--all-status"],
+    );
+    let ls_all_text = String::from_utf8_lossy(&ls_all.stdout);
+    assert!(ls_all_text.contains("REPO"));
+    assert!(ls_all_text.contains("#1"));
+    assert!(ls_all_text.contains("#2"));
+    assert!(ls_all_text.contains("#3"));
+
+    // `--repo`, `--kind`, `--tag`, `--search`.
+    let ls_repo = run_lore(&outside_dir, &local_cmd, &["ls", "--repo", "core"]);
+    let ls_repo_text = String::from_utf8_lossy(&ls_repo.stdout);
+    assert!(ls_repo_text.contains("#3"));
+    assert!(!ls_repo_text.contains("#1"));
+
+    let ls_kind = run_lore(
+        &billing_dir,
+        &local_cmd,
+        &["ls", "--all-status", "--kind", "discussion"],
+    );
+    let ls_kind_text = String::from_utf8_lossy(&ls_kind.stdout);
+    assert!(ls_kind_text.contains("#2"));
+    assert!(!ls_kind_text.contains("#1"));
+
+    let ls_tag = run_lore(
+        &outside_dir,
+        &local_cmd,
+        &["ls", "--all-repos", "--tag", "backend"],
+    );
+    assert!(String::from_utf8_lossy(&ls_tag.stdout).contains("#1"));
+
+    let ls_search = run_lore(
+        &outside_dir,
+        &local_cmd,
+        &["ls", "--all-repos", "--search", "let line_5"],
+    );
+    assert!(String::from_utf8_lossy(&ls_search.stdout).contains("#1"));
+
+    // Delete local file completely and verify `lore 1` still renders immutable @ref snapshot.
+    std::fs::remove_file(billing_dir.join("src/lib.rs")).expect("remove local file");
+    let show1 = run_lore(&billing_dir, &local_cmd, &["1"]);
+    assert!(
+        show1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&show1.stderr)
+    );
+    let md1 = String::from_utf8_lossy(&show1.stdout);
+    assert!(md1.contains("# #1 Retry drops backoff"));
+    assert!(md1.contains(&format!("commit: `{billing_sha}`")));
+    assert!(md1.contains("5 > let line_5 = 5;"));
+    assert!(md1.contains("```rust"));
+
+    // Verify bare-repo fallback snapshot on #2.
+    let show2 = run_lore(&outside_dir, &local_cmd, &["#2"]);
+    assert!(show2.status.success());
+    let md2 = String::from_utf8_lossy(&show2.stdout);
+    assert!(md2.contains("2 | let line_2 = 2;"));
+    assert!(md2.contains("4 | let line_4 = 4;"));
+
+    // Digest text and slack-mrkdwn.
+    let digest_text = run_lore(&outside_dir, &local_cmd, &["digest", "--since", "24h"]);
+    assert!(digest_text.status.success());
+    let dt = String::from_utf8_lossy(&digest_text.stdout);
+    assert!(dt.contains("[billing]"));
+    assert!(dt.contains("[core]"));
+
+    let digest_slack = run_lore(
+        &outside_dir,
+        &local_cmd,
+        &[
+            "digest",
+            "--since",
+            "24h",
+            "--repo",
+            "billing",
+            "--format",
+            "slack-mrkdwn",
+        ],
+    );
+    assert!(digest_slack.status.success());
+    let ds = String::from_utf8_lossy(&digest_slack.stdout);
+    assert!(ds.contains("*billing*"));
+    assert!(ds.contains("opened & closed"));
+    assert!(!ds.contains("*core*"));
+}
+
+#[test]
+fn cli_new_editor_cleans_on_success_and_preserves_on_failure() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let (repo_dir, _sha) = init_local_repo_with_sample(dir.path(), "billing");
+    let local_cmd = local_cmd_str(&db_path, "alice", None);
+
+    let capture_path = dir.path().join("last_draft_path");
+    let ok_editor = dir.path().join("ok_editor.sh");
+    std::fs::write(
+        &ok_editor,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > {}\nprintf '\\nEdited body line\\n' >> \"$1\"\n",
+            quote_shell_arg(&capture_path.to_string_lossy())
+        ),
+    )
+    .expect("write ok editor");
+    run_chmod_exec(&ok_editor);
+
+    // 1. Success path deletes the draft temp file.
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&repo_dir)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env("VISUAL", &ok_editor)
+        .args(["new", "-e", "--ref", "src/lib.rs:3", "Editor success"])
+        .output()
+        .expect("run lore new -e success");
+    assert!(
+        ok_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_draft = PathBuf::from(std::fs::read_to_string(&capture_path).expect("read draft path"));
+    assert!(!ok_draft.exists(), "draft should be deleted on success");
+
+    // 2. Bad @ref preserves draft and reports its path.
+    let bad_ref_editor = dir.path().join("bad_ref_editor.sh");
+    std::fs::write(
+        &bad_ref_editor,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > {}\nprintf '\\n@ref src/missing.rs:1\\nMy precious draft\\n' >> \"$1\"\n",
+            quote_shell_arg(&capture_path.to_string_lossy())
+        ),
+    )
+    .expect("write bad_ref editor");
+    run_chmod_exec(&bad_ref_editor);
+
+    let bad_ref_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&repo_dir)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env("VISUAL", &bad_ref_editor)
+        .args(["new", "-e", "Bad ref draft"])
+        .output()
+        .expect("run lore new -e bad ref");
+    assert!(!bad_ref_out.status.success());
+    let preserved_ref_draft =
+        PathBuf::from(std::fs::read_to_string(&capture_path).expect("read draft path"));
+    assert!(
+        preserved_ref_draft.exists(),
+        "draft must be preserved on @ref failure"
+    );
+    let preserved_text = std::fs::read_to_string(&preserved_ref_draft).unwrap();
+    assert!(preserved_text.contains("My precious draft"));
+    assert!(
+        String::from_utf8_lossy(&bad_ref_out.stderr)
+            .contains(&preserved_ref_draft.to_string_lossy().into_owned())
+    );
+    let _ = std::fs::remove_file(&preserved_ref_draft);
+
+    // 3. Failing server preserves draft and reports its path.
+    let fail_cmd_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&repo_dir)
+        .env("LORE_LOCAL_CMD", "sh -c 'exit 1'")
+        .env("VISUAL", &ok_editor)
+        .args(["new", "-e", "Server failure draft"])
+        .output()
+        .expect("run lore new -e failing server");
+    assert!(!fail_cmd_out.status.success());
+    let preserved_srv_draft =
+        PathBuf::from(std::fs::read_to_string(&capture_path).expect("read draft path"));
+    assert!(
+        preserved_srv_draft.exists(),
+        "draft must be preserved on server/transport failure"
+    );
+    assert!(
+        String::from_utf8_lossy(&fail_cmd_out.stderr)
+            .contains(&preserved_srv_draft.to_string_lossy().into_owned())
+    );
+    let _ = std::fs::remove_file(&preserved_srv_draft);
+}
+
+#[cfg(unix)]
+fn run_chmod_exec(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
