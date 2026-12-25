@@ -63,3 +63,12 @@ When reporting completion, summarize what changed, note any trade-offs or assump
 
 - Before using unfamiliar APIs in `ratatui`, `tui-markdown`, `syntect`, `clap`, or `rusqlite`, query the `rustdocs` MCP server for the exact version pinned in `Cargo.lock`.
 - If an MCP lookup is unavailable or unclear, inspect the exact installed crate source directly under `~/.cargo/registry/src/` (or check `Cargo.lock`) instead of guessing APIs.
+
+## 6. Git & Version Control
+
+- **Inspect first:** Run `git status` before making edits. Never overwrite, discard, or reset uncommitted user changes without explicit permission.
+- **No destructive or remote ops:** Never amend, rebase, squash, rewrite history, or push to a remote unless explicitly instructed.
+- **Safe staging:** Stage explicit file paths (never blind `git add -A` or `git add .`). Never commit secrets, local configs, build artifacts, or temporary files; extend `.gitignore` when needed.
+- **When to commit:** You may create focused local commits after completing a verified milestone, provided all rules above hold; leave incomplete or unverified work uncommitted and summarize all created commits at the end of the slice.
+- **Before committing:** All relevant Section 5 checks (`nextest`, `clippy`, `fmt`) must actually have been run and passed—never claim checks passed without running them. Review `git diff --staged` to ensure only related changes are included.
+- **Conventional Commits:** Use concise messages (`feat`, `fix`, `refactor`, `test`, `docs`, `build`, `chore`) with optional crate scope—e.g., `build: establish Cargo workspace`, `feat(protocol): add request and response envelopes`, `feat(server): implement SQLite schema`.
