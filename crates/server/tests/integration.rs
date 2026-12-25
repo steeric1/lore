@@ -1344,3 +1344,93 @@ fn ingest_hook_via_git_push_links_closes_and_is_idempotent() {
     assert!(bad_dir_out.stdout.is_empty());
     assert!(!bad_dir_out.stderr.is_empty());
 }
+
+#[test]
+fn item_timestamps_equal_on_create_and_bump_per_spec() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("lore.db");
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+
+    fn detail_of(resp: ResponseEnvelope) -> lore_protocol::ThreadDetail {
+        match resp.payload {
+            Response::ItemDetail { detail } => detail,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // 1. Creation: created_at == updated_at, in both the detail and the list summary.
+    let created = detail_of(proc.call(Request::CreateItem {
+        repo: "billing".to_string(),
+        kind: ItemKind::Issue,
+        title: "Timestamp item".to_string(),
+        body: "body".to_string(),
+        branch: None,
+        commit_sha: None,
+        tags: vec![],
+        code_refs: vec![],
+    }));
+    let id = created.item.id;
+    let created_at = created.item.created_at.clone();
+    assert_eq!(created_at, created.item.updated_at);
+    match proc
+        .call(Request::ListItems {
+            filter: ListItemsFilter::default(),
+        })
+        .payload
+    {
+        Response::Items { items } => {
+            let summary = items.iter().find(|i| i.id == id).expect("summary");
+            assert_eq!(summary.created_at, summary.updated_at);
+            assert_eq!(summary.created_at, created_at);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 2. Comment bumps updated_at; created_at is untouched.
+    std::thread::sleep(Duration::from_millis(2));
+    match proc
+        .call(Request::AddComment {
+            item_id: id,
+            body: "reply".to_string(),
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::CommentDetail { .. } => {}
+        other => panic!("unexpected {other:?}"),
+    }
+    let after_comment = detail_of(proc.call(Request::GetItem { id }));
+    assert_eq!(after_comment.item.created_at, created_at);
+    assert!(after_comment.item.updated_at > created_at);
+
+    // 3. Edit and status change each strictly advance updated_at.
+    std::thread::sleep(Duration::from_millis(2));
+    let after_edit = detail_of(proc.call(Request::UpdateItem {
+        id,
+        title: Some("Timestamp item (edited)".to_string()),
+        body: None,
+        kind: None,
+        code_refs: None,
+    }));
+    assert_eq!(after_edit.item.created_at, created_at);
+    assert!(after_edit.item.updated_at > after_comment.item.updated_at);
+
+    std::thread::sleep(Duration::from_millis(2));
+    let after_status = detail_of(proc.call(Request::SetItemStatus {
+        id,
+        status: ItemStatus::Closed,
+    }));
+    assert_eq!(after_status.item.created_at, created_at);
+    assert!(after_status.item.updated_at > after_edit.item.updated_at);
+
+    // 4. Tag edits do not bump updated_at (SPEC.md: edit, comment, status change, commit link).
+    std::thread::sleep(Duration::from_millis(2));
+    let after_tags = detail_of(proc.call(Request::SetItemTags {
+        id,
+        tags: vec!["later".to_string()],
+    }));
+    assert_eq!(after_tags.tags, vec!["later".to_string()]);
+    assert_eq!(after_tags.item.created_at, created_at);
+    assert_eq!(after_tags.item.updated_at, after_status.item.updated_at);
+}
