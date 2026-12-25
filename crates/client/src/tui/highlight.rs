@@ -5,7 +5,7 @@
 //! `CodeRef` (`content`, `path`, `commit_sha`, `start_line`, `end_line`, `highlight_line`).
 //! This module never invokes `git`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -462,6 +462,35 @@ pub struct RenderedThread {
     pub ref_spans: Vec<(u16, u16)>,
 }
 
+/// Returns all `CodeRef`s in the exact display order used by [`build_rendered_thread`],
+/// keeping `focused_ref`, `ref_spans`, staleness badges, and `o` jump-to-line synchronized.
+pub fn collect_ordered_code_refs(detail: &ThreadDetail) -> Vec<CodeRef> {
+    let mut ordered = Vec::new();
+    for seg in split_body_segments(&detail.item.body, &detail.code_refs) {
+        if let BodySegment::CodeRef(code_ref) = seg {
+            ordered.push(code_ref.clone());
+        }
+    }
+
+    let mut comments: Vec<&lore_protocol::CommentDetail> = detail.comments.iter().collect();
+    comments.sort_by(|a, b| {
+        a.comment
+            .created_at
+            .cmp(&b.comment.created_at)
+            .then(a.comment.id.cmp(&b.comment.id))
+    });
+    for c in comments {
+        for seg in split_body_segments(&c.comment.body, &c.code_refs) {
+            if let BodySegment::CodeRef(code_ref) = seg {
+                ordered.push(code_ref.clone());
+            }
+        }
+    }
+
+    ordered
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_body_with_refs(
     lines: &mut Vec<Line<'static>>,
     ref_spans: &mut Vec<(u16, u16)>,
@@ -469,6 +498,7 @@ fn push_body_with_refs(
     code_refs: &[CodeRef],
     width: usize,
     focused_ref: Option<usize>,
+    stale_badges: &HashMap<i64, String>,
     ref_cursor: &mut usize,
 ) {
     let segments = split_body_segments(body, code_refs);
@@ -489,8 +519,9 @@ fn push_body_with_refs(
                 let idx = *ref_cursor;
                 *ref_cursor += 1;
                 let focused = focused_ref == Some(idx);
+                let stale = stale_badges.get(&code_ref.id).map(String::as_str);
                 let start_row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-                let card = render_code_ref_card(code_ref, width, focused, None);
+                let card = render_code_ref_card(code_ref, width, focused, stale);
                 lines.extend(card);
                 let end_row = u16::try_from(lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
                 ref_spans.push((start_row, end_row));
@@ -504,6 +535,7 @@ pub fn build_rendered_thread(
     detail: &ThreadDetail,
     width: u16,
     focused_ref: Option<usize>,
+    stale_badges: &HashMap<i64, String>,
     now: DateTime<Utc>,
 ) -> RenderedThread {
     let w = usize::from(width.max(20));
@@ -518,6 +550,7 @@ pub fn build_rendered_thread(
         &detail.code_refs,
         w,
         focused_ref,
+        stale_badges,
         &mut ref_cursor,
     );
 
@@ -571,6 +604,7 @@ pub fn build_rendered_thread(
                         &c.code_refs,
                         w,
                         focused_ref,
+                        stale_badges,
                         &mut ref_cursor,
                     );
                 }
@@ -609,6 +643,7 @@ struct CacheKey {
     comment_count: usize,
     commit_link_count: usize,
     focused_ref: Option<usize>,
+    stale_rev: u64,
     width: u16,
 }
 
@@ -627,6 +662,8 @@ impl ThreadRenderCache {
         detail: &ThreadDetail,
         width: u16,
         focused_ref: Option<usize>,
+        stale_badges: &HashMap<i64, String>,
+        stale_rev: u64,
         now: DateTime<Utc>,
     ) -> &RenderedThread {
         let key = CacheKey {
@@ -635,10 +672,17 @@ impl ThreadRenderCache {
             comment_count: detail.comments.len(),
             commit_link_count: detail.commit_links.len(),
             focused_ref,
+            stale_rev,
             width,
         };
         if self.thread_key.as_ref() != Some(&key) || self.thread_val.is_none() {
-            self.thread_val = Some(build_rendered_thread(detail, width, focused_ref, now));
+            self.thread_val = Some(build_rendered_thread(
+                detail,
+                width,
+                focused_ref,
+                stale_badges,
+                now,
+            ));
             self.thread_key = Some(key);
         }
         self.thread_val.as_ref().expect("just populated")
@@ -648,6 +692,8 @@ impl ThreadRenderCache {
         &mut self,
         detail: &ThreadDetail,
         width: u16,
+        stale_badges: &HashMap<i64, String>,
+        stale_rev: u64,
         now: DateTime<Utc>,
     ) -> &RenderedThread {
         let key = CacheKey {
@@ -656,10 +702,17 @@ impl ThreadRenderCache {
             comment_count: detail.comments.len(),
             commit_link_count: detail.commit_links.len(),
             focused_ref: None,
+            stale_rev,
             width,
         };
         if self.preview_key.as_ref() != Some(&key) || self.preview_val.is_none() {
-            self.preview_val = Some(build_rendered_thread(detail, width, None, now));
+            self.preview_val = Some(build_rendered_thread(
+                detail,
+                width,
+                None,
+                stale_badges,
+                now,
+            ));
             self.preview_key = Some(key);
         }
         self.preview_val.as_ref().expect("just populated")
@@ -798,7 +851,7 @@ Outro";
             }],
         };
 
-        let rendered = build_rendered_thread(&detail, 72, Some(0), now);
+        let rendered = build_rendered_thread(&detail, 72, Some(0), &HashMap::new(), now);
         assert_eq!(rendered.ref_spans.len(), 1);
         let (s, e) = rendered.ref_spans[0];
         assert!(e > s);

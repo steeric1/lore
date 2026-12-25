@@ -4,14 +4,21 @@
 //! cycling, stale-response suppression, preview debouncing, disconnect preservation, and
 //! mutation auto-refresh live here so they are deterministically unit-testable.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lore_protocol::{
-    ItemKind, ItemStatus, ItemSummary, ListItemsFilter, ThreadDetail, normalize_tag, normalize_tags,
+    CodeRef, CodeRefInput, ItemKind, ItemStatus, ItemSummary, ListItemsFilter, ThreadDetail,
+    normalize_tag, normalize_tags, validate_repo_relative_path,
 };
 
+use crate::clipboard::CopyMethod;
+use crate::editor::DraftFile;
 use crate::git::GitContext;
+use crate::transport::CreateItemParams;
+use crate::tui::highlight::collect_ordered_code_refs;
 use crate::tui::worker::{LoadTarget, MutationKind, WorkerEvent, WorkerRequest};
 
 /// Minimum terminal width (columns) to show the List + Thread Preview split pane.
@@ -183,6 +190,147 @@ impl StatusMessage {
     }
 }
 
+/// Draft flavor being composed or edited in `$EDITOR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftKind {
+    NewItem {
+        default_repo: String,
+        branch: Option<String>,
+        commit_sha: Option<String>,
+    },
+    Reply {
+        item_id: i64,
+        item_title: String,
+        repo: String,
+    },
+    EditItem {
+        item_id: i64,
+        repo: String,
+        original_title: String,
+        original_kind: ItemKind,
+        original_tags: Vec<String>,
+        original_body: String,
+    },
+    EditComment {
+        comment_id: i64,
+        item_id: i64,
+        repo: String,
+        original_body: String,
+    },
+}
+
+impl DraftKind {
+    pub fn repo(&self) -> &str {
+        match self {
+            Self::NewItem { default_repo, .. } => default_repo,
+            Self::Reply { repo, .. }
+            | Self::EditItem { repo, .. }
+            | Self::EditComment { repo, .. } => repo,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NewItem { .. } => "new item",
+            Self::Reply { .. } => "reply",
+            Self::EditItem { .. } => "edit item",
+            Self::EditComment { .. } => "edit comment",
+        }
+    }
+}
+
+/// Preserved draft awaiting user recovery (re-open in `$EDITOR` or dismiss keeping file on disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDraft {
+    pub kind: DraftKind,
+    pub draft_path: PathBuf,
+    pub error_message: String,
+}
+
+/// Draft currently being submitted to `lored` on the background worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightDraft {
+    pub seq: u64,
+    pub kind: DraftKind,
+    pub draft_path: PathBuf,
+    pub warnings: Vec<String>,
+}
+
+/// One selectable target in the `e` edit picker modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditTarget {
+    pub label: String,
+    pub kind: DraftKind,
+}
+
+/// Modal state for picking which own item/comment to edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditPickerState {
+    pub targets: Vec<EditTarget>,
+    pub selected: usize,
+}
+
+/// Terminal side effect requested by the pure state machine and executed by `tui/mod.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    OpenEditor {
+        kind: DraftKind,
+    },
+    ReopenDraft {
+        draft: PendingDraft,
+    },
+    OpenCodeRefInEditor {
+        repo_root: PathBuf,
+        path: String,
+        line: u32,
+    },
+    CopyToClipboard {
+        text: String,
+    },
+}
+
+/// Parsed and locally `@ref`-resolved payload ready to send over the worker channel.
+#[derive(Debug, Clone)]
+pub enum DraftSubmission {
+    CreateItem(CreateItemParams),
+    UpdateItem {
+        id: i64,
+        title: Option<String>,
+        body: Option<String>,
+        kind: Option<ItemKind>,
+        code_refs: Option<Vec<CodeRefInput>>,
+        tags: Option<Vec<String>>,
+    },
+    AddComment {
+        item_id: i64,
+        body: String,
+        code_refs: Vec<CodeRefInput>,
+    },
+    UpdateComment {
+        id: i64,
+        item_id: i64,
+        body: String,
+        code_refs: Option<Vec<CodeRefInput>>,
+    },
+}
+
+/// Result of running `$EDITOR` and validating/resolving the draft after resuming Ratatui.
+#[derive(Debug, Clone)]
+pub enum EditorOutcome {
+    Aborted {
+        message: String,
+    },
+    Ready {
+        kind: DraftKind,
+        submission: DraftSubmission,
+        draft_path: PathBuf,
+        warnings: Vec<String>,
+    },
+    Failed {
+        draft: PendingDraft,
+    },
+}
+
 /// State for the full-screen Thread View.
 #[derive(Debug, Clone)]
 pub struct ThreadState {
@@ -193,6 +341,8 @@ pub struct ThreadState {
     pub focused_ref: Option<usize>,
     pub ref_count: usize,
     pub ref_spans: Vec<(u16, u16)>,
+    pub stale_badges: HashMap<i64, String>,
+    pub stale_rev: u64,
     pub total_lines: u16,
     pub viewport_height: u16,
 }
@@ -207,6 +357,8 @@ impl ThreadState {
             focused_ref: None,
             ref_count: 0,
             ref_spans: Vec::new(),
+            stale_badges: HashMap::new(),
+            stale_rev: 0,
             total_lines: 0,
             viewport_height: 0,
         }
@@ -221,6 +373,24 @@ impl ThreadState {
             focused_ref: None,
             ref_count: 0,
             ref_spans: Vec::new(),
+            stale_badges: HashMap::new(),
+            stale_rev: 0,
+            total_lines: 0,
+            viewport_height: 0,
+        }
+    }
+
+    pub fn from_loaded(detail: ThreadDetail) -> Self {
+        Self {
+            item_id: detail.item.id,
+            detail: Some(detail),
+            loading: false,
+            scroll: 0,
+            focused_ref: None,
+            ref_count: 0,
+            ref_spans: Vec::new(),
+            stale_badges: HashMap::new(),
+            stale_rev: 0,
             total_lines: 0,
             viewport_height: 0,
         }
@@ -267,6 +437,8 @@ pub struct PreviewState {
     pub item_id: Option<i64>,
     pub detail: Option<ThreadDetail>,
     pub loading: bool,
+    pub stale_badges: HashMap<i64, String>,
+    pub stale_rev: u64,
     pub pending_fetch: Option<(i64, Instant)>,
 }
 
@@ -285,6 +457,10 @@ pub struct App {
     pub thread: Option<ThreadState>,
     pub preview: PreviewState,
     pub input: InputMode,
+    pub edit_picker: Option<EditPickerState>,
+    pub draft_recovery: Option<PendingDraft>,
+    pub in_flight_draft: Option<InFlightDraft>,
+    pub pending_ui_action: Option<UiAction>,
     pub status: Option<StatusMessage>,
     pub show_help: bool,
     pub should_quit: bool,
@@ -293,6 +469,8 @@ pub struct App {
     list_seq: u64,
     thread_seq: u64,
     preview_seq: u64,
+    staleness_thread_seq: u64,
+    staleness_preview_seq: u64,
 }
 
 impl App {
@@ -327,6 +505,10 @@ impl App {
             thread,
             preview: PreviewState::default(),
             input: InputMode::None,
+            edit_picker: None,
+            draft_recovery: None,
+            in_flight_draft: None,
+            pending_ui_action: None,
             status: None,
             show_help: false,
             should_quit: false,
@@ -335,7 +517,13 @@ impl App {
             list_seq: 0,
             thread_seq: 0,
             preview_seq: 0,
+            staleness_thread_seq: 0,
+            staleness_preview_seq: 0,
         }
+    }
+
+    pub fn take_ui_action(&mut self) -> Option<UiAction> {
+        self.pending_ui_action.take()
     }
 
     pub fn is_wide(&self) -> bool {
@@ -472,6 +660,14 @@ impl App {
             return Vec::new();
         }
 
+        if self.draft_recovery.is_some() {
+            return self.handle_draft_recovery_key(key);
+        }
+
+        if self.edit_picker.is_some() {
+            return self.handle_edit_picker_key(key);
+        }
+
         if !matches!(self.input, InputMode::None) {
             return self.handle_input_key(key);
         }
@@ -492,6 +688,55 @@ impl App {
             View::List => self.handle_list_key(key),
             View::Thread => self.handle_thread_key(key),
         }
+    }
+
+    fn handle_draft_recovery_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('e') => {
+                if let Some(draft) = self.draft_recovery.take() {
+                    self.pending_ui_action = Some(UiAction::ReopenDraft { draft });
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if let Some(draft) = self.draft_recovery.take() {
+                    self.status = Some(StatusMessage::error(format!(
+                        "Draft preserved at {}",
+                        draft.draft_path.display()
+                    )));
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_edit_picker_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
+        let Some(picker) = &mut self.edit_picker else {
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !picker.targets.is_empty() {
+                    picker.selected = (picker.selected + 1).min(picker.targets.len() - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                let Some(picker) = self.edit_picker.take() else {
+                    return Vec::new();
+                };
+                if let Some(target) = picker.targets.into_iter().nth(picker.selected) {
+                    self.pending_ui_action = Some(UiAction::OpenEditor { kind: target.kind });
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.edit_picker = None;
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn handle_refresh_or_reconnect(&mut self) -> Vec<WorkerRequest> {
@@ -782,9 +1027,33 @@ impl App {
                 vec![WorkerRequest::SetItemPinned { seq, id, pinned }]
             }
             KeyCode::Char('n') => {
-                self.status = Some(StatusMessage::info(
-                    "$EDITOR compose ('n') is planned for Slice 4; use 'lore new' for now",
-                ));
+                if !matches!(self.connection, ConnectionState::Connected { .. }) {
+                    self.status = Some(StatusMessage::error(
+                        "Cannot create item while disconnected — press R to reconnect",
+                    ));
+                    return Vec::new();
+                }
+                if self.in_flight_draft.is_some() {
+                    self.status = Some(StatusMessage::info("Submitting previous draft…"));
+                    return Vec::new();
+                }
+                let default_repo = match &self.filter.scope {
+                    RepoScope::CurrentRepo(repo) => repo.clone(),
+                    RepoScope::AllRepos => self.local_repo.clone().unwrap_or_default(),
+                };
+                let (branch, commit_sha) = match &self.git_ctx {
+                    Some(ctx) if ctx.repo_name == default_repo => {
+                        (ctx.branch.clone(), ctx.short_sha.clone())
+                    }
+                    _ => (None, None),
+                };
+                self.pending_ui_action = Some(UiAction::OpenEditor {
+                    kind: DraftKind::NewItem {
+                        default_repo,
+                        branch,
+                        commit_sha,
+                    },
+                });
                 Vec::new()
             }
             _ => Vec::new(),
@@ -892,27 +1161,149 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('r') => {
-                self.status = Some(StatusMessage::info(
-                    "$EDITOR reply ('r') is planned for Slice 4",
-                ));
+                if !matches!(self.connection, ConnectionState::Connected { .. }) {
+                    self.status = Some(StatusMessage::error(
+                        "Cannot reply while disconnected — press R to reconnect",
+                    ));
+                    return Vec::new();
+                }
+                if self.in_flight_draft.is_some() {
+                    self.status = Some(StatusMessage::info("Submitting previous draft…"));
+                    return Vec::new();
+                }
+                let Some(detail) = self.thread.as_ref().and_then(|t| t.detail.as_ref()) else {
+                    return Vec::new();
+                };
+                self.pending_ui_action = Some(UiAction::OpenEditor {
+                    kind: DraftKind::Reply {
+                        item_id: detail.item.id,
+                        item_title: detail.item.title.clone(),
+                        repo: detail.item.repo.clone(),
+                    },
+                });
                 Vec::new()
             }
             KeyCode::Char('e') => {
-                self.status = Some(StatusMessage::info(
-                    "$EDITOR edit ('e') is planned for Slice 4",
-                ));
+                let ConnectionState::Connected { user, .. } = &self.connection else {
+                    self.status = Some(StatusMessage::error(
+                        "Cannot edit while disconnected — press R to reconnect",
+                    ));
+                    return Vec::new();
+                };
+                if self.in_flight_draft.is_some() {
+                    self.status = Some(StatusMessage::info("Submitting previous draft…"));
+                    return Vec::new();
+                }
+                let Some(detail) = self.thread.as_ref().and_then(|t| t.detail.as_ref()) else {
+                    return Vec::new();
+                };
+                let mut targets = Vec::new();
+                if detail.item.author == *user {
+                    targets.push(EditTarget {
+                        label: format!("Item #{}: {}", detail.item.id, detail.item.title),
+                        kind: DraftKind::EditItem {
+                            item_id: detail.item.id,
+                            repo: detail.item.repo.clone(),
+                            original_title: detail.item.title.clone(),
+                            original_kind: detail.item.kind,
+                            original_tags: detail.tags.clone(),
+                            original_body: detail.item.body.clone(),
+                        },
+                    });
+                }
+                let mut own_comments: Vec<_> = detail
+                    .comments
+                    .iter()
+                    .filter(|c| c.comment.author == *user)
+                    .collect();
+                own_comments.sort_by(|a, b| {
+                    a.comment
+                        .created_at
+                        .cmp(&b.comment.created_at)
+                        .then(a.comment.id.cmp(&b.comment.id))
+                });
+                for c in own_comments {
+                    let preview = c
+                        .comment
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("(empty)");
+                    targets.push(EditTarget {
+                        label: format!("Comment #{}: {}", c.comment.id, preview),
+                        kind: DraftKind::EditComment {
+                            comment_id: c.comment.id,
+                            item_id: detail.item.id,
+                            repo: detail.item.repo.clone(),
+                            original_body: c.comment.body.clone(),
+                        },
+                    });
+                }
+                match targets.len() {
+                    0 => {
+                        self.status = Some(StatusMessage::error(
+                            "Nothing editable (only the original author may edit)",
+                        ));
+                    }
+                    1 => {
+                        let target = targets.into_iter().next().expect("len == 1");
+                        self.pending_ui_action = Some(UiAction::OpenEditor { kind: target.kind });
+                    }
+                    _ => {
+                        self.edit_picker = Some(EditPickerState {
+                            targets,
+                            selected: 0,
+                        });
+                    }
+                }
                 Vec::new()
             }
             KeyCode::Char('o') => {
-                self.status = Some(StatusMessage::info(
-                    "Open @ref in $EDITOR ('o') is planned for Slice 4",
-                ));
+                let Some(thread) = &mut self.thread else {
+                    return Vec::new();
+                };
+                let Some(detail) = &thread.detail else {
+                    return Vec::new();
+                };
+                let refs = collect_ordered_code_refs(detail);
+                if refs.is_empty() {
+                    self.status = Some(StatusMessage::info("No @ref code snippets in this thread"));
+                    return Vec::new();
+                }
+                let idx = thread.focused_ref.unwrap_or(0).min(refs.len() - 1);
+                thread.focused_ref = Some(idx);
+                let code_ref = &refs[idx];
+                let Some(ctx) = self
+                    .git_ctx
+                    .as_ref()
+                    .filter(|c| c.repo_name == detail.item.repo)
+                else {
+                    self.status = Some(StatusMessage::error(format!(
+                        "Not inside local repo '{}'; cannot open file",
+                        detail.item.repo
+                    )));
+                    return Vec::new();
+                };
+                if let Err(err) = validate_repo_relative_path(&code_ref.path) {
+                    self.status = Some(StatusMessage::error(err.to_string()));
+                    return Vec::new();
+                }
+                let line = code_ref.highlight_line.unwrap_or(code_ref.start_line);
+                self.pending_ui_action = Some(UiAction::OpenCodeRefInEditor {
+                    repo_root: ctx.repo_root.clone(),
+                    path: code_ref.path.clone(),
+                    line,
+                });
                 Vec::new()
             }
             KeyCode::Char('y') => {
-                self.status = Some(StatusMessage::info(
-                    "Clipboard copy ('y') is planned for Slice 4",
-                ));
+                let Some(id) = self.thread.as_ref().map(|t| t.item_id) else {
+                    return Vec::new();
+                };
+                self.pending_ui_action = Some(UiAction::CopyToClipboard {
+                    text: format!("Refs #{id}"),
+                });
                 Vec::new()
             }
             _ => Vec::new(),
@@ -948,6 +1339,144 @@ impl App {
         )));
     }
 
+    fn maybe_request_staleness(
+        &mut self,
+        detail: &ThreadDetail,
+        target: LoadTarget,
+    ) -> Option<WorkerRequest> {
+        let repo_root = self
+            .git_ctx
+            .as_ref()
+            .filter(|c| c.repo_name == detail.item.repo)?
+            .repo_root
+            .clone();
+        let mut all_refs: Vec<CodeRef> = detail.code_refs.clone();
+        for c in &detail.comments {
+            all_refs.extend(c.code_refs.iter().cloned());
+        }
+        if all_refs.is_empty() {
+            return None;
+        }
+        let seq = self.alloc_seq();
+        match target {
+            LoadTarget::ThreadView => self.staleness_thread_seq = seq,
+            LoadTarget::PreviewPane => self.staleness_preview_seq = seq,
+        }
+        Some(WorkerRequest::CheckStaleness {
+            seq,
+            item_id: detail.item.id,
+            target,
+            repo_root,
+            code_refs: all_refs,
+        })
+    }
+
+    fn take_matching_in_flight(&mut self, seq: u64) -> Option<InFlightDraft> {
+        if self.in_flight_draft.as_ref().is_some_and(|d| d.seq == seq) {
+            self.in_flight_draft.take()
+        } else {
+            None
+        }
+    }
+
+    /// Processes the result of a completed `$EDITOR` session (after resuming Ratatui).
+    pub fn on_editor_finished(&mut self, outcome: EditorOutcome) -> Vec<WorkerRequest> {
+        match outcome {
+            EditorOutcome::Aborted { message } => {
+                self.status = Some(StatusMessage::info(message));
+                Vec::new()
+            }
+            EditorOutcome::Failed { draft } => {
+                self.status = Some(StatusMessage::error(format!(
+                    "{} (draft preserved at {})",
+                    draft.error_message,
+                    draft.draft_path.display()
+                )));
+                self.draft_recovery = Some(draft);
+                Vec::new()
+            }
+            EditorOutcome::Ready {
+                kind,
+                submission,
+                draft_path,
+                warnings,
+            } => {
+                let seq = self.alloc_seq();
+                self.in_flight_draft = Some(InFlightDraft {
+                    seq,
+                    kind,
+                    draft_path,
+                    warnings,
+                });
+                self.status = Some(StatusMessage::info("Submitting…"));
+                let req = match submission {
+                    DraftSubmission::CreateItem(params) => {
+                        WorkerRequest::CreateItem { seq, params }
+                    }
+                    DraftSubmission::UpdateItem {
+                        id,
+                        title,
+                        body,
+                        kind,
+                        code_refs,
+                        tags,
+                    } => WorkerRequest::UpdateItem {
+                        seq,
+                        id,
+                        title,
+                        body,
+                        kind,
+                        code_refs,
+                        tags,
+                    },
+                    DraftSubmission::AddComment {
+                        item_id,
+                        body,
+                        code_refs,
+                    } => WorkerRequest::AddComment {
+                        seq,
+                        item_id,
+                        body,
+                        code_refs,
+                    },
+                    DraftSubmission::UpdateComment {
+                        id,
+                        item_id,
+                        body,
+                        code_refs,
+                    } => WorkerRequest::UpdateComment {
+                        seq,
+                        id,
+                        item_id,
+                        body,
+                        code_refs,
+                    },
+                };
+                vec![req]
+            }
+        }
+    }
+
+    /// Updates footer status after a clipboard copy attempt.
+    pub fn on_clipboard_result(&mut self, text: &str, result: Result<CopyMethod, String>) {
+        self.status = match result {
+            Ok(CopyMethod::NativeAndOsc52) => {
+                Some(StatusMessage::info(format!("Copied '{text}' to clipboard")))
+            }
+            Ok(CopyMethod::Osc52Only) => Some(StatusMessage::info(format!(
+                "Sent '{text}' via OSC 52 clipboard"
+            ))),
+            Err(err) => Some(StatusMessage::error(format!(
+                "Clipboard copy failed: {err}"
+            ))),
+        };
+    }
+
+    /// Updates footer status when jumping to an `@ref` in `$EDITOR` fails.
+    pub fn on_open_ref_error(&mut self, message: String) {
+        self.status = Some(StatusMessage::error(message));
+    }
+
     /// Reduces a worker event into state updates and optional follow-up requests.
     pub fn handle_worker_event(&mut self, event: WorkerEvent) -> Vec<WorkerRequest> {
         match event {
@@ -970,13 +1499,29 @@ impl App {
                 reqs
             }
             WorkerEvent::Disconnected { message } => {
-                self.connection = ConnectionState::Disconnected { reason: message };
+                self.connection = ConnectionState::Disconnected {
+                    reason: message.clone(),
+                };
                 self.list_loading = false;
                 if let Some(thread) = &mut self.thread {
                     thread.loading = false;
                 }
                 self.preview.loading = false;
                 self.preview.pending_fetch = None;
+                // Hard Invariant #7: preserve any in-flight draft on disconnect.
+                if let Some(draft) = self.in_flight_draft.take() {
+                    let pending = PendingDraft {
+                        kind: draft.kind,
+                        draft_path: draft.draft_path,
+                        error_message: format!("Disconnected while submitting: {message}"),
+                    };
+                    self.status = Some(StatusMessage::error(format!(
+                        "{} (draft preserved at {})",
+                        pending.error_message,
+                        pending.draft_path.display()
+                    )));
+                    self.draft_recovery = Some(pending);
+                }
                 // Preserve items, filters, selected_idx, thread.detail, and preview.detail.
                 Vec::new()
             }
@@ -1018,7 +1563,7 @@ impl App {
                 target,
                 detail,
             } => {
-                match target {
+                let stale_req = match target {
                     LoadTarget::ThreadView => {
                         if seq < self.thread_seq {
                             return Vec::new();
@@ -1026,8 +1571,13 @@ impl App {
                         if let Some(thread) = &mut self.thread
                             && thread.item_id == detail.item.id
                         {
-                            thread.detail = Some(detail);
+                            thread.detail = Some(detail.clone());
                             thread.loading = false;
+                            thread.stale_badges.clear();
+                            thread.stale_rev = thread.stale_rev.wrapping_add(1);
+                            self.maybe_request_staleness(&detail, LoadTarget::ThreadView)
+                        } else {
+                            None
                         }
                     }
                     LoadTarget::PreviewPane => {
@@ -1035,37 +1585,151 @@ impl App {
                             return Vec::new();
                         }
                         self.preview.item_id = Some(detail.item.id);
-                        self.preview.detail = Some(detail);
+                        self.preview.detail = Some(detail.clone());
                         self.preview.loading = false;
+                        self.preview.stale_badges.clear();
+                        self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                        self.maybe_request_staleness(&detail, LoadTarget::PreviewPane)
                     }
-                }
-                Vec::new()
+                };
+                stale_req.into_iter().collect()
             }
             WorkerEvent::ItemMutated {
-                seq: _,
+                seq,
                 action,
                 detail,
             } => {
+                let warnings = if let Some(draft) = self.take_matching_in_flight(seq) {
+                    let _ = DraftFile::from_path(draft.draft_path).cleanup_after_success();
+                    draft.warnings
+                } else {
+                    Vec::new()
+                };
+
                 let id = detail.item.id;
-                if let Some(thread) = &mut self.thread
-                    && thread.item_id == id
-                {
-                    thread.detail = Some(detail.clone());
-                    thread.loading = false;
+                let mut reqs = Vec::new();
+
+                if action == MutationKind::Created {
+                    self.thread = Some(ThreadState::from_loaded(detail.clone()));
+                    self.view = View::Thread;
+                    if let Some(stale) =
+                        self.maybe_request_staleness(&detail, LoadTarget::ThreadView)
+                    {
+                        reqs.push(stale);
+                    }
+                } else {
+                    if let Some(thread) = &mut self.thread
+                        && thread.item_id == id
+                    {
+                        thread.detail = Some(detail.clone());
+                        thread.loading = false;
+                        if action == MutationKind::EditedItem {
+                            thread.stale_badges.clear();
+                            thread.stale_rev = thread.stale_rev.wrapping_add(1);
+                            if let Some(stale) =
+                                self.maybe_request_staleness(&detail, LoadTarget::ThreadView)
+                            {
+                                reqs.push(stale);
+                            }
+                        }
+                    }
+                    if self.preview.item_id == Some(id) {
+                        self.preview.detail = Some(detail.clone());
+                        self.preview.loading = false;
+                        if action == MutationKind::EditedItem {
+                            self.preview.stale_badges.clear();
+                            self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                            if let Some(stale) =
+                                self.maybe_request_staleness(&detail, LoadTarget::PreviewPane)
+                            {
+                                reqs.push(stale);
+                            }
+                        }
+                    }
                 }
-                if self.preview.item_id == Some(id) {
-                    self.preview.detail = Some(detail);
-                    self.preview.loading = false;
-                }
-                let msg = match action {
+
+                let mut msg = match action {
                     MutationKind::Pinned(true) => format!("Pinned #{id}"),
                     MutationKind::Pinned(false) => format!("Unpinned #{id}"),
                     MutationKind::Status(ItemStatus::Closed) => format!("Closed #{id}"),
                     MutationKind::Status(ItemStatus::Open) => format!("Reopened #{id}"),
                     MutationKind::Tags => format!("Updated tags on #{id}"),
+                    MutationKind::Created => format!("Created #{id}"),
+                    MutationKind::EditedItem => format!("Updated #{id}"),
+                    MutationKind::AddedComment => format!("Added reply on #{id}"),
+                    MutationKind::EditedComment => format!("Updated comment on #{id}"),
                 };
+                if !warnings.is_empty() {
+                    msg.push_str(&format!(" ({})", warnings.join("; ")));
+                }
                 self.status = Some(StatusMessage::info(msg));
-                vec![self.request_list()]
+                reqs.push(self.request_list());
+                reqs
+            }
+            WorkerEvent::CommentMutated {
+                seq,
+                item_id,
+                action,
+                comment,
+            } => {
+                let warnings = if let Some(draft) = self.take_matching_in_flight(seq) {
+                    let _ = DraftFile::from_path(draft.draft_path).cleanup_after_success();
+                    draft.warnings
+                } else {
+                    Vec::new()
+                };
+
+                if let Some(thread) = &mut self.thread
+                    && thread.item_id == item_id
+                    && let Some(detail) = &mut thread.detail
+                {
+                    if let Some(existing) = detail
+                        .comments
+                        .iter_mut()
+                        .find(|c| c.comment.id == comment.comment.id)
+                    {
+                        *existing = comment;
+                    } else {
+                        detail.comments.push(comment);
+                    }
+                }
+
+                let mut msg = match action {
+                    MutationKind::EditedComment => format!("Updated comment on #{item_id}"),
+                    _ => format!("Posted reply on #{item_id}"),
+                };
+                if !warnings.is_empty() {
+                    msg.push_str(&format!(" ({})", warnings.join("; ")));
+                }
+                self.status = Some(StatusMessage::info(msg));
+                vec![self.request_thread(item_id), self.request_list()]
+            }
+            WorkerEvent::StalenessChecked {
+                seq,
+                item_id,
+                target,
+                badges,
+            } => {
+                match target {
+                    LoadTarget::ThreadView => {
+                        if seq >= self.staleness_thread_seq
+                            && let Some(thread) = &mut self.thread
+                            && thread.item_id == item_id
+                        {
+                            thread.stale_badges = badges;
+                            thread.stale_rev = thread.stale_rev.wrapping_add(1);
+                        }
+                    }
+                    LoadTarget::PreviewPane => {
+                        if seq >= self.staleness_preview_seq
+                            && self.preview.item_id == Some(item_id)
+                        {
+                            self.preview.stale_badges = badges;
+                            self.preview.stale_rev = self.preview.stale_rev.wrapping_add(1);
+                        }
+                    }
+                }
+                Vec::new()
             }
             WorkerEvent::RequestError { seq, message } => {
                 if seq == self.list_seq {
@@ -1079,7 +1743,21 @@ impl App {
                 if seq == self.preview_seq {
                     self.preview.loading = false;
                 }
-                self.status = Some(StatusMessage::error(message));
+                // Hard Invariant #7: preserve any failed draft submission for recovery.
+                if let Some(draft) = self.take_matching_in_flight(seq) {
+                    let pending = PendingDraft {
+                        kind: draft.kind,
+                        draft_path: draft.draft_path,
+                        error_message: message.clone(),
+                    };
+                    self.status = Some(StatusMessage::error(format!(
+                        "{message} (draft preserved at {})",
+                        pending.draft_path.display()
+                    )));
+                    self.draft_recovery = Some(pending);
+                } else {
+                    self.status = Some(StatusMessage::error(message));
+                }
                 Vec::new()
             }
         }
@@ -1361,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn ref_focus_cycling_and_scroll_and_slice4_notices() {
+    fn ref_focus_cycling_scroll_and_help_modal() {
         let mut app = App::new(Some(sample_git_ctx("billing")), Some(5));
         let thread = app.thread.as_mut().unwrap();
         thread.viewport_height = 10;
@@ -1381,11 +2059,14 @@ mod tests {
         let _ = app.handle_key(key(KeyCode::Char('[')));
         assert_eq!(app.thread.as_ref().unwrap().focused_ref, Some(2));
 
-        // Slice 4 placeholders emit non-fatal status hints.
-        for ch in ['r', 'e', 'o', 'y'] {
-            assert!(app.handle_key(key(KeyCode::Char(ch))).is_empty());
-            assert!(app.status.as_ref().unwrap().text.contains("Slice 4"));
-        }
+        // 'y' always emits CopyToClipboard for the active thread.
+        let _ = app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            app.take_ui_action(),
+            Some(UiAction::CopyToClipboard {
+                text: "Refs #5".into()
+            })
+        );
 
         // Help modal captures keys until dismissed.
         let _ = app.handle_key(key(KeyCode::Char('?')));
@@ -1407,5 +2088,239 @@ mod tests {
         // Ctrl+c quits immediately.
         let _ = app.handle_key(ctrl('c'));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn editor_actions_edit_picker_and_open_ref() {
+        use lore_protocol::{Comment, CommentDetail};
+
+        // 'n' blocked when disconnected.
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert!(app.take_ui_action().is_none());
+        assert!(app.status.as_ref().unwrap().is_error);
+
+        // 'n' emits OpenEditor NewItem when connected.
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert!(matches!(
+            app.take_ui_action(),
+            Some(UiAction::OpenEditor {
+                kind: DraftKind::NewItem { ref default_repo, .. }
+            }) if default_repo == "billing"
+        ));
+
+        // Open thread #7 owned by alice with one own comment and one bob comment.
+        let mut detail = sample_detail(7, ItemStatus::Open, false, vec!["bug"]);
+        detail.item.body = "Intro\n@ref src/lib.rs:10".into();
+        detail.code_refs = vec![CodeRef {
+            id: 1,
+            item_id: 7,
+            comment_id: None,
+            ref_key: "src/lib.rs:10".into(),
+            commit_sha: "abcdef1234567890".into(),
+            path: "src/lib.rs".into(),
+            start_line: 7,
+            end_line: 13,
+            highlight_line: Some(10),
+            content: "fn a() {}".into(),
+        }];
+        detail.comments = vec![
+            CommentDetail {
+                comment: Comment {
+                    id: 1,
+                    item_id: 7,
+                    author: "bob".into(),
+                    body: "Bob comment".into(),
+                    created_at: "2026-12-25T10:01:00Z".into(),
+                    updated_at: "2026-12-25T10:01:00Z".into(),
+                },
+                code_refs: vec![],
+            },
+            CommentDetail {
+                comment: Comment {
+                    id: 2,
+                    item_id: 7,
+                    author: "alice".into(),
+                    body: "Alice reply".into(),
+                    created_at: "2026-12-25T10:02:00Z".into(),
+                    updated_at: "2026-12-25T10:02:00Z".into(),
+                },
+                code_refs: vec![],
+            },
+        ];
+
+        app.view = View::Thread;
+        app.thread = Some(ThreadState::loading(7));
+        let stale_reqs = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: detail.clone(),
+        });
+        assert!(matches!(
+            stale_reqs.as_slice(),
+            [WorkerRequest::CheckStaleness { item_id: 7, .. }]
+        ));
+
+        // 'r' emits Reply.
+        let _ = app.handle_key(key(KeyCode::Char('r')));
+        assert!(matches!(
+            app.take_ui_action(),
+            Some(UiAction::OpenEditor {
+                kind: DraftKind::Reply { item_id: 7, .. }
+            })
+        ));
+
+        // 'e' with 2 own targets (item + comment #2) opens picker.
+        let _ = app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.edit_picker.as_ref().unwrap().targets.len(), 2);
+        let _ = app.handle_key(key(KeyCode::Down));
+        let _ = app.handle_key(key(KeyCode::Enter));
+        assert!(app.edit_picker.is_none());
+        assert!(matches!(
+            app.take_ui_action(),
+            Some(UiAction::OpenEditor {
+                kind: DraftKind::EditComment { comment_id: 2, .. }
+            })
+        ));
+
+        // 'e' as carol (0 targets) shows error.
+        app.connection = ConnectionState::Connected {
+            user: "carol".into(),
+            server_version: 1,
+        };
+        let _ = app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.take_ui_action().is_none());
+        assert!(app.status.as_ref().unwrap().is_error);
+
+        // 'o' auto-focuses ref 0 and uses highlight_line.
+        let _ = app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(app.thread.as_ref().unwrap().focused_ref, Some(0));
+        assert_eq!(
+            app.take_ui_action(),
+            Some(UiAction::OpenCodeRefInEditor {
+                repo_root: PathBuf::from("/tmp/fake"),
+                path: "src/lib.rs".into(),
+                line: 10,
+            })
+        );
+
+        // 'o' outside matching repo shows error.
+        app.git_ctx = Some(sample_git_ctx("other-repo"));
+        let _ = app.handle_key(key(KeyCode::Char('o')));
+        assert!(app.take_ui_action().is_none());
+        assert!(app.status.as_ref().unwrap().is_error);
+    }
+
+    #[test]
+    fn draft_preserved_on_error_and_disconnect_cleaned_on_success() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let draft_path = dir.path().join("draft.md");
+        std::fs::write(&draft_path, "keep me safe").unwrap();
+
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+
+        let kind = DraftKind::NewItem {
+            default_repo: "billing".into(),
+            branch: Some("main".into()),
+            commit_sha: None,
+        };
+        let reqs = app.on_editor_finished(EditorOutcome::Ready {
+            kind: kind.clone(),
+            submission: DraftSubmission::CreateItem(CreateItemParams {
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                title: "New".into(),
+                body: "Body".into(),
+                branch: Some("main".into()),
+                commit_sha: None,
+                tags: vec![],
+                code_refs: vec![],
+            }),
+            draft_path: draft_path.clone(),
+            warnings: vec![],
+        });
+        let seq = match &reqs[0] {
+            WorkerRequest::CreateItem { seq, .. } => *seq,
+            other => panic!("expected CreateItem, got {other:?}"),
+        };
+
+        // Server error preserves draft and opens recovery modal.
+        let _ = app.handle_worker_event(WorkerEvent::RequestError {
+            seq,
+            message: "boom".into(),
+        });
+        assert!(draft_path.exists(), "draft must stay on disk on error");
+        assert!(app.draft_recovery.is_some());
+
+        // Enter in recovery modal emits ReopenDraft.
+        let _ = app.handle_key(key(KeyCode::Enter));
+        assert!(app.draft_recovery.is_none());
+        assert!(matches!(
+            app.take_ui_action(),
+            Some(UiAction::ReopenDraft { .. })
+        ));
+
+        // Disconnect while in-flight also preserves draft.
+        let reqs2 = app.on_editor_finished(EditorOutcome::Ready {
+            kind,
+            submission: DraftSubmission::CreateItem(CreateItemParams {
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                title: "New".into(),
+                body: "Body".into(),
+                branch: Some("main".into()),
+                commit_sha: None,
+                tags: vec![],
+                code_refs: vec![],
+            }),
+            draft_path: draft_path.clone(),
+            warnings: vec!["dirty file warning".into()],
+        });
+        let seq2 = match &reqs2[0] {
+            WorkerRequest::CreateItem { seq, .. } => *seq,
+            other => panic!("expected CreateItem, got {other:?}"),
+        };
+        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+            message: "EOF".into(),
+        });
+        assert!(draft_path.exists(), "draft must stay on disk on disconnect");
+        assert!(app.draft_recovery.is_some());
+
+        // Dismissing recovery modal keeps file intact.
+        let _ = app.handle_key(key(KeyCode::Esc));
+        assert!(app.draft_recovery.is_none());
+        assert!(draft_path.exists());
+
+        // Only worker success removes the draft file and opens the created thread.
+        app.in_flight_draft = Some(InFlightDraft {
+            seq: seq2,
+            kind: DraftKind::NewItem {
+                default_repo: "billing".into(),
+                branch: None,
+                commit_sha: None,
+            },
+            draft_path: draft_path.clone(),
+            warnings: vec![],
+        });
+        let follow = app.handle_worker_event(WorkerEvent::ItemMutated {
+            seq: seq2,
+            action: MutationKind::Created,
+            detail: sample_detail(42, ItemStatus::Open, false, vec![]),
+        });
+        assert!(!draft_path.exists(), "draft cleaned up on success");
+        assert_eq!(app.view, View::Thread);
+        assert_eq!(app.thread.as_ref().unwrap().item_id, 42);
+        assert!(matches!(
+            follow.as_slice(),
+            [WorkerRequest::ListItems { .. }]
+        ));
     }
 }

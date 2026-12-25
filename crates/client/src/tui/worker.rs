@@ -1,20 +1,27 @@
 //! Background transport worker thread for the Ratatui TUI.
 //!
 //! # Hard Invariant #4
-//! All `SshClient` calls run strictly on this dedicated `std::thread`, communicating with the
-//! UI render loop over `std::sync::mpsc` channels (no `tokio`, no blocking calls on the UI loop).
+//! All `SshClient` calls and local Git staleness checks run strictly on this dedicated
+//! `std::thread`, communicating with the UI render loop over `std::sync::mpsc` channels
+//! (no `tokio`, no blocking calls on the UI loop).
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use lore_protocol::{ItemStatus, ItemSummary, ListItemsFilter, ThreadDetail};
+use lore_protocol::{
+    CodeRef, CodeRefInput, CommentDetail, ItemKind, ItemStatus, ItemSummary, ListItemsFilter,
+    ThreadDetail,
+};
 
 use crate::config::TransportTarget;
 use crate::error::TransportError;
-use crate::transport::SshClient;
+use crate::refs::check_code_refs_staleness;
+use crate::transport::{CreateItemParams, SshClient};
 
-/// Destination for an item detail fetch.
+/// Destination for an item detail or staleness fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadTarget {
     ThreadView,
@@ -27,6 +34,10 @@ pub enum MutationKind {
     Pinned(bool),
     Status(ItemStatus),
     Tags,
+    Created,
+    EditedItem,
+    AddedComment,
+    EditedComment,
 }
 
 /// Requests sent from the UI thread to the background worker.
@@ -42,6 +53,19 @@ pub enum WorkerRequest {
         id: i64,
         target: LoadTarget,
     },
+    CreateItem {
+        seq: u64,
+        params: CreateItemParams,
+    },
+    UpdateItem {
+        seq: u64,
+        id: i64,
+        title: Option<String>,
+        body: Option<String>,
+        kind: Option<ItemKind>,
+        code_refs: Option<Vec<CodeRefInput>>,
+        tags: Option<Vec<String>>,
+    },
     SetItemStatus {
         seq: u64,
         id: i64,
@@ -56,6 +80,26 @@ pub enum WorkerRequest {
         seq: u64,
         id: i64,
         tags: Vec<String>,
+    },
+    AddComment {
+        seq: u64,
+        item_id: i64,
+        body: String,
+        code_refs: Vec<CodeRefInput>,
+    },
+    UpdateComment {
+        seq: u64,
+        id: i64,
+        item_id: i64,
+        body: String,
+        code_refs: Option<Vec<CodeRefInput>>,
+    },
+    CheckStaleness {
+        seq: u64,
+        item_id: i64,
+        target: LoadTarget,
+        repo_root: PathBuf,
+        code_refs: Vec<CodeRef>,
     },
     Shutdown,
 }
@@ -83,6 +127,18 @@ pub enum WorkerEvent {
         seq: u64,
         action: MutationKind,
         detail: ThreadDetail,
+    },
+    CommentMutated {
+        seq: u64,
+        item_id: i64,
+        action: MutationKind,
+        comment: CommentDetail,
+    },
+    StalenessChecked {
+        seq: u64,
+        item_id: i64,
+        target: LoadTarget,
+        badges: HashMap<i64, String>,
     },
     RequestError {
         seq: u64,
@@ -211,6 +267,21 @@ fn worker_loop(
                 drop(client.take());
                 client = connect_into(&target, &ev_tx);
             }
+            WorkerRequest::CheckStaleness {
+                seq,
+                item_id,
+                target,
+                repo_root,
+                code_refs,
+            } => {
+                let badges = check_code_refs_staleness(&repo_root, &code_refs);
+                let _ = ev_tx.send(WorkerEvent::StalenessChecked {
+                    seq,
+                    item_id,
+                    target,
+                    badges,
+                });
+            }
             WorkerRequest::ListItems { seq, filter } => {
                 let Some(sess) = client.as_mut() else {
                     let _ = ev_tx.send(WorkerEvent::Disconnected {
@@ -242,6 +313,62 @@ fn worker_loop(
                     }
                     Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
                 }
+            }
+            WorkerRequest::CreateItem { seq, params } => {
+                let Some(sess) = client.as_mut() else {
+                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                        message: "not connected".to_string(),
+                    });
+                    continue;
+                };
+                match sess.create_item(params) {
+                    Ok(detail) => {
+                        let _ = ev_tx.send(WorkerEvent::ItemMutated {
+                            seq,
+                            action: MutationKind::Created,
+                            detail,
+                        });
+                    }
+                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                }
+            }
+            WorkerRequest::UpdateItem {
+                seq,
+                id,
+                title,
+                body,
+                kind,
+                code_refs,
+                tags,
+            } => {
+                let Some(sess) = client.as_mut() else {
+                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                        message: "not connected".to_string(),
+                    });
+                    continue;
+                };
+                let updated = match sess.update_item(id, title, body, kind, code_refs) {
+                    Ok(detail) => detail,
+                    Err(err) => {
+                        emit_transport_error(&mut client, &ev_tx, seq, err);
+                        continue;
+                    }
+                };
+                let final_detail = match tags {
+                    Some(new_tags) => match sess.set_item_tags(id, new_tags) {
+                        Ok(detail) => detail,
+                        Err(err) => {
+                            emit_transport_error(&mut client, &ev_tx, seq, err);
+                            continue;
+                        }
+                    },
+                    None => updated,
+                };
+                let _ = ev_tx.send(WorkerEvent::ItemMutated {
+                    seq,
+                    action: MutationKind::EditedItem,
+                    detail: final_detail,
+                });
             }
             WorkerRequest::SetItemStatus { seq, id, status } => {
                 let Some(sess) = client.as_mut() else {
@@ -292,6 +419,55 @@ fn worker_loop(
                             seq,
                             action: MutationKind::Tags,
                             detail,
+                        });
+                    }
+                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                }
+            }
+            WorkerRequest::AddComment {
+                seq,
+                item_id,
+                body,
+                code_refs,
+            } => {
+                let Some(sess) = client.as_mut() else {
+                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                        message: "not connected".to_string(),
+                    });
+                    continue;
+                };
+                match sess.add_comment(item_id, body, code_refs) {
+                    Ok(comment) => {
+                        let _ = ev_tx.send(WorkerEvent::CommentMutated {
+                            seq,
+                            item_id,
+                            action: MutationKind::AddedComment,
+                            comment,
+                        });
+                    }
+                    Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),
+                }
+            }
+            WorkerRequest::UpdateComment {
+                seq,
+                id,
+                item_id,
+                body,
+                code_refs,
+            } => {
+                let Some(sess) = client.as_mut() else {
+                    let _ = ev_tx.send(WorkerEvent::Disconnected {
+                        message: "not connected".to_string(),
+                    });
+                    continue;
+                };
+                match sess.update_comment(id, body, code_refs) {
+                    Ok(comment) => {
+                        let _ = ev_tx.send(WorkerEvent::CommentMutated {
+                            seq,
+                            item_id,
+                            action: MutationKind::EditedComment,
+                            comment,
                         });
                     }
                     Err(err) => emit_transport_error(&mut client, &ev_tx, seq, err),

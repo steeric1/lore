@@ -1,11 +1,12 @@
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use lore_protocol::{DigestFormat, format_digest, parse_duration_secs};
 use lore_server::db::{Store, compute_since_utc};
+use lore_server::hook::{HookReport, run_ingest_hook};
 use lore_server::server::{ServerConfig, run_session};
 
 #[derive(Debug, Parser)]
@@ -43,6 +44,22 @@ enum Command {
         #[arg(long, default_value = "text")]
         format: DigestFormat,
     },
+    /// Ingest Git post-receive refs from stdin and record commit links.
+    IngestHook {
+        /// Repository name matching lore items.repo.
+        #[arg(long)]
+        repo: String,
+        /// Path to the bare Git repository directory.
+        #[arg(long)]
+        git_dir: PathBuf,
+    },
+}
+
+fn execute_ingest_hook(db_path: &Path, repo: &str, git_dir: &Path) -> Result<HookReport> {
+    let mut store = Store::open(db_path)
+        .with_context(|| format!("failed to open database at '{}'", db_path.display()))?;
+    let stdin = std::io::stdin().lock();
+    run_ingest_hook(&mut store, repo, git_dir, stdin).context("failed to ingest post-receive hook")
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -87,6 +104,19 @@ fn run(cli: Cli) -> Result<()> {
                     .write_all(formatted.as_bytes())
                     .context("failed to write digest to stdout")?;
                 stdout.flush().context("failed to flush stdout")?;
+            }
+        }
+        Command::IngestHook { repo, git_dir } => {
+            // Hard Invariant #8: never block git push; log warnings to stderr and exit 0.
+            match execute_ingest_hook(&cli.db, &repo, &git_dir) {
+                Ok(report) => {
+                    for warning in report.warnings {
+                        eprintln!("lored ingest-hook: warning: {warning}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("lored ingest-hook: warning: {err:#}");
+                }
             }
         }
     }

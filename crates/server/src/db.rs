@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, TimeDelta, Utc};
 use lore_protocol::{
@@ -10,13 +12,26 @@ use lore_protocol::{
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+    Connection, ErrorCode as SqliteErrorCode, OptionalExtension, Transaction, TransactionBehavior,
+    params, params_from_iter,
 };
 
 use crate::error::ServerError;
 use crate::git_ref::ResolvedCodeRef;
 
 const SCHEMA_VERSION: i64 = 1;
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+fn is_sqlite_busy(err: &ServerError) -> bool {
+    matches!(
+        err,
+        ServerError::Database(rusqlite::Error::SqliteFailure(sql_err, _))
+            if matches!(
+                sql_err.code,
+                SqliteErrorCode::DatabaseBusy | SqliteErrorCode::DatabaseLocked
+            )
+    )
+}
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE items (
@@ -297,6 +312,25 @@ fn map_comment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Comment> {
     })
 }
 
+/// A commit-to-item link ready for idempotent ingestion by `lored ingest-hook`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitLinkIngest {
+    pub item_id: i64,
+    pub commit_sha: String,
+    pub author: String,
+    pub summary: String,
+    pub action: CommitAction,
+}
+
+/// Summary counters returned by [`Store::ingest_commit_links`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestStats {
+    pub inserted_links: usize,
+    pub duplicate_links: usize,
+    pub closed_items: usize,
+    pub skipped_missing_items: usize,
+}
+
 /// SQLite-backed persistence store for `lored`.
 pub struct Store {
     conn: Connection,
@@ -313,12 +347,42 @@ impl Store {
         }
 
         let mut conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        migrate(&mut conn)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+        // Transitioning a newly created DB to WAL requires an exclusive lock; SQLite can
+        // return SQLITE_BUSY immediately without honoring busy_timeout when two processes
+        // race on startup, so retry boundedly with jitter.
+        let deadline = Instant::now() + BUSY_TIMEOUT;
+        let mut backoff_ms: u64 = 5;
+        let mut attempt: u64 = 0;
+        loop {
+            let init_res: Result<(), ServerError> = (|| {
+                let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                if !mode.eq_ignore_ascii_case("wal") {
+                    let _: String =
+                        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+                }
+                migrate(&mut conn)?;
+                Ok(())
+            })();
+
+            match init_res {
+                Ok(()) => break,
+                Err(err) if is_sqlite_busy(&err) && Instant::now() < deadline => {
+                    let jitter_ms = (u64::from(std::process::id()).wrapping_add(attempt * 7)) % 11;
+                    let sleep_dur = Duration::from_millis(backoff_ms + jitter_ms);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    thread::sleep(sleep_dur.min(remaining));
+                    backoff_ms = (backoff_ms * 2).min(100);
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -599,7 +663,9 @@ impl Store {
         let normalized_tags = normalize_tags(tags)?;
         let now = now_utc();
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO items (repo, kind, status, pinned, title, body, author, branch, commit_sha, created_at, updated_at)
              VALUES (?1, ?2, 'open', 0, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
@@ -633,7 +699,9 @@ impl Store {
         kind: Option<ItemKind>,
         code_refs: Option<&[ResolvedCodeRef]>,
     ) -> Result<ThreadDetail, ServerError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, String, String, String)> = tx
             .query_row(
                 "SELECT author, title, body, kind FROM items WHERE id = ?1",
@@ -686,7 +754,9 @@ impl Store {
     }
 
     pub fn delete_item(&mut self, caller: &str, id: i64) -> Result<i64, ServerError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let author: Option<String> = tx
             .query_row("SELECT author FROM items WHERE id = ?1", params![id], |r| {
                 r.get(0)
@@ -736,7 +806,9 @@ impl Store {
 
     pub fn set_item_tags(&mut self, id: i64, tags: &[String]) -> Result<ThreadDetail, ServerError> {
         let normalized = normalize_tags(tags)?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: Option<i64> = tx
             .query_row("SELECT id FROM items WHERE id = ?1", params![id], |r| {
                 r.get(0)
@@ -764,7 +836,9 @@ impl Store {
         }
 
         let now = now_utc();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT id FROM items WHERE id = ?1",
@@ -808,7 +882,9 @@ impl Store {
         }
 
         let now = now_utc();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(i64, String)> = tx
             .query_row(
                 "SELECT item_id, author FROM comments WHERE id = ?1",
@@ -845,7 +921,9 @@ impl Store {
 
     pub fn delete_comment(&mut self, caller: &str, id: i64) -> Result<i64, ServerError> {
         let now = now_utc();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(i64, String)> = tx
             .query_row(
                 "SELECT item_id, author FROM comments WHERE id = ?1",
@@ -961,6 +1039,71 @@ impl Store {
             since: since_utc.to_string(),
             repos,
         })
+    }
+
+    /// Idempotently ingests commit links for `repo`, bumping `items.updated_at` and closing
+    /// items on newly inserted `fixes` links. Duplicate `(item_id, repo, commit_sha)` rows
+    /// are ignored without modifying `items`, so manually reopened items stay open.
+    pub fn ingest_commit_links(
+        &mut self,
+        repo: &str,
+        links: &[CommitLinkIngest],
+    ) -> Result<IngestStats, ServerError> {
+        let safe_repo = validate_repo_name(repo)?;
+        let mut stats = IngestStats::default();
+        if links.is_empty() {
+            return Ok(stats);
+        }
+
+        let now = now_utc();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut exists_stmt = tx.prepare("SELECT 1 FROM items WHERE id = ?1")?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO commit_links (item_id, repo, commit_sha, author, summary, action, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut touch_stmt = tx.prepare("UPDATE items SET updated_at = ?1 WHERE id = ?2")?;
+            let mut close_stmt =
+                tx.prepare("UPDATE items SET status = 'closed', updated_at = ?1 WHERE id = ?2")?;
+
+            for link in links {
+                let exists: Option<i64> = exists_stmt
+                    .query_row(params![link.item_id], |r| r.get(0))
+                    .optional()?;
+                if exists.is_none() {
+                    stats.skipped_missing_items += 1;
+                    continue;
+                }
+
+                let changed = insert_stmt.execute(params![
+                    link.item_id,
+                    safe_repo,
+                    link.commit_sha,
+                    link.author,
+                    link.summary,
+                    link.action.as_str(),
+                    now,
+                ])?;
+
+                if changed == 0 {
+                    stats.duplicate_links += 1;
+                    continue;
+                }
+
+                stats.inserted_links += 1;
+                if link.action == CommitAction::Fixes {
+                    close_stmt.execute(params![now, link.item_id])?;
+                    stats.closed_items += 1;
+                } else {
+                    touch_stmt.execute(params![now, link.item_id])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(stats)
     }
 }
 
@@ -1307,5 +1450,33 @@ mod tests {
 
         let empty = store.digest("2027-01-01T00:00:00.000000Z", None).unwrap();
         assert!(empty.repos.is_empty());
+    }
+
+    #[test]
+    fn concurrent_open_initializes_wal_without_busy_error() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("concurrent.db");
+        let threads = 6;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let path = db_path.clone();
+                let bar = std::sync::Arc::clone(&barrier);
+                thread::spawn(move || {
+                    bar.wait();
+                    let store = Store::open(&path).expect("concurrent Store::open should succeed");
+                    let mode: String = store
+                        .conn
+                        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                        .expect("query journal_mode");
+                    assert_eq!(mode.to_lowercase(), "wal");
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("thread should not panic");
+        }
     }
 }

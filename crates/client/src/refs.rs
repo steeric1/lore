@@ -8,9 +8,14 @@
 //! 3. If outside the target repo, or if an explicit `<commit>` is missing locally, emit
 //!    `CodeRefInput::Unresolved` so `lored` can attempt fallback resolution from `--repos-dir`.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
 
-use lore_protocol::{CodeRefInput, parse_ref_spec, slice_code_ref_lines, validate_code_ref_input};
+use lore_protocol::{
+    CodeRef, CodeRefInput, parse_ref_spec, slice_code_ref_lines, validate_code_ref_input,
+    validate_repo_relative_path,
+};
 
 use crate::error::RefError;
 use crate::git::GitContext;
@@ -231,6 +236,80 @@ pub fn resolve_refs_for_body(
     })
 }
 
+/// Checks stored `@ref` snapshots against current local `HEAD` inside `repo_root`.
+///
+/// Returns a map from `code_ref.id` to staleness badge text (e.g. `"changed since 9f4a21c"`).
+/// Designed to run on the background TUI worker thread so UI rendering never calls `git`.
+pub fn check_code_refs_staleness(repo_root: &Path, code_refs: &[CodeRef]) -> HashMap<i64, String> {
+    let mut badges = HashMap::new();
+    if code_refs.is_empty() {
+        return badges;
+    }
+
+    let head_out = match Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return badges,
+    };
+    let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if head_sha.is_empty() {
+        return badges;
+    }
+
+    let mut file_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+
+    for code_ref in code_refs {
+        // Fast path: ref was snapshotted at exact current HEAD commit.
+        if code_ref.commit_sha == head_sha {
+            continue;
+        }
+        if validate_repo_relative_path(&code_ref.path).is_err() {
+            continue;
+        }
+
+        let short_sha = &code_ref.commit_sha[..code_ref.commit_sha.len().min(7)];
+        let lines_opt = file_cache.entry(code_ref.path.clone()).or_insert_with(|| {
+            let show_spec = format!("{head_sha}:{}", code_ref.path);
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args(["show", &show_spec])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(out.stdout).ok()?;
+            Some(text.lines().map(str::to_string).collect())
+        });
+
+        let is_stale = match lines_opt {
+            None => true,
+            Some(lines) => {
+                let start = code_ref.start_line as usize;
+                let end = code_ref.end_line as usize;
+                if start == 0 || end < start || end > lines.len() {
+                    true
+                } else {
+                    let current_slice = lines[start - 1..end].join("\n");
+                    let snapshot = code_ref.content.replace("\r\n", "\n");
+                    current_slice != snapshot
+                }
+            }
+        };
+
+        if is_stale {
+            badges.insert(code_ref.id, format!("changed since {short_sha}"));
+        }
+    }
+
+    badges
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -379,5 +458,79 @@ Inline mention `@ref src/not_standalone.rs:3` stays text.
             no_ctx.code_refs[0],
             CodeRefInput::Unresolved { .. }
         ));
+    }
+
+    #[test]
+    fn check_code_refs_staleness_detects_changed_deleted_and_unchanged() {
+        let parent = TempDir::new().unwrap();
+        let repo_dir = parent.path().join("billing");
+        std::fs::create_dir(&repo_dir).unwrap();
+        git(&repo_dir, &["init"]);
+
+        std::fs::write(repo_dir.join("keep.rs"), "a\nb\nc\n").unwrap();
+        std::fs::write(repo_dir.join("mod.rs"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(repo_dir.join("gone.rs"), "bye\n").unwrap();
+        git(&repo_dir, &["add", "."]);
+        git(&repo_dir, &["commit", "-m", "v1"]);
+        let v1 = git(&repo_dir, &["rev-parse", "HEAD"]);
+        let v1_short = &v1[..7];
+
+        // Same commit fast path -> empty badges.
+        let refs_v1 = vec![
+            CodeRef {
+                id: 1,
+                item_id: 1,
+                comment_id: None,
+                ref_key: "keep.rs:1-2".into(),
+                commit_sha: v1.clone(),
+                path: "keep.rs".into(),
+                start_line: 1,
+                end_line: 2,
+                highlight_line: None,
+                content: "a\nb".into(),
+            },
+            CodeRef {
+                id: 2,
+                item_id: 1,
+                comment_id: None,
+                ref_key: "mod.rs:1-2".into(),
+                commit_sha: v1.clone(),
+                path: "mod.rs".into(),
+                start_line: 1,
+                end_line: 2,
+                highlight_line: None,
+                content: "one\ntwo".into(),
+            },
+            CodeRef {
+                id: 3,
+                item_id: 1,
+                comment_id: None,
+                ref_key: "gone.rs:1".into(),
+                commit_sha: v1.clone(),
+                path: "gone.rs".into(),
+                start_line: 1,
+                end_line: 1,
+                highlight_line: Some(1),
+                content: "bye".into(),
+            },
+        ];
+        assert!(check_code_refs_staleness(&repo_dir, &refs_v1).is_empty());
+
+        // Commit v2: keep.rs unchanged, mod.rs edited, gone.rs deleted.
+        std::fs::write(repo_dir.join("mod.rs"), "ONE\ntwo\nthree\n").unwrap();
+        std::fs::remove_file(repo_dir.join("gone.rs")).unwrap();
+        git(&repo_dir, &["add", "-A"]);
+        git(&repo_dir, &["commit", "-m", "v2"]);
+
+        let badges = check_code_refs_staleness(&repo_dir, &refs_v1);
+        assert!(!badges.contains_key(&1), "unchanged file must not be stale");
+        assert_eq!(
+            badges.get(&2).map(String::as_str),
+            Some(format!("changed since {v1_short}").as_str())
+        );
+        assert_eq!(
+            badges.get(&3).map(String::as_str),
+            Some(format!("changed since {v1_short}").as_str())
+        );
     }
 }

@@ -490,3 +490,260 @@ fn worker_round_trips_against_local_lored_and_reconnects() {
     ));
     flakey_worker.shutdown();
 }
+
+#[test]
+fn render_staleness_badge_edit_picker_and_draft_recovery_narrow_and_wide() {
+    use lore_client::tui::state::{DraftKind, EditPickerState, EditTarget, PendingDraft};
+
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let mut cache = ThreadRenderCache::default();
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let stale_reqs = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: sample_thread_detail(),
+    });
+    let stale_seq = match stale_reqs.as_slice() {
+        [WorkerRequest::CheckStaleness { seq, .. }] => *seq,
+        other => panic!("expected CheckStaleness, got {other:?}"),
+    };
+    let mut badges = std::collections::HashMap::new();
+    badges.insert(1, "changed since 9f4a21c".to_string());
+    let _ = app.handle_worker_event(WorkerEvent::StalenessChecked {
+        seq: stale_seq,
+        item_id: 42,
+        target: LoadTarget::ThreadView,
+        badges,
+    });
+
+    // Staleness badge rendered on card header (narrow and wide).
+    for (w, h) in [(80, 24), (140, 36)] {
+        let buf = render_to_buffer(&mut app, &mut cache, w, h);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("changed since 9f4a21c"),
+            "staleness badge missing at {w}x{h}: {text}"
+        );
+    }
+
+    // Edit Picker modal rendered on narrow & wide.
+    app.edit_picker = Some(EditPickerState {
+        targets: vec![
+            EditTarget {
+                label: "Item #42: Retry loop drops backoff".into(),
+                kind: DraftKind::EditItem {
+                    item_id: 42,
+                    repo: "billing".into(),
+                    original_title: "Retry loop drops backoff".into(),
+                    original_kind: ItemKind::Issue,
+                    original_tags: vec!["bug".into()],
+                    original_body: "body".into(),
+                },
+            },
+            EditTarget {
+                label: "Comment #10: Good catch".into(),
+                kind: DraftKind::EditComment {
+                    comment_id: 10,
+                    item_id: 42,
+                    repo: "billing".into(),
+                    original_body: "Good catch".into(),
+                },
+            },
+        ],
+        selected: 1,
+    });
+    for (w, h) in [(80, 24), (140, 36)] {
+        let buf = render_to_buffer(&mut app, &mut cache, w, h);
+        let text = buffer_text(&buf);
+        assert!(text.contains("Select target to edit"));
+        assert!(text.contains("Comment #10"));
+    }
+    app.edit_picker = None;
+
+    // Draft Recovery modal rendered on narrow & wide.
+    app.draft_recovery = Some(PendingDraft {
+        kind: DraftKind::Reply {
+            item_id: 42,
+            item_title: "Retry loop drops backoff".into(),
+            repo: "billing".into(),
+        },
+        draft_path: PathBuf::from("/tmp/lore-draft-123.md"),
+        error_message: "file not found".into(),
+    });
+    for (w, h) in [(80, 24), (140, 36)] {
+        let buf = render_to_buffer(&mut app, &mut cache, w, h);
+        let text = buffer_text(&buf);
+        assert!(text.contains("Draft Preserved"));
+        assert!(text.contains("/tmp/lore-draft-123.md"));
+        assert!(text.contains("file not found"));
+    }
+}
+
+#[test]
+fn worker_slice4_create_update_comments_and_staleness() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let repo_dir = dir.path().join("billing");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed", args);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init"]);
+    std::fs::write(repo_dir.join("lib.rs"), "line1\nline2\n").unwrap();
+    run_git(&["add", "lib.rs"]);
+    run_git(&["commit", "-m", "v1"]);
+    let sha1 = run_git(&["rev-parse", "HEAD"]);
+
+    std::fs::write(repo_dir.join("lib.rs"), "CHANGED\nline2\n").unwrap();
+    run_git(&["add", "lib.rs"]);
+    run_git(&["commit", "-m", "v2"]);
+
+    let lored = lored_bin();
+    let target = TransportTarget::LocalCommand {
+        program: lored.to_string_lossy().into_owned(),
+        args: vec![
+            "--db".into(),
+            db_path.to_string_lossy().into_owned(),
+            "--user".into(),
+            "alice".into(),
+        ],
+    };
+    let worker = TuiWorker::spawn(target);
+    let timeout = Duration::from_secs(5);
+
+    assert!(matches!(
+        worker.recv_timeout(timeout).unwrap(),
+        WorkerEvent::Connected { .. }
+    ));
+
+    // CreateItem.
+    worker.send(WorkerRequest::CreateItem {
+        seq: 1,
+        params: CreateItemParams {
+            repo: "billing".into(),
+            kind: ItemKind::Issue,
+            title: "Created via worker".into(),
+            body: "Hello".into(),
+            branch: Some("main".into()),
+            commit_sha: Some(sha1.clone()),
+            tags: vec!["bug".into()],
+            code_refs: vec![],
+        },
+    });
+    let item_id = match worker.recv_timeout(timeout).unwrap() {
+        WorkerEvent::ItemMutated {
+            seq: 1,
+            action: MutationKind::Created,
+            detail,
+        } => detail.item.id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    // UpdateItem + tags.
+    worker.send(WorkerRequest::UpdateItem {
+        seq: 2,
+        id: item_id,
+        title: Some("Edited title".into()),
+        body: Some("Edited body".into()),
+        kind: Some(ItemKind::Discussion),
+        code_refs: None,
+        tags: Some(vec!["rfc".into(), "ops".into()]),
+    });
+    match worker.recv_timeout(timeout).unwrap() {
+        WorkerEvent::ItemMutated {
+            seq: 2,
+            action: MutationKind::EditedItem,
+            detail,
+        } => {
+            assert_eq!(detail.item.title, "Edited title");
+            assert_eq!(detail.item.kind, ItemKind::Discussion);
+            assert_eq!(detail.tags, vec!["ops", "rfc"]);
+        }
+        other => panic!("expected EditedItem, got {other:?}"),
+    }
+
+    // AddComment.
+    worker.send(WorkerRequest::AddComment {
+        seq: 3,
+        item_id,
+        body: "First reply".into(),
+        code_refs: vec![],
+    });
+    let comment_id = match worker.recv_timeout(timeout).unwrap() {
+        WorkerEvent::CommentMutated {
+            seq: 3,
+            action: MutationKind::AddedComment,
+            comment,
+            ..
+        } => comment.comment.id,
+        other => panic!("expected AddedComment, got {other:?}"),
+    };
+
+    // UpdateComment.
+    worker.send(WorkerRequest::UpdateComment {
+        seq: 4,
+        id: comment_id,
+        item_id,
+        body: "Updated reply".into(),
+        code_refs: None,
+    });
+    match worker.recv_timeout(timeout).unwrap() {
+        WorkerEvent::CommentMutated {
+            seq: 4,
+            action: MutationKind::EditedComment,
+            comment,
+            ..
+        } => assert_eq!(comment.comment.body, "Updated reply"),
+        other => panic!("expected EditedComment, got {other:?}"),
+    }
+
+    // CheckStaleness detects changed line against v2 HEAD.
+    worker.send(WorkerRequest::CheckStaleness {
+        seq: 5,
+        item_id,
+        target: LoadTarget::ThreadView,
+        repo_root: repo_dir.clone(),
+        code_refs: vec![CodeRef {
+            id: 77,
+            item_id,
+            comment_id: None,
+            ref_key: "lib.rs:1".into(),
+            commit_sha: sha1.clone(),
+            path: "lib.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            highlight_line: Some(1),
+            content: "line1".into(),
+        }],
+    });
+    match worker.recv_timeout(timeout).unwrap() {
+        WorkerEvent::StalenessChecked { seq: 5, badges, .. } => {
+            assert_eq!(
+                badges.get(&77).map(String::as_str),
+                Some(format!("changed since {}", &sha1[..7]).as_str())
+            );
+        }
+        other => panic!("expected StalenessChecked, got {other:?}"),
+    }
+
+    worker.shutdown();
+}

@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -7,10 +9,7 @@ use lore_protocol::{ItemKind, ItemStatus, ListItemsFilter};
 use tempfile::TempDir;
 
 fn lored_bin() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_lore"))
-        .parent()
-        .expect("lore parent dir")
-        .join(format!("lored{}", std::env::consts::EXE_SUFFIX))
+    common::lored_bin().to_path_buf()
 }
 
 fn quote_shell_arg(s: &str) -> String {

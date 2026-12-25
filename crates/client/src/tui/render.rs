@@ -8,13 +8,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
-    ScrollbarState,
+    ScrollbarState, Wrap,
 };
 use unicode_width::UnicodeWidthChar;
 
 use crate::format::format_relative_time;
 use crate::tui::highlight::ThreadRenderCache;
-use crate::tui::state::{App, ConnectionState, InputMode, RepoScope, WIDE_SPLIT_THRESHOLD};
+use crate::tui::state::{
+    App, ConnectionState, EditPickerState, InputMode, PendingDraft, RepoScope, WIDE_SPLIT_THRESHOLD,
+};
 
 fn str_width(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
@@ -100,6 +102,10 @@ pub fn draw(
 
     if app.show_help {
         draw_help_overlay(frame, area);
+    } else if let Some(pending) = &app.draft_recovery {
+        draw_draft_recovery_overlay(frame, pending, area);
+    } else if let Some(picker) = &app.edit_picker {
+        draw_edit_picker_overlay(frame, picker, area);
     }
 }
 
@@ -431,7 +437,13 @@ fn draw_preview_pane(
     let meta_lines = build_compact_meta_lines(detail, now);
     frame.render_widget(Paragraph::new(meta_lines), meta_area);
 
-    let rendered = cache.get_or_render_preview(detail, feed_area.width, now);
+    let rendered = cache.get_or_render_preview(
+        detail,
+        feed_area.width,
+        &app.preview.stale_badges,
+        app.preview.stale_rev,
+        now,
+    );
     frame.render_widget(
         Paragraph::new(Text::from(rendered.lines.clone())),
         feed_area,
@@ -579,7 +591,14 @@ fn draw_thread_view(
 
     // Reserve 1 column for scrollbar when overflowing.
     let content_width = feed_inner.width.saturating_sub(1);
-    let rendered = cache.get_or_render_thread(&detail, content_width, thread.focused_ref, now);
+    let rendered = cache.get_or_render_thread(
+        &detail,
+        content_width,
+        thread.focused_ref,
+        &thread.stale_badges,
+        thread.stale_rev,
+        now,
+    );
     let total_lines = u16::try_from(rendered.lines.len()).unwrap_or(u16::MAX);
     let viewport_height = feed_inner.height;
     let ref_spans = rendered.ref_spans.clone();
@@ -648,10 +667,10 @@ fn draw_input_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let hints = match app.view {
         crate::tui::state::View::List => {
-            "j/k:nav Enter:open /:search a:repo Tab:kind s:status t:tag p:pin R:refresh ?:help q:quit"
+            "j/k:nav Enter:open n:new /:search a:repo Tab:kind s:status t:tag p:pin R:refresh ?:help q:quit"
         }
         crate::tui::state::View::Thread => {
-            "j/k:scroll x:close/reopen p:pin t:tags [/]:refs R:refresh ?:help q:back"
+            "j/k:scroll r:reply e:edit x:close/reopen p:pin t:tags y:copy [/]:refs o:open R:refresh ?:help q:back"
         }
     };
 
@@ -688,7 +707,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let modal_w = area.width.saturating_sub(4).clamp(40, 74).min(area.width);
-    let modal_h = area.height.saturating_sub(2).clamp(12, 22).min(area.height);
+    let modal_h = area.height.saturating_sub(2).clamp(12, 26).min(area.height);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
     let rect = Rect::new(x, y, modal_w, modal_h);
@@ -729,6 +748,10 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             Span::raw("Open selected thread"),
         ]),
         Line::from(vec![
+            Span::styled("  n           ", key_style),
+            Span::raw("New item in $EDITOR"),
+        ]),
+        Line::from(vec![
             Span::styled("  /           ", key_style),
             Span::raw("Full-text search (FTS5)"),
         ]),
@@ -751,16 +774,24 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             Span::raw("Scroll thread (Home/End jump)"),
         ]),
         Line::from(vec![
+            Span::styled("  r / e       ", key_style),
+            Span::raw("Reply / Edit own item or comment in $EDITOR"),
+        ]),
+        Line::from(vec![
             Span::styled("  x / p / t   ", key_style),
             Span::raw("Close-Reopen / Pin / Edit tags"),
+        ]),
+        Line::from(vec![
+            Span::styled("  y           ", key_style),
+            Span::raw("Copy 'Refs #<id>' to clipboard"),
         ]),
         Line::from(vec![
             Span::styled("  ] / [       ", key_style),
             Span::raw("Cycle focused @ref snippet card"),
         ]),
         Line::from(vec![
-            Span::styled("  n/r/e/o/y   ", key_style),
-            Span::raw("$EDITOR & clipboard (Slice 4)"),
+            Span::styled("  o           ", key_style),
+            Span::raw("Open focused @ref in $EDITOR +<line>"),
         ]),
     ];
 
@@ -770,4 +801,101 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Keybindings (press ? or Esc to close) ");
     frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_edit_picker_overlay(frame: &mut Frame<'_>, picker: &EditPickerState, area: Rect) {
+    let modal_w = area.width.saturating_sub(4).clamp(36, 72).min(area.width);
+    let desired_h = u16::try_from(picker.targets.len() + 4).unwrap_or(10);
+    let modal_h = area
+        .height
+        .saturating_sub(2)
+        .clamp(6, desired_h.clamp(6, 18))
+        .min(area.height);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let rect = Rect::new(x, y, modal_w, modal_h);
+
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(" Select target to edit (Enter: open, Esc: cancel) ");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let max_label_w = usize::from(inner.width).saturating_sub(3);
+    let rows: Vec<ListItem<'static>> = picker
+        .targets
+        .iter()
+        .map(|t| ListItem::new(truncate_ellipsis(&t.label, max_label_w)))
+        .collect();
+    let list = List::new(rows).highlight_symbol("▸ ").highlight_style(
+        Style::default()
+            .bg(Color::Rgb(45, 52, 68))
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default();
+    state.select(Some(picker.selected));
+    frame.render_stateful_widget(list, inner, &mut state);
+}
+
+fn draw_draft_recovery_overlay(frame: &mut Frame<'_>, pending: &PendingDraft, area: Rect) {
+    let modal_w = area.width.saturating_sub(4).clamp(40, 76).min(area.width);
+    let modal_h = area.height.saturating_sub(2).clamp(8, 12).min(area.height);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let rect = Rect::new(x, y, modal_w, modal_h);
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("Failed to submit {}: ", pending.kind.label()),
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                pending.error_message.clone(),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("Draft saved at: ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                pending.draft_path.display().to_string(),
+                Style::default().fg(Color::Cyan),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                "Enter / e",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Re-open in $EDITOR with error note   "),
+            Span::styled(
+                "Esc / q",
+                Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Keep file & dismiss"),
+        ]),
+    ];
+
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .title(" Draft Preserved ");
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        rect,
+    );
 }

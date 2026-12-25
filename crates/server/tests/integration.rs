@@ -4,8 +4,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use lore_protocol::{
-    CodeRefInput, ErrorCode, ItemKind, ItemStatus, ListItemsFilter, PROTOCOL_VERSION, RefRange,
-    Request, RequestEnvelope, Response, ResponseEnvelope, decode_ndjson_line, encode_ndjson_line,
+    CodeRefInput, CommitAction, ErrorCode, ItemKind, ItemStatus, ListItemsFilter, PROTOCOL_VERSION,
+    RefRange, Request, RequestEnvelope, Response, ResponseEnvelope, decode_ndjson_line,
+    encode_ndjson_line,
 };
 use tempfile::TempDir;
 
@@ -1095,4 +1096,251 @@ fn digest_over_ndjson_and_cli_subcommand() {
     assert!(slack.contains("*billing*"));
     assert!(slack.contains("Retry &lt;loop&gt;"));
     assert!(!slack.contains("*core*"));
+}
+
+#[test]
+fn ingest_hook_via_git_push_links_closes_and_is_idempotent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let bare_path = dir.path().join("billing.git");
+    let work_dir = dir.path().join("billing-work");
+    std::fs::create_dir_all(&bare_path).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Seed two open items: #1 (refs target) and #2 (fixes target).
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+    let item1 = match proc
+        .call(Request::CreateItem {
+            repo: "billing".into(),
+            kind: ItemKind::Issue,
+            title: "Track retry behavior".into(),
+            body: "body 1".into(),
+            branch: Some("main".into()),
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    let item2 = match proc
+        .call(Request::CreateItem {
+            repo: "billing".into(),
+            kind: ItemKind::Issue,
+            title: "Crash on empty queue".into(),
+            body: "body 2".into(),
+            branch: Some("main".into()),
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    let item1_initial_updated = item1.item.updated_at.clone();
+    assert!(proc.finish().success());
+
+    // Initialize bare repo and install real post-receive hook.
+    run_git(&bare_path, &["init", "--bare", "-b", "main"]);
+    let hook_path = bare_path.join("hooks").join("post-receive");
+    let lored_bin = env!("CARGO_BIN_EXE_lored");
+    let hook_script = format!(
+        "#!/bin/sh\nexec \"{lored_bin}\" ingest-hook --db \"{}\" --repo billing --git-dir \"$(pwd)\"\n",
+        db_path.display()
+    );
+    std::fs::write(&hook_path, hook_script).unwrap();
+    let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&hook_path, perms).unwrap();
+
+    // Clone, commit initial + Refs #1 + Fixes #2 + missing #9999, and push.
+    run_git(&work_dir, &["init", "-b", "main"]);
+    run_git(
+        &work_dir,
+        &["remote", "add", "origin", bare_path.to_str().unwrap()],
+    );
+
+    std::fs::write(work_dir.join("README.md"), "init\n").unwrap();
+    run_git(&work_dir, &["add", "README.md"]);
+    run_git(&work_dir, &["commit", "-m", "chore: initial"]);
+    run_git(&work_dir, &["push", "-u", "origin", "main"]);
+
+    std::fs::write(work_dir.join("retry.rs"), "fn retry() {}\n").unwrap();
+    run_git(&work_dir, &["add", "retry.rs"]);
+    run_git(
+        &work_dir,
+        &[
+            "commit",
+            "-m",
+            &format!("Add retry stub\n\nRefs #{}, also see #9999", item1.item.id),
+        ],
+    );
+    let refs_sha = run_git(&work_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    std::fs::write(work_dir.join("queue.rs"), "fn pop() {}\n").unwrap();
+    run_git(&work_dir, &["add", "queue.rs"]);
+    run_git(
+        &work_dir,
+        &[
+            "commit",
+            "-m",
+            &format!("Handle empty queue (Fixes #{})", item2.item.id),
+        ],
+    );
+    let fixes_sha = run_git(&work_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // Slight pause so updated_at strictly advances.
+    std::thread::sleep(Duration::from_millis(20));
+    run_git(&work_dir, &["push", "origin", "main"]);
+
+    // Verify commit links, status change, updated_at bump, and digest counts.
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+    let d1 = match proc.call(Request::GetItem { id: item1.item.id }).payload {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    assert_eq!(d1.item.status, ItemStatus::Open);
+    assert!(d1.item.updated_at > item1_initial_updated);
+    assert_eq!(d1.commit_links.len(), 1);
+    assert_eq!(d1.commit_links[0].commit_sha, refs_sha);
+    assert_eq!(d1.commit_links[0].action, CommitAction::Refs);
+
+    let d2 = match proc.call(Request::GetItem { id: item2.item.id }).payload {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    assert_eq!(d2.item.status, ItemStatus::Closed);
+    assert_eq!(d2.commit_links.len(), 1);
+    assert_eq!(d2.commit_links[0].commit_sha, fixes_sha);
+    assert_eq!(d2.commit_links[0].action, CommitAction::Fixes);
+
+    let report = match proc
+        .call(Request::Digest {
+            since_secs: 3600,
+            repo: Some("billing".into()),
+        })
+        .payload
+    {
+        Response::Digest { report } => report,
+        other => panic!("expected Digest, got {other:?}"),
+    };
+    let e2 = report.repos[0]
+        .entries
+        .iter()
+        .find(|e| e.id == item2.item.id)
+        .expect("item2 in digest");
+    assert!(e2.closed_in_window);
+    assert_eq!(e2.new_commit_link_count, 1);
+
+    // Manually reopen item #2, then push a new branch pointing at the same commit
+    // and re-run ingest-hook directly: must be idempotent and NOT re-close #2.
+    let reopened = match proc
+        .call(Request::SetItemStatus {
+            id: item2.item.id,
+            status: ItemStatus::Open,
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    let reopened_updated_at = reopened.item.updated_at.clone();
+    assert!(proc.finish().success());
+
+    // Push a new branch with one extra commit referencing #1 (oldrev = 0000...).
+    run_git(&work_dir, &["checkout", "-b", "feat/extra"]);
+    std::fs::write(work_dir.join("extra.rs"), "fn extra() {}\n").unwrap();
+    run_git(&work_dir, &["add", "extra.rs"]);
+    run_git(
+        &work_dir,
+        &[
+            "commit",
+            "-m",
+            &format!("Extra note see #{}", item1.item.id),
+        ],
+    );
+    let extra_sha = run_git(&work_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    run_git(&work_dir, &["push", "origin", "feat/extra"]);
+
+    // Branch deletion (newrev = 0000...) must exit 0 cleanly.
+    run_git(&work_dir, &["push", "origin", "--delete", "feat/extra"]);
+
+    // Re-run ingest-hook manually with malformed line + valid duplicate Fixes #2.
+    let zero_oid = "0".repeat(40);
+    let stdin_data = format!("bad malformed line\n{zero_oid} {fixes_sha} refs/heads/replay\n");
+    let mut hook_cmd = Command::new(lored_bin)
+        .args(["ingest-hook", "--db"])
+        .arg(&db_path)
+        .args(["--repo", "billing", "--git-dir"])
+        .arg(&bare_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ingest-hook");
+    hook_cmd
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_data.as_bytes())
+        .unwrap();
+    let hook_out = hook_cmd.wait_with_output().unwrap();
+    assert!(hook_out.status.success(), "ingest-hook must exit 0");
+    assert!(
+        hook_out.stdout.is_empty(),
+        "ingest-hook stdout must be empty"
+    );
+    let stderr_str = String::from_utf8_lossy(&hook_out.stderr);
+    assert!(stderr_str.contains("warning"), "expected warning on stderr");
+
+    // Verify no duplicate links and reopened #2 stayed Open with unchanged updated_at.
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+    let d1_after = match proc.call(Request::GetItem { id: item1.item.id }).payload {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    assert_eq!(d1_after.commit_links.len(), 2);
+    assert!(
+        d1_after
+            .commit_links
+            .iter()
+            .any(|l| l.commit_sha == extra_sha)
+    );
+
+    let d2_after = match proc.call(Request::GetItem { id: item2.item.id }).payload {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    assert_eq!(d2_after.commit_links.len(), 1);
+    assert_eq!(d2_after.item.status, ItemStatus::Open);
+    assert_eq!(d2_after.item.updated_at, reopened_updated_at);
+    assert!(proc.finish().success());
+
+    // Non-existent --git-dir must still exit 0 with warning on stderr.
+    let bad_dir_out = Command::new(lored_bin)
+        .args(["ingest-hook", "--db"])
+        .arg(&db_path)
+        .args(["--repo", "billing", "--git-dir"])
+        .arg(dir.path().join("does-not-exist.git"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(bad_dir_out.status.success());
+    assert!(bad_dir_out.stdout.is_empty());
+    assert!(!bad_dir_out.stderr.is_empty());
 }

@@ -1,0 +1,211 @@
+#![cfg(unix)]
+
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use termlens::{Key, Terminal};
+
+use common::{SmokeEnv, quote_shell_arg};
+
+const PTY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn spawn_lore_pty(
+    env: &SmokeEnv,
+    cols: u16,
+    rows: u16,
+    editor: Option<&Path>,
+) -> termlens::Result<Terminal> {
+    let mut builder = Terminal::builder()
+        .size(cols, rows)
+        .current_dir(&env.work_repo)
+        .env_clear()
+        .timeout(PTY_TIMEOUT);
+
+    for (key, val) in env.isolated_env() {
+        builder = builder.env(key, val);
+    }
+    if let Some(editor_path) = editor {
+        builder = builder
+            .env("EDITOR", editor_path)
+            .env("VISUAL", editor_path);
+    }
+
+    builder.spawn(env!("CARGO_BIN_EXE_lore"))
+}
+
+#[test]
+fn tui_create_ref_reply_close_and_quit() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    let fake_editor = env.write_executable_script(
+        "fake-editor-create-reply.sh",
+        "#!/bin/sh\n\
+         if grep -q '^title: \"\"' \"$1\"; then\n\
+           cat > \"$1\" <<'EOF'\n\
+---\n\
+title: \"PTY Created Issue\"\n\
+kind: issue\n\
+tags: [pty]\n\
+repo: billing\n\
+---\n\
+\n\
+Created from fake editor.\n\
+\n\
+@ref src/lib.rs:2-4\n\
+EOF\n\
+         else\n\
+           printf '\\nPTY reply body verified\\n' >> \"$1\"\n\
+         fi\n",
+    );
+
+    let mut t = spawn_lore_pty(&env, 100, 30, Some(&fake_editor))?;
+
+    // Wait for connected List View.
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("● smoke"))?;
+
+    // Create item via `$EDITOR`; `lore` auto-opens the created thread view.
+    t.send(Key::Char('n'))?;
+    t.wait_until(|s| s.contains("PTY Created Issue") && s.contains("Discussion"))?;
+
+    // Return to List View to confirm the new item is listed with its tag.
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions") && s.contains("PTY Created Issue") && s.contains("#pty")
+    })?;
+
+    // Open Thread View and verify snapshotted `@ref` header and code lines.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("Discussion")
+            && s.contains("src/lib.rs:2-4")
+            && s.contains("step_2")
+            && s.contains("step_3")
+            && s.contains("step_4")
+    })?;
+
+    // Append a reply via `$EDITOR` and verify it renders.
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| s.contains("PTY reply body verified"))?;
+
+    // Close the item.
+    t.send(Key::Char('x'))?;
+    t.wait_until(|s| s.contains("[closed]"))?;
+
+    // Back to List View, then quit cleanly.
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_fts5_search_and_wide_split_pane() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    env.lore_cmd()
+        .args(["new", "-t", "alpha", "Quasar retry timeout"])
+        .assert()
+        .success();
+    env.lore_cmd()
+        .args(["new", "-t", "beta", "Nebula schema plan"])
+        .assert()
+        .success();
+
+    let mut t = spawn_lore_pty(&env, 130, 30, None)?;
+
+    // Wide terminal (>= 120 cols) renders List + Preview split pane.
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions")
+            && s.contains("Preview #")
+            && s.contains("Quasar retry timeout")
+            && s.contains("Nebula schema plan")
+    })?;
+
+    // Activate FTS5 search bar and filter to the unique term.
+    t.send(Key::Char('/'))?;
+    t.wait_until(|s| s.contains("Search:"))?;
+
+    t.send_str("quasar")?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("/quasar")
+            && s.contains("1 item")
+            && s.contains("Quasar retry timeout")
+            && !s.contains("Nebula schema plan")
+    })?;
+
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_draft_preserved_on_invalid_ref() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    let marker = env.tmp_dir.join("draft_path.txt");
+    let marker_arg = quote_shell_arg(&marker.to_string_lossy());
+    let fake_editor = env.write_executable_script(
+        "fake-editor-bad-ref.sh",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s' \"$1\" > {marker_arg}\n\
+             cat > \"$1\" <<'EOF'\n\
+---\n\
+title: \"Broken Ref Issue\"\n\
+kind: issue\n\
+tags: []\n\
+repo: billing\n\
+---\n\
+\n\
+Draft content that must survive.\n\
+\n\
+@ref nonexistent/file.rs:1-5\n\
+EOF\n"
+        ),
+    );
+
+    let mut t = spawn_lore_pty(&env, 100, 30, Some(&fake_editor))?;
+
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("● smoke"))?;
+
+    t.send(Key::Char('n'))?;
+    t.wait_until(|s| s.contains("Draft Preserved") && s.contains("nonexistent/file.rs"))?;
+
+    let recorded = std::fs::read_to_string(&marker).expect("read recorded draft path");
+    let draft_path = Path::new(recorded.trim());
+    assert!(
+        draft_path.is_file(),
+        "draft file should exist at '{}'",
+        draft_path.display()
+    );
+    let draft_contents = std::fs::read_to_string(draft_path).expect("read preserved draft");
+    assert!(draft_contents.contains("Broken Ref Issue"));
+    assert!(draft_contents.contains("@ref nonexistent/file.rs:1-5"));
+
+    // Dismiss recovery overlay keeping the draft file intact on disk.
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Draft Preserved") && s.contains("Draft preserved at"))?;
+    assert!(
+        draft_path.is_file(),
+        "draft file must remain after dismissing recovery modal: '{}'",
+        draft_path.display()
+    );
+
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}

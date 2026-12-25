@@ -127,4 +127,10 @@ pub enum EditorError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("invalid frontmatter ({reason}) (draft preserved at '{}')", draft_path.display())]
+    FrontmatterParse { reason: String, draft_path: PathBuf },
+
+    #[error("file not found: '{}'", path.display())]
+    FileNotFound { path: PathBuf },
 }
