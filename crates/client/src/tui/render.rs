@@ -14,8 +14,10 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::format::format_relative_time;
 use crate::tui::highlight::ThreadRenderCache;
+use crate::tui::search::{has_any_match, highlight_str_spans, parse_search_terms};
 use crate::tui::state::{
-    App, ConnectionState, EditPickerState, InputMode, PendingDraft, RepoScope, WIDE_SPLIT_THRESHOLD,
+    App, ConnectionState, EditPickerState, InputMode, PendingDraft, RepoScope,
+    ThreadSearchOverride, WIDE_SPLIT_THRESHOLD,
 };
 
 const ACCENT_COLOR: Color = Color::Cyan;
@@ -282,6 +284,7 @@ fn format_list_row(
     item: &ItemSummary,
     width: usize,
     show_repo: bool,
+    search_terms: &[Vec<char>],
     now: DateTime<Utc>,
 ) -> ListItem<'static> {
     let pin_str = if item.pinned { "* " } else { "  " };
@@ -334,10 +337,12 @@ fn format_list_row(
 
     if show_repo && width >= 68 {
         let repo_part = truncate_ellipsis(&item.repo, 12);
-        spans.push(Span::styled(
-            format!("{repo_part} "),
+        spans.extend(highlight_str_spans(
+            &repo_part,
             Style::default().fg(Color::Cyan),
+            search_terms,
         ));
+        spans.push(Span::raw(" "));
     }
 
     let left_used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
@@ -369,9 +374,10 @@ fn format_list_row(
         let title_budget = middle_budget.saturating_sub(str_width(&clipped_tags) + 1);
         let clipped_title = truncate_ellipsis(&item.title, title_budget);
         let title_pad = title_budget.saturating_sub(str_width(&clipped_title));
-        spans.push(Span::styled(
-            clipped_title,
+        spans.extend(highlight_str_spans(
+            &clipped_title,
             Style::default().fg(Color::White),
+            search_terms,
         ));
         spans.push(Span::raw(" ".repeat(title_pad + 1)));
         spans.push(Span::styled(
@@ -381,9 +387,10 @@ fn format_list_row(
     } else {
         let clipped_title = truncate_ellipsis(&item.title, middle_budget);
         let title_pad = middle_budget.saturating_sub(str_width(&clipped_title));
-        spans.push(Span::styled(
-            clipped_title,
+        spans.extend(highlight_str_spans(
+            &clipped_title,
             Style::default().fg(Color::White),
+            search_terms,
         ));
         spans.push(Span::raw(" ".repeat(title_pad)));
     }
@@ -422,19 +429,32 @@ fn draw_items_list(
         return;
     }
 
-    // Reserve 2 columns for highlight symbol (`> `).
+    // Reserve 2 columns for highlight symbol (`▸ `).
     let row_width = usize::from(inner.width).saturating_sub(2);
+    let selected_style = Style::default()
+        .bg(Color::Rgb(45, 52, 68))
+        .add_modifier(Modifier::BOLD);
+    let search_terms = app
+        .filter
+        .search
+        .as_deref()
+        .map(parse_search_terms)
+        .unwrap_or_default();
     let rows: Vec<ListItem<'static>> = app
         .items
         .iter()
-        .map(|it| format_list_row(it, row_width, show_repo, now))
+        .enumerate()
+        .map(|(idx, it)| {
+            let item = format_list_row(it, row_width, show_repo, &search_terms, now);
+            if app.selected_idx == Some(idx) {
+                item.style(selected_style)
+            } else {
+                item
+            }
+        })
         .collect();
 
-    let list = List::new(rows).highlight_symbol("▸ ").highlight_style(
-        Style::default()
-            .bg(Color::Rgb(45, 52, 68))
-            .add_modifier(Modifier::BOLD),
-    );
+    let list = List::new(rows).highlight_symbol(Line::from(Span::styled("▸ ", selected_style)));
     let mut state = ListState::default();
     state.select(app.selected_idx);
     frame.render_stateful_widget(list, inner, &mut state);
@@ -449,15 +469,15 @@ fn draw_preview_pane(
     now: DateTime<Utc>,
 ) {
     app.preview.area = Some(area);
-    let title = match app.selected_item() {
-        Some(item) => format!(" Preview #{} — Enter to open ", item.id),
-        None => " Preview ".to_string(),
-    };
-    let block = pane_block(title, focused);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = Block::default().borders(Borders::ALL).inner(area);
 
     let Some(detail) = app.preview.detail.clone() else {
+        let title = match app.selected_item() {
+            Some(item) => format!(" Preview #{} — Enter to open ", item.id),
+            None => " Preview ".to_string(),
+        };
+        let block = pane_block(title, focused);
+        frame.render_widget(block, area);
         app.preview.reset_scroll();
         let msg = if app.preview.loading {
             "Loading preview…"
@@ -478,14 +498,17 @@ fn draw_preview_pane(
         return;
     };
 
-    let meta_lines = build_compact_meta_lines(&detail, now);
+    let search_query = app.filter.search.clone();
+    let search_terms = search_query
+        .as_deref()
+        .map(parse_search_terms)
+        .unwrap_or_default();
+    let meta_lines = build_compact_meta_lines(&detail, &search_terms, now);
     // Reserve one empty separator line below the metadata block (including tags when present)
     // so thread content never sits flush against the header, even while scrolling.
     let meta_height = u16::try_from(meta_lines.len() + 1).unwrap_or(4);
     let [meta_area, feed_area] =
         Layout::vertical([Constraint::Length(meta_height), Constraint::Min(1)]).areas(inner);
-
-    frame.render_widget(Paragraph::new(meta_lines), meta_area);
 
     // Reserve 1 column for scrollbar when overflowing.
     let content_width = feed_area.width.saturating_sub(1);
@@ -494,11 +517,37 @@ fn draw_preview_pane(
         content_width,
         &app.preview.stale_badges,
         app.preview.stale_rev,
+        search_query.as_deref(),
         now,
     );
     let total_lines = u16::try_from(rendered.lines.len()).unwrap_or(u16::MAX);
     let viewport_height = feed_area.height;
+    let match_count = rendered.match_spans.len();
     let lines = rendered.lines.clone();
+
+    let title = if !search_terms.is_empty() {
+        let meta_match = has_any_match(&detail.item.title, &search_terms)
+            || has_any_match(&detail.item.repo, &search_terms);
+        if match_count == 1 {
+            format!(" Preview #{} (1 match) — Enter to open ", detail.item.id)
+        } else if match_count > 1 {
+            format!(
+                " Preview #{} ({match_count} matches) — Enter to open ",
+                detail.item.id
+            )
+        } else if meta_match {
+            format!(
+                " Preview #{} (title match) — Enter to open ",
+                detail.item.id
+            )
+        } else {
+            format!(" Preview #{} — Enter to open ", detail.item.id)
+        }
+    } else {
+        format!(" Preview #{} — Enter to open ", detail.item.id)
+    };
+    frame.render_widget(pane_block(title, focused), area);
+    frame.render_widget(Paragraph::new(meta_lines), meta_area);
 
     app.preview.viewport_height = viewport_height;
     app.preview.total_lines = total_lines;
@@ -525,23 +574,26 @@ fn draw_preview_pane(
     }
 }
 
-fn build_compact_meta_lines(detail: &ThreadDetail, now: DateTime<Utc>) -> Vec<Line<'static>> {
+fn build_compact_meta_lines(
+    detail: &ThreadDetail,
+    search_terms: &[Vec<char>],
+    now: DateTime<Utc>,
+) -> Vec<Line<'static>> {
     let item = &detail.item;
     let (kind_str, kind_color) = kind_badge(item.kind);
-    let mut title_spans = vec![
-        Span::styled(
-            format!("#{} ", item.id),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            item.title.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let mut title_spans = vec![Span::styled(
+        format!("#{} ", item.id),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )];
+    title_spans.extend(highlight_str_spans(
+        &item.title,
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+        search_terms,
+    ));
     if item.pinned {
         title_spans.push(Span::styled(
             "  *pinned",
@@ -562,7 +614,13 @@ fn build_compact_meta_lines(detail: &ThreadDetail, now: DateTime<Utc>) -> Vec<Li
             status_style(item.status).add_modifier(Modifier::BOLD),
         ),
         Span::styled("  repo: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(item.repo.clone(), Style::default().fg(Color::Cyan)),
+    ];
+    info_spans.extend(highlight_str_spans(
+        &item.repo,
+        Style::default().fg(Color::Cyan),
+        search_terms,
+    ));
+    info_spans.extend([
         Span::styled("  by ", Style::default().fg(Color::DarkGray)),
         Span::styled(item.author.clone(), Style::default().fg(Color::White)),
         Span::styled(
@@ -572,7 +630,7 @@ fn build_compact_meta_lines(detail: &ThreadDetail, now: DateTime<Utc>) -> Vec<Li
             ),
             Style::default().fg(Color::DarkGray),
         ),
-    ];
+    ]);
     if let Some(branch) = &item.branch {
         info_spans.push(Span::styled(
             "  branch: ",
@@ -615,6 +673,11 @@ fn draw_thread_view(
     area: Rect,
     now: DateTime<Utc>,
 ) {
+    let active_search = app.active_thread_search().map(str::to_string);
+    let search_terms = active_search
+        .as_deref()
+        .map(parse_search_terms)
+        .unwrap_or_default();
     let Some(thread) = app.thread.as_ref() else {
         return;
     };
@@ -641,7 +704,13 @@ fn draw_thread_view(
         return;
     };
 
-    let meta_lines = build_compact_meta_lines(&detail, now);
+    let thread_loading = thread.loading;
+    let thread_focused_ref = thread.focused_ref;
+    let thread_stale_badges = thread.stale_badges.clone();
+    let thread_stale_rev = thread.stale_rev;
+    let thread_active_match = thread.active_match;
+
+    let meta_lines = build_compact_meta_lines(&detail, &search_terms, now);
     let meta_height = u16::try_from(meta_lines.len() + 2).unwrap_or(5);
     let [meta_area, feed_area] =
         Layout::vertical([Constraint::Length(meta_height), Constraint::Min(1)]).areas(area);
@@ -649,30 +718,40 @@ fn draw_thread_view(
     let meta_block = pane_block(format!(" #{} ", detail.item.id), false);
     frame.render_widget(Paragraph::new(meta_lines).block(meta_block), meta_area);
 
-    let feed_block = pane_block(
-        if thread.loading {
-            " Discussion (refreshing…) "
-        } else {
-            " Discussion "
-        },
-        focused,
-    );
-    let feed_inner = feed_block.inner(feed_area);
-    frame.render_widget(feed_block, feed_area);
-
+    let feed_inner = Block::default().borders(Borders::ALL).inner(feed_area);
     // Reserve 1 column for scrollbar when overflowing.
     let content_width = feed_inner.width.saturating_sub(1);
-    let rendered = cache.get_or_render_thread(
+    let mut rendered = cache.get_or_render_thread(
         &detail,
         content_width,
-        thread.focused_ref,
-        &thread.stale_badges,
-        thread.stale_rev,
+        thread_focused_ref,
+        &thread_stale_badges,
+        thread_stale_rev,
+        active_search.as_deref(),
+        thread_active_match,
         now,
     );
+    let clamped_active = if active_search.is_none() || rendered.match_spans.is_empty() {
+        None
+    } else {
+        thread_active_match.map(|i| i.min(rendered.match_spans.len() - 1))
+    };
+    if clamped_active != thread_active_match {
+        rendered = cache.get_or_render_thread(
+            &detail,
+            content_width,
+            thread_focused_ref,
+            &thread_stale_badges,
+            thread_stale_rev,
+            active_search.as_deref(),
+            clamped_active,
+            now,
+        );
+    }
     let total_lines = u16::try_from(rendered.lines.len()).unwrap_or(u16::MAX);
     let viewport_height = feed_inner.height;
     let ref_spans = rendered.ref_spans.clone();
+    let match_spans = rendered.match_spans.clone();
     let lines = rendered.lines.clone();
 
     let scroll = if let Some(thread_mut) = &mut app.thread {
@@ -681,11 +760,49 @@ fn draw_thread_view(
         thread_mut.total_lines = total_lines;
         thread_mut.ref_count = ref_spans.len();
         thread_mut.ref_spans = ref_spans;
+        thread_mut.match_spans = match_spans.clone();
+        thread_mut.active_match = clamped_active;
+        if thread_mut.pending_jump_to_first_match {
+            thread_mut.pending_jump_to_first_match = false;
+            thread_mut.ensure_active_match_visible();
+        }
         thread_mut.clamp_scroll();
         thread_mut.scroll
     } else {
         0
     };
+
+    let base_title = if thread_loading {
+        "Discussion (refreshing…)"
+    } else {
+        "Discussion"
+    };
+    let feed_title = match &active_search {
+        Some(q) if !search_terms.is_empty() => {
+            let suffix = if !match_spans.is_empty() {
+                match clamped_active {
+                    Some(i) => format!("({}/{})", i + 1, match_spans.len()),
+                    None => {
+                        let word = if match_spans.len() == 1 {
+                            "match"
+                        } else {
+                            "matches"
+                        };
+                        format!("({} {word})", match_spans.len())
+                    }
+                }
+            } else if has_any_match(&detail.item.title, &search_terms)
+                || has_any_match(&detail.item.repo, &search_terms)
+            {
+                "(title match)".to_string()
+            } else {
+                "(no matches)".to_string()
+            };
+            format!(" {base_title} · /{q} {suffix} ")
+        }
+        _ => format!(" {base_title} "),
+    };
+    frame.render_widget(pane_block(feed_title, focused), feed_area);
 
     let text_area = Rect {
         width: content_width,
@@ -710,6 +827,7 @@ fn draw_thread_view(
 fn draw_input_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let (prompt, buffer, cursor) = match &app.input {
         InputMode::Search { buffer, cursor, .. } => ("Search: ", buffer.as_str(), *cursor),
+        InputMode::ThreadSearch { buffer, cursor, .. } => ("Find: ", buffer.as_str(), *cursor),
         InputMode::TagFilter { buffer, cursor } => ("Filter tag: ", buffer.as_str(), *cursor),
         InputMode::EditTags { buffer, cursor, .. } => {
             ("Edit tags (comma-separated): ", buffer.as_str(), *cursor)
@@ -750,6 +868,9 @@ fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
         InputMode::Search { .. } => {
             return &[("Enter", "search"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
         }
+        InputMode::ThreadSearch { .. } => {
+            return &[("Enter", "find"), ("Esc", "cancel"), ("Ctrl+u", "clear")];
+        }
         InputMode::TagFilter { .. } => {
             return &[
                 ("Enter", "apply tag"),
@@ -766,13 +887,38 @@ fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
         }
         InputMode::None => {}
     }
+    let has_local_thread_search = app
+        .thread
+        .as_ref()
+        .is_some_and(|t| matches!(t.search_override, ThreadSearchOverride::Local(_)));
+    let has_thread_search = app.active_thread_search().is_some();
     if matches!(app.connection, ConnectionState::Disconnected { .. }) {
         return match app.view {
+            crate::tui::state::View::List if app.filter.search.is_some() => &[
+                ("R", "reconnect"),
+                ("j/k", "nav"),
+                ("?", "help"),
+                ("q/Esc", "clear search"),
+            ],
             crate::tui::state::View::List => &[
                 ("R", "reconnect"),
                 ("j/k", "nav"),
                 ("?", "help"),
                 ("q", "quit"),
+            ],
+            crate::tui::state::View::Thread if has_local_thread_search => &[
+                ("R", "reconnect"),
+                ("j/k", "scroll"),
+                ("n/N", "match"),
+                ("?", "help"),
+                ("q/Esc", "clear find"),
+            ],
+            crate::tui::state::View::Thread if has_thread_search => &[
+                ("R", "reconnect"),
+                ("j/k", "scroll"),
+                ("n/N", "match"),
+                ("?", "help"),
+                ("q", "back"),
             ],
             crate::tui::state::View::Thread => &[
                 ("R", "reconnect"),
@@ -783,6 +929,20 @@ fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
         };
     }
     match app.view {
+        crate::tui::state::View::List if app.filter.search.is_some() => &[
+            ("j/k", "nav"),
+            ("Enter", "open"),
+            ("n", "new"),
+            ("/", "search"),
+            ("a", "repo"),
+            ("Tab", "kind"),
+            ("s", "status"),
+            ("t", "tag"),
+            ("p", "pin"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q/Esc", "clear search"),
+        ],
         crate::tui::state::View::List => &[
             ("j/k", "nav"),
             ("Enter", "open"),
@@ -797,8 +957,41 @@ fn footer_hints(app: &App) -> &'static [(&'static str, &'static str)] {
             ("?", "help"),
             ("q", "quit"),
         ],
+        crate::tui::state::View::Thread if has_local_thread_search => &[
+            ("j/k", "scroll"),
+            ("/", "find"),
+            ("n/N", "match"),
+            ("r", "reply"),
+            ("e", "edit"),
+            ("x", "close/reopen"),
+            ("p", "pin"),
+            ("t", "tags"),
+            ("y", "copy"),
+            ("[/]", "refs"),
+            ("o", "open"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q/Esc", "clear find"),
+        ],
+        crate::tui::state::View::Thread if has_thread_search => &[
+            ("j/k", "scroll"),
+            ("/", "find"),
+            ("n/N", "match"),
+            ("r", "reply"),
+            ("e", "edit"),
+            ("x", "close/reopen"),
+            ("p", "pin"),
+            ("t", "tags"),
+            ("y", "copy"),
+            ("[/]", "refs"),
+            ("o", "open"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q", "back"),
+        ],
         crate::tui::state::View::Thread => &[
             ("j/k", "scroll"),
+            ("/", "find"),
             ("r", "reply"),
             ("e", "edit"),
             ("x", "close/reopen"),
@@ -903,7 +1096,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let modal_w = area.width.saturating_sub(4).clamp(40, 74).min(area.width);
-    let modal_h = area.height.saturating_sub(2).clamp(12, 26).min(area.height);
+    let modal_h = area.height.saturating_sub(2).clamp(12, 28).min(area.height);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
     let rect = Rect::new(x, y, modal_w, modal_h);
@@ -919,7 +1112,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from(Span::styled("Global", sec_style)),
         Line::from(vec![
             Span::styled("  q / Esc     ", key_style),
-            Span::raw("Back to List View / Quit"),
+            Span::raw("Clear search / Back to List View / Quit"),
         ]),
         Line::from(vec![
             Span::styled("  Ctrl+c      ", key_style),
@@ -968,6 +1161,14 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::from(vec![
             Span::styled("  j/k, PgUp/Dn", key_style),
             Span::raw("Scroll thread (Home/End jump)"),
+        ]),
+        Line::from(vec![
+            Span::styled("  /           ", key_style),
+            Span::raw("Find within thread"),
+        ]),
+        Line::from(vec![
+            Span::styled("  n / N       ", key_style),
+            Span::raw("Next / previous search match"),
         ]),
         Line::from(vec![
             Span::styled("  r / e       ", key_style),

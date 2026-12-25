@@ -20,6 +20,7 @@ use crate::editor::DraftFile;
 use crate::git::GitContext;
 use crate::transport::CreateItemParams;
 use crate::tui::highlight::collect_ordered_code_refs;
+use crate::tui::search::{has_any_match, parse_search_terms};
 use crate::tui::worker::{LoadTarget, MutationKind, WorkerEvent, WorkerRequest};
 
 /// Minimum terminal width (columns) to show the List + Thread Preview split pane.
@@ -160,6 +161,18 @@ impl ListFilterState {
     }
 }
 
+/// Per-thread override for the active search query highlighted inside Thread View.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ThreadSearchOverride {
+    /// Inherit the active List View search query (`filter.search`).
+    #[default]
+    Inherit,
+    /// Use a thread-local query entered via `/` inside Thread View.
+    Local(String),
+    /// Explicitly cleared inside Thread View while List View search remains intact.
+    Cleared,
+}
+
 /// Inline single-line prompt mode (`cursor` is a Unicode scalar / char index).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum InputMode {
@@ -169,6 +182,11 @@ pub enum InputMode {
         buffer: String,
         cursor: usize,
         previous: Option<String>,
+    },
+    ThreadSearch {
+        buffer: String,
+        cursor: usize,
+        previous: ThreadSearchOverride,
     },
     TagFilter {
         buffer: String,
@@ -362,6 +380,10 @@ pub struct ThreadState {
     pub focused_ref: Option<usize>,
     pub ref_count: usize,
     pub ref_spans: Vec<(u16, u16)>,
+    pub search_override: ThreadSearchOverride,
+    pub active_match: Option<usize>,
+    pub match_spans: Vec<(u16, u16)>,
+    pub pending_jump_to_first_match: bool,
     pub stale_badges: HashMap<i64, String>,
     pub stale_rev: u64,
     pub total_lines: u16,
@@ -379,6 +401,10 @@ impl ThreadState {
             focused_ref: None,
             ref_count: 0,
             ref_spans: Vec::new(),
+            search_override: ThreadSearchOverride::Inherit,
+            active_match: None,
+            match_spans: Vec::new(),
+            pending_jump_to_first_match: false,
             stale_badges: HashMap::new(),
             stale_rev: 0,
             total_lines: 0,
@@ -396,6 +422,10 @@ impl ThreadState {
             focused_ref: None,
             ref_count: 0,
             ref_spans: Vec::new(),
+            search_override: ThreadSearchOverride::Inherit,
+            active_match: None,
+            match_spans: Vec::new(),
+            pending_jump_to_first_match: false,
             stale_badges: HashMap::new(),
             stale_rev: 0,
             total_lines: 0,
@@ -413,6 +443,10 @@ impl ThreadState {
             focused_ref: None,
             ref_count: 0,
             ref_spans: Vec::new(),
+            search_override: ThreadSearchOverride::Inherit,
+            active_match: None,
+            match_spans: Vec::new(),
+            pending_jump_to_first_match: false,
             stale_badges: HashMap::new(),
             stale_rev: 0,
             total_lines: 0,
@@ -427,6 +461,26 @@ impl ThreadState {
 
     pub fn clamp_scroll(&mut self) {
         self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    pub fn ensure_active_match_visible(&mut self) {
+        let Some(idx) = self.active_match else {
+            return;
+        };
+        let Some(&(start, end)) = self.match_spans.get(idx) else {
+            return;
+        };
+        if self.viewport_height == 0 {
+            self.scroll = start;
+            return;
+        }
+        let view_top = self.scroll;
+        let view_bottom = self.scroll.saturating_add(self.viewport_height);
+        if start < view_top || end >= view_bottom {
+            let context = self.viewport_height / 3;
+            self.scroll = start.saturating_sub(context);
+        }
+        self.clamp_scroll();
     }
 
     pub fn ensure_focused_ref_visible(&mut self) {
@@ -583,6 +637,18 @@ impl App {
 
     pub fn selected_item(&self) -> Option<&ItemSummary> {
         self.selected_idx.and_then(|idx| self.items.get(idx))
+    }
+
+    /// Returns the effective search query currently active in Thread View, if any.
+    pub fn active_thread_search(&self) -> Option<&str> {
+        let Some(thread) = &self.thread else {
+            return self.filter.search.as_deref();
+        };
+        match &thread.search_override {
+            ThreadSearchOverride::Inherit => self.filter.search.as_deref(),
+            ThreadSearchOverride::Local(q) => Some(q.as_str()),
+            ThreadSearchOverride::Cleared => None,
+        }
     }
 
     fn alloc_seq(&mut self) -> u64 {
@@ -1001,10 +1067,16 @@ impl App {
     fn handle_input_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
         match key.code {
             KeyCode::Esc => {
-                if let InputMode::Search { previous, .. } =
-                    std::mem::replace(&mut self.input, InputMode::None)
-                {
-                    self.filter.search = previous;
+                match std::mem::replace(&mut self.input, InputMode::None) {
+                    InputMode::Search { previous, .. } => {
+                        self.filter.search = previous;
+                    }
+                    InputMode::ThreadSearch { previous, .. } => {
+                        if let Some(thread) = &mut self.thread {
+                            thread.search_override = previous;
+                        }
+                    }
+                    InputMode::TagFilter { .. } | InputMode::EditTags { .. } | InputMode::None => {}
                 }
                 self.status = None;
                 Vec::new()
@@ -1081,6 +1153,28 @@ impl App {
                 };
                 vec![self.request_list()]
             }
+            InputMode::ThreadSearch { buffer, .. } => {
+                let trimmed = buffer.trim();
+                if let Some(thread) = &mut self.thread {
+                    if !trimmed.is_empty() {
+                        let q = trimmed.to_string();
+                        thread.search_override = ThreadSearchOverride::Local(q.clone());
+                        thread.active_match = Some(0);
+                        thread.pending_jump_to_first_match = true;
+                        self.status = Some(StatusMessage::info(format!("Find: {q}")));
+                    } else {
+                        thread.search_override = if self.filter.search.is_some() {
+                            ThreadSearchOverride::Cleared
+                        } else {
+                            ThreadSearchOverride::Inherit
+                        };
+                        thread.active_match = None;
+                        thread.pending_jump_to_first_match = false;
+                        self.status = Some(StatusMessage::info("Search cleared"));
+                    }
+                }
+                Vec::new()
+            }
             InputMode::TagFilter { buffer, cursor } => {
                 let trimmed = buffer.trim();
                 if trimmed.is_empty() {
@@ -1138,6 +1232,11 @@ impl App {
     fn handle_list_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
+                if self.filter.search.is_some() {
+                    self.filter.search = None;
+                    self.status = Some(StatusMessage::info("Search cleared"));
+                    return vec![self.request_list()];
+                }
                 self.should_quit = true;
                 Vec::new()
             }
@@ -1178,13 +1277,17 @@ impl App {
                     return Vec::new();
                 };
                 self.preview.pending_fetch = None;
-                let thread = if self.preview.item_id == Some(id)
+                let mut thread = if self.preview.item_id == Some(id)
                     && let Some(detail) = self.preview.detail.clone()
                 {
                     ThreadState::from_cached(detail)
                 } else {
                     ThreadState::loading(id)
                 };
+                if self.filter.search.is_some() {
+                    thread.active_match = Some(0);
+                    thread.pending_jump_to_first_match = true;
+                }
                 self.thread = Some(thread);
                 self.view = View::Thread;
                 self.status = None;
@@ -1292,6 +1395,23 @@ impl App {
     fn handle_thread_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
+                if self
+                    .thread
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.search_override, ThreadSearchOverride::Local(_)))
+                {
+                    if let Some(thread) = &mut self.thread {
+                        thread.search_override = if self.filter.search.is_some() {
+                            ThreadSearchOverride::Cleared
+                        } else {
+                            ThreadSearchOverride::Inherit
+                        };
+                        thread.active_match = None;
+                        thread.pending_jump_to_first_match = false;
+                    }
+                    self.status = Some(StatusMessage::info("Search cleared"));
+                    return Vec::new();
+                }
                 self.view = View::List;
                 self.status = None;
                 let connected = matches!(self.connection, ConnectionState::Connected { .. });
@@ -1302,6 +1422,27 @@ impl App {
                     return Vec::new();
                 }
                 self.sync_preview_on_enter_list(connected)
+            }
+            KeyCode::Char('/') => {
+                if let Some(previous) = self.thread.as_ref().map(|t| t.search_override.clone()) {
+                    let buf = self.active_thread_search().unwrap_or_default().to_string();
+                    let cursor = buf.chars().count();
+                    self.input = InputMode::ThreadSearch {
+                        buffer: buf,
+                        cursor,
+                        previous,
+                    };
+                    self.status = None;
+                }
+                Vec::new()
+            }
+            KeyCode::Char('n') => {
+                self.cycle_search_match(true);
+                Vec::new()
+            }
+            KeyCode::Char('N') => {
+                self.cycle_search_match(false);
+                Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(thread) = &mut self.thread {
@@ -1539,6 +1680,55 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn cycle_search_match(&mut self, forward: bool) {
+        let Some(query) = self.active_thread_search().map(str::to_string) else {
+            self.status = Some(StatusMessage::info("No active search (press / to search)"));
+            return;
+        };
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        if thread.match_spans.is_empty() {
+            let terms = parse_search_terms(&query);
+            let meta_match = thread.detail.as_ref().is_some_and(|d| {
+                has_any_match(&d.item.title, &terms) || has_any_match(&d.item.repo, &terms)
+            });
+            self.status = Some(StatusMessage::info(if meta_match {
+                "Match in title only".to_string()
+            } else {
+                format!("No matches for '{query}'")
+            }));
+            return;
+        }
+        let len = thread.match_spans.len();
+        let (next, wrapped) = match (thread.active_match, forward) {
+            (None, true) => (0, false),
+            (None, false) => (len - 1, false),
+            (Some(i), true) => {
+                if i + 1 >= len {
+                    (0, len > 1)
+                } else {
+                    (i + 1, false)
+                }
+            }
+            (Some(i), false) => {
+                if i == 0 {
+                    (len - 1, len > 1)
+                } else {
+                    (i - 1, false)
+                }
+            }
+        };
+        thread.active_match = Some(next);
+        thread.pending_jump_to_first_match = false;
+        thread.ensure_active_match_visible();
+        self.status = Some(StatusMessage::info(if wrapped {
+            format!("Match {}/{} (wrapped)", next + 1, len)
+        } else {
+            format!("Match {}/{}", next + 1, len)
+        }));
     }
 
     fn cycle_focused_ref(&mut self, forward: bool) {
@@ -2053,6 +2243,7 @@ fn upsert_comment(detail: &mut ThreadDetail, comment: CommentDetail) {
 fn input_buffer_mut(mode: &mut InputMode) -> (&mut String, &mut usize) {
     match mode {
         InputMode::Search { buffer, cursor, .. }
+        | InputMode::ThreadSearch { buffer, cursor, .. }
         | InputMode::TagFilter { buffer, cursor }
         | InputMode::EditTags { buffer, cursor, .. } => (buffer, cursor),
         InputMode::None => unreachable!("caller checks InputMode != None"),
@@ -3214,5 +3405,198 @@ mod tests {
         let _ = app.handle_key(key(KeyCode::Char('j')));
         let _ = app.flush_preview_debounce();
         assert_eq!(app.preview.scroll, 0);
+    }
+
+    #[test]
+    fn list_search_exit_with_q_and_esc_and_ctrl_c_quits() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+
+        // Submit search query.
+        let _ = app.handle_key(key(KeyCode::Char('/')));
+        for ch in "backoff".chars() {
+            let _ = app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let reqs = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.filter.search.as_deref(), Some("backoff"));
+        assert!(matches!(
+            reqs.as_slice(),
+            [WorkerRequest::ListItems { filter, .. }] if filter.search.as_deref() == Some("backoff")
+        ));
+
+        // Pressing `q` clears active search instead of quitting.
+        let clear_reqs = app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert_eq!(app.filter.search, None);
+        assert!(matches!(
+            clear_reqs.as_slice(),
+            [WorkerRequest::ListItems { filter, .. }] if filter.search.is_none()
+        ));
+        assert_eq!(app.status.as_ref().unwrap().text, "Search cleared");
+
+        // Second `q` with no active search quits.
+        let _ = app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+
+        // Repeat with `Esc` clearing search, and verify `Ctrl+c` quits immediately.
+        let mut app2 = App::new(Some(sample_git_ctx("billing")), None);
+        let _ = app2.handle_key(key(KeyCode::Char('/')));
+        for ch in "retry".chars() {
+            let _ = app2.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = app2.handle_key(key(KeyCode::Enter));
+        let esc_reqs = app2.handle_key(key(KeyCode::Esc));
+        assert!(!app2.should_quit);
+        assert_eq!(app2.filter.search, None);
+        assert!(matches!(
+            esc_reqs.as_slice(),
+            [WorkerRequest::ListItems { filter, .. }] if filter.search.is_none()
+        ));
+
+        let _ = app2.handle_key(key(KeyCode::Char('/')));
+        let _ = app2.handle_key(key(KeyCode::Char('x')));
+        let _ = app2.handle_key(key(KeyCode::Enter));
+        let _ = app2.handle_key(ctrl('c'));
+        assert!(app2.should_quit);
+    }
+
+    #[test]
+    fn thread_search_inherit_local_find_jump_wrap_and_exit() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: app.list_seq,
+            items: vec![sample_summary(1, false)],
+        });
+
+        // Submit list search and open thread #1.
+        let _ = app.handle_key(key(KeyCode::Char('/')));
+        for ch in "backoff".chars() {
+            let _ = app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = app.handle_key(key(KeyCode::Enter));
+        let _ = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.view, View::Thread);
+        assert_eq!(app.active_thread_search(), Some("backoff"));
+        let thread = app.thread.as_mut().unwrap();
+        assert_eq!(thread.active_match, Some(0));
+        assert!(thread.pending_jump_to_first_match);
+
+        // Simulate rendered match spans across a tall thread.
+        thread.viewport_height = 10;
+        thread.total_lines = 60;
+        thread.match_spans = vec![(5, 5), (25, 25), (45, 45)];
+        thread.scroll = 0;
+
+        // `n` advances to Match 2/3 and scrolls it into view with context.
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        let t = app.thread.as_ref().unwrap();
+        assert_eq!(t.active_match, Some(1));
+        assert_eq!(t.scroll, 22); // 25 - (10 / 3)
+        assert_eq!(app.status.as_ref().unwrap().text, "Match 2/3");
+
+        // `n` -> 3/3, then wraps -> 1/3.
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.thread.as_ref().unwrap().active_match, Some(2));
+        assert_eq!(app.status.as_ref().unwrap().text, "Match 3/3");
+
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.thread.as_ref().unwrap().active_match, Some(0));
+        assert_eq!(app.status.as_ref().unwrap().text, "Match 1/3 (wrapped)");
+
+        // `N` wraps backward -> 3/3.
+        let _ = app.handle_key(key(KeyCode::Char('N')));
+        assert_eq!(app.thread.as_ref().unwrap().active_match, Some(2));
+        assert_eq!(app.status.as_ref().unwrap().text, "Match 3/3 (wrapped)");
+
+        // Open thread-local `/` find, test Esc restoring previous, then commit local query.
+        let _ = app.handle_key(key(KeyCode::Char('/')));
+        assert!(matches!(app.input, InputMode::ThreadSearch { .. }));
+        let _ = app.handle_key(ctrl('u'));
+        for ch in "temp".chars() {
+            let _ = app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.active_thread_search(), Some("backoff"));
+
+        let _ = app.handle_key(key(KeyCode::Char('/')));
+        let _ = app.handle_key(ctrl('u'));
+        for ch in "local".chars() {
+            let _ = app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.active_thread_search(), Some("local"));
+        assert_eq!(
+            app.thread.as_ref().unwrap().search_override,
+            ThreadSearchOverride::Local("local".into())
+        );
+        assert_eq!(app.thread.as_ref().unwrap().active_match, Some(0));
+        assert!(app.thread.as_ref().unwrap().pending_jump_to_first_match);
+
+        // `q` clears local search first without leaving Thread View.
+        let _ = app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.view, View::Thread);
+        assert_eq!(app.active_thread_search(), None);
+        assert_eq!(
+            app.thread.as_ref().unwrap().search_override,
+            ThreadSearchOverride::Cleared
+        );
+        assert_eq!(app.filter.search.as_deref(), Some("backoff"));
+
+        // Second `q` returns to List View with List View search still intact.
+        let _ = app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.view, View::List);
+        assert_eq!(app.filter.search.as_deref(), Some("backoff"));
+    }
+
+    #[test]
+    fn thread_search_no_match_and_title_only_status_messages() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), Some(7));
+        let mut detail = sample_detail(7, ItemStatus::Open, false, vec![]);
+        detail.item.title = "SpecialTitleToken".into();
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.thread_seq,
+            target: LoadTarget::ThreadView,
+            detail,
+        });
+
+        // No active search message.
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.status.as_ref().unwrap().text,
+            "No active search (press / to search)"
+        );
+
+        // Title-only match message.
+        let _ = app.handle_key(key(KeyCode::Char('/')));
+        for ch in "specialtitle".chars() {
+            let _ = app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = app.handle_key(key(KeyCode::Enter));
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.status.as_ref().unwrap().text, "Match in title only");
+
+        // No match anywhere message.
+        let _ = app.handle_key(key(KeyCode::Char('/')));
+        let _ = app.handle_key(ctrl('u'));
+        for ch in "nonexistent_xyz".chars() {
+            let _ = app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = app.handle_key(key(KeyCode::Enter));
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.status.as_ref().unwrap().text,
+            "No matches for 'nonexistent_xyz'"
+        );
     }
 }

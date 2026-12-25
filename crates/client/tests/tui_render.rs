@@ -917,7 +917,7 @@ fn rounded_borders_and_focus_highlighting_across_views_and_widths() {
         Color::DarkGray,
         "wide list behind help",
     );
-    let help_modal = Rect::new((140 - 74) / 2, (36 - 26) / 2, 74, 26);
+    let help_modal = Rect::new((140 - 74) / 2, (36 - 28) / 2, 74, 28);
     assert_rounded_box_color(&help_buf, help_modal, Color::Cyan, "help modal");
     app.show_help = false;
 
@@ -1848,5 +1848,227 @@ fn wide_preview_leaves_blank_line_between_metadata_and_content() {
     assert!(
         row_slice(&untagged_buf, preview_rect.y + 4, px_start, px_end).contains("Root cause"),
         "expected thread content to begin at preview y+4 for untagged item"
+    );
+}
+
+#[test]
+fn search_highlights_list_preview_thread_auto_jump_and_exit() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+    let conn_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = conn_reqs
+        .iter()
+        .find_map(|r| match r {
+            WorkerRequest::ListItems { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .expect("list request");
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+
+    // Submit search for "backoff" (matches #42 title, body, and @ref code line).
+    let _ = app.handle_key(key(KeyCode::Char('/')));
+    for ch in "backoff".chars() {
+        let _ = app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let _ = app.handle_key(key(KeyCode::Enter));
+    app.status = None;
+
+    // Load wide preview for #42.
+    let preview_reqs = app.on_resize(140);
+    let preview_seq = preview_reqs
+        .iter()
+        .chain(app.flush_preview_debounce().iter())
+        .find_map(|r| match r {
+            WorkerRequest::GetItem {
+                seq,
+                target: LoadTarget::PreviewPane,
+                ..
+            } => Some(*seq),
+            _ => None,
+        })
+        .expect("preview request");
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: sample_thread_detail(),
+    });
+
+    let wide_buf = render_to_buffer(&mut app, &mut cache, 140, 30);
+    let wide_text = buffer_text(&wide_buf);
+    // Preview header displays match count (body line + 2 @ref lines = 3 matches).
+    assert!(
+        wide_text.contains("Preview #42 (3 matches)"),
+        "expected match count in preview title, got:\n{wide_text}"
+    );
+    // List footer displays q/Esc:clear search.
+    assert!(
+        row_text(&wide_buf, 29).contains("q/Esc:clear search"),
+        "expected clear search footer hint: {:?}",
+        row_text(&wide_buf, 29)
+    );
+    // Selected list row highlights matched "backoff" in yellow bg + black fg.
+    let narrow_buf = render_to_buffer(&mut app, &mut cache, 100, 30);
+    let list_row = (0..narrow_buf.area.height)
+        .find(|&y| row_text(&narrow_buf, y).contains("Retry loop drops backoff"))
+        .expect("selected list row present");
+    let list_row_str = row_text(&narrow_buf, list_row);
+    let match_col = list_row_str.find("backoff").expect("backoff in list row") as u16;
+    assert_eq!(narrow_buf[(match_col, list_row)].bg, Color::Yellow);
+    assert_eq!(narrow_buf[(match_col, list_row)].fg, Color::Black);
+
+    // Open Thread View with tall filler so Match 1 is below the initial viewport.
+    let mut tall = sample_thread_detail();
+    let filler = (1..=35)
+        .map(|i| format!("Filler line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    tall.item.body =
+        format!("{filler}\n\nFirst backoff hit.\n\nSecond backoff hit.\n\n@ref src/sync.rs:11");
+    let open_reqs = app.handle_key(key(KeyCode::Enter));
+    let thread_seq = open_reqs
+        .iter()
+        .find_map(|r| match r {
+            WorkerRequest::GetItem {
+                seq,
+                target: LoadTarget::ThreadView,
+                ..
+            } => Some(*seq),
+            _ => None,
+        })
+        .expect("thread request");
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: thread_seq,
+        target: LoadTarget::ThreadView,
+        detail: tall,
+    });
+
+    // First frame auto-jumps straight to Match 1 with orange active highlight and (1/4).
+    let thread_buf = render_to_buffer(&mut app, &mut cache, 100, 20);
+    let thread_text = buffer_text(&thread_buf);
+    assert!(
+        thread_text.contains("Discussion · /backoff (1/4)"),
+        "expected active match counter in Discussion title, got:\n{thread_text}"
+    );
+    assert!(
+        app.thread.as_ref().unwrap().scroll > 0,
+        "expected auto-jump to scroll down to first match"
+    );
+    let has_active_orange = (0..thread_buf.area.height).any(|y| {
+        (0..thread_buf.area.width).any(|x| {
+            let cell = &thread_buf[(x, y)];
+            cell.bg == Color::Rgb(255, 150, 50)
+                && cell.fg == Color::Black
+                && cell.modifier.contains(Modifier::UNDERLINED)
+        })
+    });
+    assert!(
+        has_active_orange,
+        "expected active match with orange bg and underline"
+    );
+    let has_passive_yellow = (0..thread_buf.area.height).any(|y| {
+        (0..thread_buf.area.width).any(|x| {
+            let cell = &thread_buf[(x, y)];
+            cell.bg == Color::Yellow && cell.fg == Color::Black
+        })
+    });
+    assert!(
+        has_passive_yellow,
+        "expected passive matches with yellow bg"
+    );
+
+    // Step forward with `n` -> (2/4).
+    let _ = app.handle_key(key(KeyCode::Char('n')));
+    let step_buf = render_to_buffer(&mut app, &mut cache, 100, 20);
+    assert!(buffer_text(&step_buf).contains("Discussion · /backoff (2/4)"));
+
+    // Local `/` find sets Find: prompt and `q` clears local find before leaving thread.
+    let _ = app.handle_key(key(KeyCode::Char('/')));
+    let prompt_buf = render_to_buffer(&mut app, &mut cache, 100, 20);
+    assert!(buffer_text(&prompt_buf).contains("Find: backoff"));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for ch in "\"Filler line 01\"".chars() {
+        let _ = app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let _ = app.handle_key(key(KeyCode::Enter));
+    app.status = None;
+    let local_buf = render_to_buffer(&mut app, &mut cache, 140, 20);
+    let local_text = buffer_text(&local_buf);
+    assert!(local_text.contains("Discussion · /\"Filler line 01\" (1/1)"));
+    assert!(local_text.contains("q/Esc:clear find"));
+
+    // `q` clears local find without leaving Thread View.
+    let _ = app.handle_key(key(KeyCode::Char('q')));
+    assert_eq!(app.view, View::Thread);
+    let cleared_local_buf = render_to_buffer(&mut app, &mut cache, 100, 20);
+    assert!(!buffer_text(&cleared_local_buf).contains("Filler line 01 ("));
+
+    // Second `q` returns to List View keeping `/backoff` search active.
+    let _ = app.handle_key(key(KeyCode::Char('q')));
+    assert_eq!(app.view, View::List);
+    assert_eq!(app.filter.search.as_deref(), Some("backoff"));
+
+    // `q` in List View clears search instead of quitting.
+    let _ = app.handle_key(key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
+    assert_eq!(app.filter.search, None);
+}
+
+#[test]
+fn thread_view_highlights_wrapped_quoted_phrase_as_single_match() {
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let mut cache = ThreadRenderCache::default();
+    let mut detail = sample_thread_detail();
+    detail.code_refs.clear();
+    detail.comments.clear();
+    detail.commit_links.clear();
+    // Place "alpha beta" right across the wrap boundary of width 47 (50 cols - 2 border - 1 scrollbar).
+    detail.item.body = "0123456789 0123456789 0123456789 0123456 alpha beta end".into();
+
+    let conn_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let thread_seq = conn_reqs
+        .iter()
+        .find_map(|r| match r {
+            WorkerRequest::GetItem {
+                seq,
+                target: LoadTarget::ThreadView,
+                ..
+            } => Some(*seq),
+            _ => None,
+        })
+        .expect("thread request");
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: thread_seq,
+        target: LoadTarget::ThreadView,
+        detail,
+    });
+
+    let _ = app.handle_key(key(KeyCode::Char('/')));
+    for ch in "\"alpha beta\"".chars() {
+        let _ = app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let _ = app.handle_key(key(KeyCode::Enter));
+
+    let buf = render_to_buffer(&mut app, &mut cache, 50, 18);
+    let text = buffer_text(&buf);
+    assert!(
+        text.contains("(1/1)"),
+        "wrapped quoted phrase should count as a single match, got:\n{text}"
+    );
+    let thread = app.thread.as_ref().unwrap();
+    assert_eq!(thread.match_spans.len(), 1);
+    let (start_row, end_row) = thread.match_spans[0];
+    assert!(
+        end_row > start_row,
+        "expected match span to cross wrapped lines: {:?}",
+        thread.match_spans
     );
 }

@@ -155,7 +155,7 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 
 | Key | Action |
 | :--- | :--- |
-| `q` / `Esc` | Close active overlay/input, return to List View from Thread View, or quit from List View |
+| `q` / `Esc` | Close active overlay/input, clear active search (List View or local thread find), return to List View from Thread View, or quit from List View |
 | `Ctrl+c` | Quit immediately from any view or modal |
 | `?` | Toggle help overlay |
 | `R` | Refresh current view from server, or reconnect when disconnected |
@@ -168,7 +168,7 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 | `Home` / `End` | Jump to first / last item |
 | `Enter` | Open selected thread |
 | `n` | Compose new item in `$EDITOR` (auto-opens the new Thread View on submit) |
-| `/` | Open FTS5 search bar (executes on `Enter`) |
+| `/` | Open FTS5 search bar (executes on `Enter`; matching terms highlight across List, Preview, and Thread views; press `q` or `Esc` in List View to clear search) |
 | `a` | Toggle Current Repo vs. `All Repos` |
 | `Tab` | Cycle kind filter (`all kinds` → `issues` → `discussions`) |
 | `s` | Cycle status filter (`open` → `closed` → `all status`) |
@@ -182,6 +182,8 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 | `j` / `k`, `Down` / `Up` | Scroll thread line by line |
 | `PgDn` / `PgUp` | Scroll by viewport height minus 2 lines |
 | `Home` / `End` | Jump to top / bottom of thread |
+| `/` | Find within thread (local highlight & jump; press `q`/`Esc` to clear local find first) |
+| `n` / `N` | Jump to next / previous search match (wraps around; auto-jumps to match 1 on thread open) |
 | `r` | Reply to thread in `$EDITOR` |
 | `e` | Edit your own item or comment in `$EDITOR` (opens Edit Picker if you have multiple editable targets) |
 | `x` | Toggle status (`open` ↔ `closed`) |
@@ -193,7 +195,7 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 
 #### Inline Prompts & Modals
 
-- **Inline input (`/` search, `t` tag filter/edit):** `Enter` submits, `Esc` cancels (restoring the previous search query), `Left`/`Right`/`Home`/`End` move cursor, `Backspace`/`Delete` edit, `Ctrl+u` clears the buffer.
+- **Inline input (`/` search / thread find, `t` tag filter/edit):** `Enter` submits, `Esc` cancels (restoring the previous search query), `Left`/`Right`/`Home`/`End` move cursor, `Backspace`/`Delete` edit, `Ctrl+u` clears the buffer.
 - **Edit Picker modal (`e` with multiple own targets):** `j`/`k`/`Down`/`Up` select, `Enter` opens in `$EDITOR`, `Esc`/`q` cancel.
 - **Draft Preserved modal (failed `$EDITOR` submit):** `Enter`/`e` re-opens the draft in `$EDITOR` with `<!-- LORE ERROR: ... -->` at the top; `Esc`/`q` dismisses while keeping the draft file on disk.
 

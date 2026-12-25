@@ -27,6 +27,7 @@ use tui_markdown::{AlertKind, DefaultStyleSheet, Options as MarkdownOptions, Sty
 use unicode_width::UnicodeWidthChar;
 
 use crate::format::format_relative_time;
+use crate::tui::search::SearchHighlighter;
 
 const HIGHLIGHT_LINE_BG: Color = Color::Rgb(42, 48, 66);
 const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 256;
@@ -492,11 +493,11 @@ fn truncate_to_width(s: &str, max_width: usize) -> (String, usize) {
     (out, used)
 }
 
-fn clip_and_pad_spans(
+fn clip_spans_to_width(
     spans: Vec<Span<'static>>,
     target_width: usize,
     base_style: Style,
-) -> Vec<Span<'static>> {
+) -> (Vec<Span<'static>>, usize) {
     let mut out = Vec::new();
     let mut used = 0;
 
@@ -513,11 +514,7 @@ fn clip_and_pad_spans(
         }
     }
 
-    if used < target_width {
-        out.push(Span::styled(" ".repeat(target_width - used), base_style));
-    }
-
-    out
+    (out, used)
 }
 
 /// Wraps a single styled `Line` into one or more lines each fitting within `max_width` columns.
@@ -655,11 +652,24 @@ fn parse_fence_sentinel(s: &str) -> Option<usize> {
         .ok()
 }
 
+#[cfg(test)]
 fn render_markdown_lines(
     markdown: &str,
     width: usize,
-    mut snippets: Option<&mut SnippetHighlightStore>,
+    snippets: Option<&mut SnippetHighlightStore>,
 ) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    push_markdown_lines(markdown, width, snippets, None, &mut lines);
+    lines
+}
+
+fn push_markdown_lines(
+    markdown: &str,
+    width: usize,
+    mut snippets: Option<&mut SnippetHighlightStore>,
+    mut search: Option<&mut SearchHighlighter>,
+    lines: &mut Vec<Line<'static>>,
+) {
     let mut parser = Parser::new_ext(markdown, markdown_parse_options());
     let mut transformed_events = Vec::new();
     let mut blocks: Vec<FencedCodeBlock> = Vec::new();
@@ -715,7 +725,6 @@ fn render_markdown_lines(
 
     let fence_style = Style::default().fg(Color::DarkGray);
     let lang_style = Style::default().fg(Color::Cyan);
-    let mut lines = Vec::new();
 
     for line in text.lines {
         if let Some(block_idx) = line
@@ -772,11 +781,25 @@ fn render_markdown_lines(
                     if row_spans.iter().all(|s| s.content.is_empty()) {
                         lines.push(Line::from(quote_only_prefixes.clone()));
                     } else {
+                        let prefix_char_count: usize =
+                            prefix_spans.iter().map(|s| s.content.chars().count()).sum();
                         let mut code_spans =
                             Vec::with_capacity(prefix_spans.len() + row_spans.len());
                         code_spans.extend(prefix_spans.iter().cloned());
                         code_spans.extend(row_spans);
-                        lines.extend(wrap_styled_line(Line::from(code_spans), width));
+                        let code_line = Line::from(code_spans);
+                        if let Some(sh) = search.as_deref_mut()
+                            && sh.has_terms()
+                        {
+                            sh.highlight_and_wrap_line_skip_prefix(
+                                code_line,
+                                width,
+                                prefix_char_count,
+                                lines,
+                            );
+                        } else {
+                            lines.extend(wrap_styled_line(code_line, width));
+                        }
                     }
                 }
             }
@@ -786,11 +809,15 @@ fn render_markdown_lines(
             lines.extend(wrap_styled_line(Line::from(close_spans), width));
         } else {
             let owned = owned_line(line);
-            lines.extend(wrap_styled_line(owned, width));
+            if let Some(sh) = search.as_deref_mut()
+                && sh.has_terms()
+            {
+                sh.highlight_and_wrap_line(owned, width, lines);
+            } else {
+                lines.extend(wrap_styled_line(owned, width));
+            }
         }
     }
-
-    lines
 }
 
 /// Renders an immutable `@ref` snippet card with box borders, right-aligned line numbers,
@@ -803,7 +830,15 @@ pub fn render_code_ref_card(
     stale_badge: Option<&str>,
 ) -> Vec<Line<'static>> {
     let highlighted = highlight_code_lines(&code_ref.path, &code_ref.content);
-    render_code_ref_card_with_highlighted(code_ref, width, focused, stale_badge, &highlighted)
+    render_code_ref_card_with_highlighted(
+        code_ref,
+        width,
+        focused,
+        stale_badge,
+        &highlighted,
+        0,
+        None,
+    )
 }
 
 fn render_code_ref_card_with_highlighted(
@@ -812,6 +847,8 @@ fn render_code_ref_card_with_highlighted(
     focused: bool,
     stale_badge: Option<&str>,
     highlighted: &[Vec<Span<'static>>],
+    card_start_row: u16,
+    mut search: Option<&mut SearchHighlighter>,
 ) -> Vec<Line<'static>> {
     let card_w = width.max(20).min(width.max(4));
     let border_style = if focused {
@@ -886,7 +923,18 @@ fn render_code_ref_card_with_highlighted(
             .get(idx)
             .cloned()
             .unwrap_or_else(|| vec![Span::raw((*raw_line).to_string())]);
-        let fitted = clip_and_pad_spans(code_spans, code_budget, base_style);
+        let (mut fitted, used) = clip_spans_to_width(code_spans, code_budget, base_style);
+        if let Some(sh) = search.as_deref_mut()
+            && sh.has_terms()
+        {
+            let code_row = card_start_row
+                .saturating_add(1)
+                .saturating_add(u16::try_from(idx).unwrap_or(u16::MAX));
+            fitted = sh.highlight_spans_on_row(fitted, code_row);
+        }
+        if used < code_budget {
+            fitted.push(Span::styled(" ".repeat(code_budget - used), base_style));
+        }
 
         let mut row = Vec::with_capacity(fitted.len() + 4);
         row.push(Span::styled("│ ", border_style));
@@ -914,11 +962,12 @@ fn render_code_ref_card_with_highlighted(
     lines
 }
 
-/// Pre-rendered thread feed with `@ref` card row spans for scroll-into-view focus cycling.
+/// Pre-rendered thread feed with `@ref` card and search match row spans for scroll-into-view.
 #[derive(Debug, Clone)]
 pub struct RenderedThread {
     pub lines: Vec<Line<'static>>,
     pub ref_spans: Vec<(u16, u16)>,
+    pub match_spans: Vec<(u16, u16)>,
 }
 
 /// Returns all `CodeRef`s in the exact display order used by [`build_rendered_thread`],
@@ -960,6 +1009,7 @@ fn push_body_with_refs(
     stale_badges: &HashMap<i64, String>,
     ref_cursor: &mut usize,
     mut snippets: Option<&mut SnippetHighlightStore>,
+    mut search: Option<&mut SearchHighlighter>,
 ) {
     let segments = split_body_segments(body, code_refs);
     for (seg_idx, segment) in segments.into_iter().enumerate() {
@@ -969,7 +1019,13 @@ fn push_body_with_refs(
                     if seg_idx > 0 && !lines.last().is_some_and(|l| l.width() == 0) {
                         lines.push(Line::raw(String::new()));
                     }
-                    lines.extend(render_markdown_lines(&md, width, snippets.as_deref_mut()));
+                    push_markdown_lines(
+                        &md,
+                        width,
+                        snippets.as_deref_mut(),
+                        search.as_deref_mut(),
+                        lines,
+                    );
                 }
             }
             BodySegment::CodeRef(code_ref) => {
@@ -990,9 +1046,22 @@ fn push_body_with_refs(
                             focused,
                             stale,
                             &highlighted,
+                            start_row,
+                            search.as_deref_mut(),
                         )
                     }
-                    None => render_code_ref_card(code_ref, width, focused, stale),
+                    None => {
+                        let highlighted = highlight_code_lines(&code_ref.path, &code_ref.content);
+                        render_code_ref_card_with_highlighted(
+                            code_ref,
+                            width,
+                            focused,
+                            stale,
+                            &highlighted,
+                            start_row,
+                            search.as_deref_mut(),
+                        )
+                    }
                 };
                 lines.extend(card);
                 let end_row = u16::try_from(lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
@@ -1010,9 +1079,42 @@ pub fn build_rendered_thread(
     stale_badges: &HashMap<i64, String>,
     now: DateTime<Utc>,
 ) -> RenderedThread {
-    build_rendered_thread_with_snippets(detail, width, focused_ref, stale_badges, now, None)
+    build_rendered_thread_with_snippets(
+        detail,
+        width,
+        focused_ref,
+        stale_badges,
+        now,
+        None,
+        None,
+        None,
+    )
 }
 
+/// Renders a complete `ThreadDetail` with optional search match highlighting and tracking.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rendered_thread_with_search(
+    detail: &ThreadDetail,
+    width: u16,
+    focused_ref: Option<usize>,
+    stale_badges: &HashMap<i64, String>,
+    search_query: Option<&str>,
+    active_match: Option<usize>,
+    now: DateTime<Utc>,
+) -> RenderedThread {
+    build_rendered_thread_with_snippets(
+        detail,
+        width,
+        focused_ref,
+        stale_badges,
+        now,
+        None,
+        search_query,
+        active_match,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_rendered_thread_with_snippets(
     detail: &ThreadDetail,
     width: u16,
@@ -1020,11 +1122,16 @@ fn build_rendered_thread_with_snippets(
     stale_badges: &HashMap<i64, String>,
     now: DateTime<Utc>,
     mut snippets: Option<&mut SnippetHighlightStore>,
+    search_query: Option<&str>,
+    active_match: Option<usize>,
 ) -> RenderedThread {
     let w = usize::from(width.max(20));
     let mut lines = Vec::new();
     let mut ref_spans = Vec::new();
     let mut ref_cursor = 0usize;
+    let mut search = search_query
+        .map(|q| SearchHighlighter::new(q, active_match))
+        .filter(SearchHighlighter::has_terms);
 
     push_body_with_refs(
         &mut lines,
@@ -1036,6 +1143,7 @@ fn build_rendered_thread_with_snippets(
         stale_badges,
         &mut ref_cursor,
         snippets.as_deref_mut(),
+        search.as_mut(),
     );
 
     if lines.is_empty() {
@@ -1072,15 +1180,24 @@ fn build_rendered_thread_with_snippets(
                         rule.clone(),
                         Style::default().fg(Color::DarkGray),
                     )));
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            c.comment.author.clone(),
-                            Style::default()
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("  ·  {rel}"), Style::default().fg(Color::DarkGray)),
-                    ]));
+                    let author_style = Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD);
+                    let author_spans = if let Some(sh) = search.as_mut() {
+                        let row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+                        sh.highlight_spans_on_row(
+                            vec![Span::styled(c.comment.author.clone(), author_style)],
+                            row,
+                        )
+                    } else {
+                        vec![Span::styled(c.comment.author.clone(), author_style)]
+                    };
+                    let mut header_spans = author_spans;
+                    header_spans.push(Span::styled(
+                        format!("  ·  {rel}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    lines.push(Line::from(header_spans));
                     push_body_with_refs(
                         &mut lines,
                         &mut ref_spans,
@@ -1091,6 +1208,7 @@ fn build_rendered_thread_with_snippets(
                         stale_badges,
                         &mut ref_cursor,
                         snippets.as_deref_mut(),
+                        search.as_mut(),
                     );
                 }
                 Event::Commit(link) => {
@@ -1099,8 +1217,9 @@ fn build_rendered_thread_with_snippets(
                         CommitAction::Fixes => ("fixes", Color::Green),
                         CommitAction::Refs => ("refs", Color::Cyan),
                     };
+                    let prefix = "● commit ";
                     let raw = Line::from(vec![
-                        Span::styled("● commit ", Style::default().fg(color)),
+                        Span::styled(prefix, Style::default().fg(color)),
                         Span::styled(
                             short.to_string(),
                             Style::default()
@@ -1112,13 +1231,26 @@ fn build_rendered_thread_with_snippets(
                             Style::default().fg(Color::Gray),
                         ),
                     ]);
-                    lines.extend(wrap_styled_line(raw, w));
+                    if let Some(sh) = search.as_mut() {
+                        sh.highlight_and_wrap_line_skip_prefix(
+                            raw,
+                            w,
+                            prefix.chars().count(),
+                            &mut lines,
+                        );
+                    } else {
+                        lines.extend(wrap_styled_line(raw, w));
+                    }
                 }
             }
         }
     }
 
-    RenderedThread { lines, ref_spans }
+    RenderedThread {
+        lines,
+        ref_spans,
+        match_spans: search.map_or_else(Vec::new, SearchHighlighter::into_match_spans),
+    }
 }
 
 fn hash_code_ref(r: &CodeRef, hasher: &mut DefaultHasher) {
@@ -1173,6 +1305,8 @@ struct CacheKey {
     focused_ref: Option<usize>,
     stale_rev: u64,
     highlight_rev: u64,
+    search_query: Option<String>,
+    active_match: Option<usize>,
     width: u16,
 }
 
@@ -1205,6 +1339,7 @@ impl ThreadRenderCache {
         self.snippets.poll()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get_or_render_thread(
         &mut self,
         detail: &ThreadDetail,
@@ -1212,8 +1347,12 @@ impl ThreadRenderCache {
         focused_ref: Option<usize>,
         stale_badges: &HashMap<i64, String>,
         stale_rev: u64,
+        search_query: Option<&str>,
+        active_match: Option<usize>,
         now: DateTime<Utc>,
     ) -> &RenderedThread {
+        let normalized_query = search_query.filter(|q| !q.trim().is_empty());
+        let normalized_active = normalized_query.and(active_match);
         let key = CacheKey {
             item_id: detail.item.id,
             updated_at: detail.item.updated_at.clone(),
@@ -1223,6 +1362,8 @@ impl ThreadRenderCache {
             focused_ref,
             stale_rev,
             highlight_rev: self.snippets.rev,
+            search_query: normalized_query.map(str::to_string),
+            active_match: normalized_active,
             width,
         };
         if self.thread_key.as_ref() != Some(&key) || self.thread_val.is_none() {
@@ -1233,6 +1374,8 @@ impl ThreadRenderCache {
                 stale_badges,
                 now,
                 Some(&mut self.snippets),
+                normalized_query,
+                normalized_active,
             ));
             self.thread_key = Some(key);
         }
@@ -1245,8 +1388,10 @@ impl ThreadRenderCache {
         width: u16,
         stale_badges: &HashMap<i64, String>,
         stale_rev: u64,
+        search_query: Option<&str>,
         now: DateTime<Utc>,
     ) -> &RenderedThread {
+        let normalized_query = search_query.filter(|q| !q.trim().is_empty());
         let key = CacheKey {
             item_id: detail.item.id,
             updated_at: detail.item.updated_at.clone(),
@@ -1256,6 +1401,8 @@ impl ThreadRenderCache {
             focused_ref: None,
             stale_rev,
             highlight_rev: self.snippets.rev,
+            search_query: normalized_query.map(str::to_string),
+            active_match: None,
             width,
         };
         if self.preview_key.as_ref() != Some(&key) || self.preview_val.is_none() {
@@ -1266,6 +1413,8 @@ impl ThreadRenderCache {
                 stale_badges,
                 now,
                 Some(&mut self.snippets),
+                normalized_query,
+                None,
             ));
             self.preview_key = Some(key);
         }
@@ -1506,8 +1655,16 @@ Outro";
         let mut cache = ThreadRenderCache::with_background_highlighter();
 
         let (initial_spans, initial_len, initial_text) = {
-            let rendered =
-                cache.get_or_render_thread(&detail, 72, Some(0), &HashMap::new(), 0, now);
+            let rendered = cache.get_or_render_thread(
+                &detail,
+                72,
+                Some(0),
+                &HashMap::new(),
+                0,
+                None,
+                None,
+                now,
+            );
             let text = rendered
                 .lines
                 .iter()
@@ -1532,7 +1689,8 @@ Outro";
         }
         assert!(upgraded, "expected background highlight worker to finish");
 
-        let rendered = cache.get_or_render_thread(&detail, 72, Some(0), &HashMap::new(), 0, now);
+        let rendered =
+            cache.get_or_render_thread(&detail, 72, Some(0), &HashMap::new(), 0, None, None, now);
         assert_eq!(rendered.ref_spans, initial_spans);
         assert_eq!(rendered.lines.len(), initial_len);
 
@@ -1559,16 +1717,16 @@ Outro";
         let detail = sample_thread_with_rust_ref();
         let mut sync_cache = ThreadRenderCache::default();
 
-        sync_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
-        sync_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, now);
-        sync_cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, now);
+        sync_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
+        sync_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, None, None, now);
+        sync_cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, None, now);
 
         assert_eq!(sync_cache.snippets.cache.len(), 1);
         assert_eq!(sync_cache.snippets.order.len(), 1);
 
         let mut async_cache = ThreadRenderCache::with_background_highlighter();
-        async_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
-        async_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, now);
+        async_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
+        async_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, None, None, now);
         assert!(async_cache.snippets.in_flight.len() <= 1);
     }
 
@@ -1664,12 +1822,12 @@ Outro";
 
         let t1 = render_text(
             &cache
-                .get_or_render_thread(&detail, 72, None, &badges, 0, now)
+                .get_or_render_thread(&detail, 72, None, &badges, 0, None, None, now)
                 .lines,
         );
         let p1 = render_text(
             &cache
-                .get_or_render_preview(&detail, 72, &badges, 0, now)
+                .get_or_render_preview(&detail, 72, &badges, 0, None, now)
                 .lines,
         );
         assert!(t1.contains("Initial body v1"));
@@ -1681,12 +1839,12 @@ Outro";
         detail.comments[0].comment.body = "Edited reply v2".into();
         let t2 = render_text(
             &cache
-                .get_or_render_thread(&detail, 72, None, &badges, 0, now)
+                .get_or_render_thread(&detail, 72, None, &badges, 0, None, None, now)
                 .lines,
         );
         let p2 = render_text(
             &cache
-                .get_or_render_preview(&detail, 72, &badges, 0, now)
+                .get_or_render_preview(&detail, 72, &badges, 0, None, now)
                 .lines,
         );
         assert!(t2.contains("Edited reply v2"));
@@ -1698,12 +1856,12 @@ Outro";
         detail.item.body = "Edited body v2".into();
         let t3 = render_text(
             &cache
-                .get_or_render_thread(&detail, 72, None, &badges, 0, now)
+                .get_or_render_thread(&detail, 72, None, &badges, 0, None, None, now)
                 .lines,
         );
         let p3 = render_text(
             &cache
-                .get_or_render_preview(&detail, 72, &badges, 0, now)
+                .get_or_render_preview(&detail, 72, &badges, 0, None, now)
                 .lines,
         );
         assert!(t3.contains("Edited body v2"));
@@ -1974,7 +2132,8 @@ explicit plain text
 
         let mut cache = ThreadRenderCache::with_background_highlighter();
         let initial_len = {
-            let rendered = cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
+            let rendered =
+                cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
             let fn_line = rendered
                 .lines
                 .iter()
@@ -1998,7 +2157,8 @@ explicit plain text
         }
         assert!(upgraded, "expected background highlight worker to finish");
 
-        let rendered = cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
+        let rendered =
+            cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, None, None, now);
         assert_eq!(rendered.lines.len(), initial_len);
         let fn_line = rendered
             .lines
@@ -2011,8 +2171,135 @@ explicit plain text
         );
 
         // Width/focus/preview re-renders reuse the single cached entry.
-        cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, now);
-        cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, now);
+        cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, None, None, now);
+        cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, None, now);
         assert_eq!(cache.snippets.cache.len(), 1);
+    }
+
+    #[test]
+    fn search_highlights_body_fenced_code_refs_authors_and_commits_cleanly() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let detail = ThreadDetail {
+            item: Item {
+                id: 77,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Search test".into(),
+                body: "Intro needle text.\n\n```rust\nlet needle = 1;\n```\n\n@ref src/main.rs:11"
+                    .into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T11:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![CodeRef {
+                id: 1,
+                item_id: 77,
+                comment_id: None,
+                ref_key: "src/main.rs:11".into(),
+                commit_sha: "9f4a21c01234567890abcdef".into(),
+                path: "src/main.rs".into(),
+                start_line: 10,
+                end_line: 12,
+                highlight_line: Some(11),
+                content: "fn run() {\n    let needle = 42;\n}".into(),
+            }],
+            comments: vec![CommentDetail {
+                comment: Comment {
+                    id: 1,
+                    item_id: 77,
+                    author: "needle_bot".into(),
+                    body: "Reply ok".into(),
+                    created_at: "2026-12-25T10:30:00Z".into(),
+                    updated_at: "2026-12-25T10:30:00Z".into(),
+                },
+                code_refs: vec![],
+            }],
+            commit_links: vec![CommitLink {
+                id: 1,
+                item_id: 77,
+                repo: "billing".into(),
+                commit_sha: "abcdef0123456789".into(),
+                author: "carol".into(),
+                summary: "Fix needle bug".into(),
+                action: CommitAction::Fixes,
+                created_at: "2026-12-25T10:45:00Z".into(),
+            }],
+        };
+
+        let rendered = build_rendered_thread_with_search(
+            &detail,
+            72,
+            None,
+            &HashMap::new(),
+            Some("needle"),
+            Some(2),
+            now,
+        );
+        // 1: body prose, 2: fenced code, 3: @ref card line, 4: comment author, 5: commit summary
+        assert_eq!(
+            rendered.match_spans.len(),
+            5,
+            "spans={:?}",
+            rendered.match_spans
+        );
+
+        // Check active match (index 2 -> @ref card line) has orange bg while borders/line numbers do not.
+        let (ref_row, _) = rendered.match_spans[2];
+        let ref_line = &rendered.lines[usize::from(ref_row)];
+        assert!(
+            ref_line
+                .spans
+                .iter()
+                .any(|s| s.content.contains("needle")
+                    && s.style.bg == Some(Color::Rgb(255, 150, 50))),
+            "expected active orange highlight on @ref line: {ref_line:?}"
+        );
+        assert_eq!(
+            ref_line.spans[0].style.bg, None,
+            "@ref border must not be highlighted"
+        );
+        assert!(
+            ref_line.spans[1].style.bg != Some(Color::Rgb(255, 150, 50)),
+            "@ref line number must not receive search highlight"
+        );
+
+        // Comment timestamp must not be highlighted even when searching "ago".
+        let ago_rendered = build_rendered_thread_with_search(
+            &detail,
+            72,
+            None,
+            &HashMap::new(),
+            Some("ago"),
+            Some(0),
+            now,
+        );
+        assert!(
+            ago_rendered.match_spans.is_empty(),
+            "relative timestamp must not match: {:?}",
+            ago_rendered.match_spans
+        );
+
+        // Searching "commit" must not match the synthetic "● commit " prefix.
+        let commit_rendered = build_rendered_thread_with_search(
+            &detail,
+            72,
+            None,
+            &HashMap::new(),
+            Some("commit"),
+            Some(0),
+            now,
+        );
+        assert!(
+            commit_rendered.match_spans.is_empty(),
+            "synthetic commit prefix must not match: {:?}",
+            commit_rendered.match_spans
+        );
     }
 }

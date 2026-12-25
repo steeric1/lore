@@ -142,6 +142,28 @@ fn tui_fts5_search_and_wide_split_pane() -> termlens::Result<()> {
             && !s.contains("Nebula schema plan")
     })?;
 
+    // Open matched thread, confirm search indicator in Discussion header, then return to List View.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("Discussion · /quasar") && s.contains("Quasar retry timeout"))?;
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions")
+            && s.contains("/quasar")
+            && s.contains("1 item")
+            && !s.contains("Nebula schema plan")
+    })?;
+
+    // Pressing `q` in List View clears the active search instead of quitting.
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| {
+        !s.contains("/quasar")
+            && s.contains("2 items")
+            && s.contains("Quasar retry timeout")
+            && s.contains("Nebula schema plan")
+    })?;
+
+    // Subsequent `q` with no active search quits cleanly.
     t.send(Key::Char('q'))?;
     let status = t.wait_exit()?;
     assert!(status.success(), "unexpected exit status: {status:?}");
