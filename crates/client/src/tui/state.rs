@@ -206,11 +206,18 @@ pub enum View {
     Thread,
 }
 
-/// Transient footer status or error message.
+/// Duration transient informational footer notices remain visible before returning to key hints.
+pub const STATUS_INFO_TTL: Duration = Duration::from_secs(3);
+
+/// Duration transient error footer notices remain visible before returning to key hints.
+pub const STATUS_ERROR_TTL: Duration = Duration::from_secs(5);
+
+/// Transient (or in-progress) footer status or error message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusMessage {
     pub text: String,
     pub is_error: bool,
+    pub expires_at: Option<Instant>,
 }
 
 impl StatusMessage {
@@ -218,6 +225,7 @@ impl StatusMessage {
         Self {
             text: text.into(),
             is_error: false,
+            expires_at: Some(Instant::now() + STATUS_INFO_TTL),
         }
     }
 
@@ -225,8 +233,25 @@ impl StatusMessage {
         Self {
             text: text.into(),
             is_error: true,
+            expires_at: Some(Instant::now() + STATUS_ERROR_TTL),
         }
     }
+
+    /// Persistent status message for in-flight operations (e.g., `"Refreshing…"`).
+    /// Remains visible until replaced by a completion/error notice or cleared explicitly.
+    pub fn persistent(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+            expires_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRefresh {
+    pending_seqs: Vec<u64>,
+    error: Option<String>,
 }
 
 /// Draft flavor being composed or edited in `$EDITOR`.
@@ -565,6 +590,8 @@ pub struct App {
     pub should_quit: bool,
     pub terminal_width: u16,
     pub list_area: Option<Rect>,
+    pending_refresh: Option<PendingRefresh>,
+    pending_reconnect: bool,
     last_mouse_scroll: Option<(MouseScrollTarget, MouseScrollDir, Instant)>,
     next_seq: u64,
     list_seq: u64,
@@ -616,6 +643,8 @@ impl App {
             should_quit: false,
             terminal_width: 0,
             list_area: None,
+            pending_refresh: None,
+            pending_reconnect: false,
             last_mouse_scroll: None,
             next_seq: 1,
             list_seq: 0,
@@ -658,6 +687,7 @@ impl App {
     }
 
     fn request_list(&mut self) -> WorkerRequest {
+        self.pending_refresh = None;
         let seq = self.alloc_seq();
         self.list_seq = seq;
         self.list_loading = true;
@@ -665,6 +695,27 @@ impl App {
             seq,
             filter: self.filter.to_protocol_filter(),
         }
+    }
+
+    fn settle_refresh_seq(&mut self, seq: u64, error: Option<String>) -> bool {
+        let Some(refresh) = &mut self.pending_refresh else {
+            return false;
+        };
+        let Some(pos) = refresh.pending_seqs.iter().position(|&s| s == seq) else {
+            return false;
+        };
+        refresh.pending_seqs.swap_remove(pos);
+        if refresh.error.is_none() && error.is_some() {
+            refresh.error = error;
+        }
+        if refresh.pending_seqs.is_empty() {
+            let refresh = self.pending_refresh.take().expect("checked Some");
+            self.status = match refresh.error {
+                None => Some(StatusMessage::info("Refreshed")),
+                Some(err) => Some(StatusMessage::error(format!("Refresh failed: {err}"))),
+            };
+        }
+        true
     }
 
     fn request_thread(&mut self, id: i64) -> WorkerRequest {
@@ -821,8 +872,16 @@ impl App {
         Vec::new()
     }
 
-    /// Fires due debounced preview fetches.
+    /// Expires due transient status notices and fires due debounced preview fetches.
     pub fn tick(&mut self, now: Instant) -> Vec<WorkerRequest> {
+        if self
+            .status
+            .as_ref()
+            .and_then(|s| s.expires_at)
+            .is_some_and(|expires_at| now >= expires_at)
+        {
+            self.status = None;
+        }
         if !self.is_wide() || self.view != View::List {
             self.preview.pending_fetch = None;
             return Vec::new();
@@ -1037,20 +1096,24 @@ impl App {
     fn handle_refresh_or_reconnect(&mut self) -> Vec<WorkerRequest> {
         if matches!(self.connection, ConnectionState::Disconnected { .. }) {
             self.connection = ConnectionState::Connecting;
-            self.status = Some(StatusMessage::info("Reconnecting…"));
+            self.pending_refresh = None;
+            self.pending_reconnect = true;
+            self.status = Some(StatusMessage::persistent("Reconnecting…"));
             return vec![WorkerRequest::Reconnect];
         }
         if matches!(self.connection, ConnectionState::Connecting) {
-            self.status = Some(StatusMessage::info("Connecting…"));
+            self.status = Some(StatusMessage::persistent("Connecting…"));
             return Vec::new();
         }
 
-        self.status = Some(StatusMessage::info("Refreshing…"));
+        self.status = Some(StatusMessage::persistent("Refreshing…"));
         let mut reqs = vec![self.request_list()];
+        let mut pending_seqs = vec![self.list_seq];
         match self.view {
             View::Thread => {
                 if let Some(id) = self.thread.as_ref().map(|t| t.item_id) {
                     reqs.push(self.request_thread(id));
+                    pending_seqs.push(self.thread_seq);
                 }
             }
             View::List => {
@@ -1058,9 +1121,14 @@ impl App {
                     && let Some(id) = self.selected_item().map(|it| it.id)
                 {
                     reqs.push(self.request_preview(id));
+                    pending_seqs.push(self.preview_seq);
                 }
             }
         }
+        self.pending_refresh = Some(PendingRefresh {
+            pending_seqs,
+            error: None,
+        });
         reqs
     }
 
@@ -1208,7 +1276,7 @@ impl App {
                 match normalize_tags(raw_tags) {
                     Ok(tags) => {
                         let seq = self.alloc_seq();
-                        self.status = Some(StatusMessage::info("Updating tags…"));
+                        self.status = Some(StatusMessage::persistent("Updating tags…"));
                         vec![WorkerRequest::SetItemTags {
                             seq,
                             id: item_id,
@@ -1290,6 +1358,7 @@ impl App {
                 }
                 self.thread = Some(thread);
                 self.view = View::Thread;
+                self.pending_refresh = None;
                 self.status = None;
                 vec![self.request_thread(id)]
             }
@@ -1413,6 +1482,7 @@ impl App {
                     return Vec::new();
                 }
                 self.view = View::List;
+                self.pending_refresh = None;
                 self.status = None;
                 let connected = matches!(self.connection, ConnectionState::Connected { .. });
                 if !self.items_loaded {
@@ -1829,7 +1899,7 @@ impl App {
                     draft_path,
                     warnings,
                 });
-                self.status = Some(StatusMessage::info("Submitting…"));
+                self.status = Some(StatusMessage::persistent("Submitting…"));
                 let req = match submission {
                     DraftSubmission::CreateItem(params) => {
                         WorkerRequest::CreateItem { seq, params }
@@ -1909,7 +1979,12 @@ impl App {
                     user,
                     server_version,
                 };
-                self.status = None;
+                self.pending_refresh = None;
+                self.status = if std::mem::take(&mut self.pending_reconnect) {
+                    Some(StatusMessage::info("Reconnected"))
+                } else {
+                    None
+                };
                 let mut reqs = Vec::new();
                 if self.view == View::Thread
                     && let Some(id) = self.thread.as_ref().map(|t| t.item_id)
@@ -1929,6 +2004,8 @@ impl App {
                 }
                 self.preview.loading = false;
                 self.preview.pending_fetch = None;
+                let had_refresh = self.pending_refresh.take().is_some();
+                let had_reconnect = std::mem::take(&mut self.pending_reconnect);
                 // Hard Invariant #7: preserve any in-flight draft on disconnect.
                 if let Some(draft) = self.in_flight_draft.take() {
                     let pending = PendingDraft {
@@ -1942,11 +2019,19 @@ impl App {
                         pending.draft_path.display()
                     )));
                     self.draft_recovery = Some(pending);
+                } else if had_refresh {
+                    self.status = Some(StatusMessage::error(format!("Refresh failed: {message}")));
+                } else if had_reconnect {
+                    self.status =
+                        Some(StatusMessage::error(format!("Reconnect failed: {message}")));
+                } else if self.status.as_ref().is_some_and(|s| s.expires_at.is_none()) {
+                    self.status = None;
                 }
                 // Preserve items, filters, selected_idx, thread.detail, and preview.detail.
                 Vec::new()
             }
             WorkerEvent::ItemsLoaded { seq, items } => {
+                self.settle_refresh_seq(seq, None);
                 if seq < self.list_seq {
                     return Vec::new();
                 }
@@ -1987,6 +2072,7 @@ impl App {
                 target,
                 detail,
             } => {
+                self.settle_refresh_seq(seq, None);
                 let stale_req = match target {
                     LoadTarget::ThreadView => {
                         if seq < self.thread_seq {
@@ -2216,7 +2302,7 @@ impl App {
                         pending.draft_path.display()
                     )));
                     self.draft_recovery = Some(pending);
-                } else {
+                } else if !self.settle_refresh_seq(seq, Some(message.clone())) {
                     self.status = Some(StatusMessage::error(message));
                 }
                 Vec::new()
@@ -3598,5 +3684,398 @@ mod tests {
             app.status.as_ref().unwrap().text,
             "No matches for 'nonexistent_xyz'"
         );
+    }
+
+    #[test]
+    fn transient_status_messages_expire_across_views_and_reset_on_new_action() {
+        // Narrow List View: info notice expires at STATUS_INFO_TTL.
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 80;
+        let _ = app.handle_key(key(KeyCode::Tab));
+        let first_status = app.status.clone().expect("kind notice");
+        assert_eq!(first_status.text, "Kind: issues");
+        let first_exp = first_status.expires_at.expect("info notice has TTL");
+        assert!(first_exp >= Instant::now() + STATUS_INFO_TTL - Duration::from_secs(1));
+
+        let _ = app.tick(first_exp - Duration::from_millis(1));
+        assert!(app.status.is_some());
+
+        // Rapid second action replaces text and resets expires_at.
+        let _ = app.handle_key(key(KeyCode::Char('s')));
+        let second_status = app.status.clone().expect("status notice");
+        assert_eq!(second_status.text, "Status: closed");
+        let second_exp = second_status.expires_at.expect("info notice has TTL");
+        assert!(second_exp >= first_exp);
+        let _ = app.tick(second_exp);
+        assert!(app.status.is_none());
+
+        // Wide List View: info notice expires cleanly.
+        app.terminal_width = 140;
+        let _ = app.handle_key(key(KeyCode::Tab));
+        let wide_exp = app.status.as_ref().unwrap().expires_at.unwrap();
+        let _ = app.tick(wide_exp - Duration::from_millis(1));
+        assert!(app.status.is_some());
+        let _ = app.tick(wide_exp);
+        assert!(app.status.is_none());
+
+        // Thread View: info notice expires even though tick returns early for preview.
+        let mut thread_app = App::new(Some(sample_git_ctx("billing")), Some(7));
+        let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: thread_app.thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: sample_detail(7, ItemStatus::Open, false, vec![]),
+        });
+        let _ = thread_app.handle_key(key(KeyCode::Char('n')));
+        let thread_exp = thread_app.status.as_ref().unwrap().expires_at.unwrap();
+        let _ = thread_app.tick(thread_exp - Duration::from_millis(1));
+        assert!(thread_app.status.is_some());
+        let _ = thread_app.tick(thread_exp);
+        assert!(thread_app.status.is_none());
+
+        // Error notice outlives STATUS_INFO_TTL and expires at STATUS_ERROR_TTL.
+        let before = Instant::now();
+        app.on_open_ref_error("boom".into());
+        let err_status = app.status.as_ref().unwrap();
+        assert!(err_status.is_error);
+        let err_exp = err_status.expires_at.unwrap();
+        assert!(err_exp >= before + STATUS_ERROR_TTL);
+        let _ = app.tick(before + STATUS_INFO_TTL);
+        assert!(app.status.is_some());
+        let _ = app.tick(err_exp);
+        assert!(app.status.is_none());
+    }
+
+    #[test]
+    fn persistent_in_flight_notices_do_not_expire_on_tick() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), Some(7));
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: app.thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: sample_detail(7, ItemStatus::Open, false, vec![]),
+        });
+
+        // "Refreshing…" does not expire even far in the future.
+        let _ = app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.status.as_ref().unwrap().text, "Refreshing…");
+        assert!(app.status.as_ref().unwrap().expires_at.is_none());
+        let _ = app.tick(Instant::now() + Duration::from_secs(60));
+        assert_eq!(app.status.as_ref().unwrap().text, "Refreshing…");
+
+        // "Updating tags…" does not expire.
+        let _ = app.handle_key(key(KeyCode::Char('t')));
+        let _ = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.status.as_ref().unwrap().text, "Updating tags…");
+        assert!(app.status.as_ref().unwrap().expires_at.is_none());
+        let _ = app.tick(Instant::now() + Duration::from_secs(60));
+        assert_eq!(app.status.as_ref().unwrap().text, "Updating tags…");
+
+        // "Reconnecting…" does not expire.
+        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+            message: "EOF".into(),
+        });
+        let _ = app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
+        assert!(app.status.as_ref().unwrap().expires_at.is_none());
+        let _ = app.tick(Instant::now() + Duration::from_secs(60));
+        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
+    }
+
+    #[test]
+    fn manual_refresh_tracks_completion_across_views() {
+        // Narrow List View (1 request).
+        let mut narrow = App::new(Some(sample_git_ctx("billing")), None);
+        narrow.terminal_width = 80;
+        let _ = narrow.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = narrow.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: narrow.list_seq,
+            items: vec![sample_summary(1, false)],
+        });
+        let _ = narrow.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(narrow.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = narrow.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: narrow.list_seq,
+            items: vec![sample_summary(1, false)],
+        });
+        let status = narrow.status.as_ref().unwrap();
+        assert_eq!(status.text, "Refreshed");
+        assert!(!status.is_error);
+        let exp = status.expires_at.unwrap();
+        let _ = narrow.tick(exp);
+        assert!(narrow.status.is_none());
+
+        // Wide List View (2 requests: list + preview).
+        let mut wide = App::new(Some(sample_git_ctx("billing")), None);
+        wide.terminal_width = 140;
+        let _ = wide.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = wide.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: wide.list_seq,
+            items: vec![sample_summary(1, false)],
+        });
+        let _ = wide.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: wide.preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec![]),
+        });
+        let _ = wide.handle_key(key(KeyCode::Char('R')));
+        let (list_seq, preview_seq) = (wide.list_seq, wide.preview_seq);
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = wide.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: list_seq,
+            items: vec![sample_summary(1, false)],
+        });
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = wide.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec![]),
+        });
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshed");
+        let exp = wide.status.as_ref().unwrap().expires_at.unwrap();
+        let _ = wide.tick(exp);
+        assert!(wide.status.is_none());
+
+        // Thread View (2 requests: list + thread).
+        let mut thread = App::new(Some(sample_git_ctx("billing")), Some(7));
+        let _ = thread.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = thread.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: thread.thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: sample_detail(7, ItemStatus::Open, false, vec![]),
+        });
+        let _ = thread.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: thread.list_seq,
+            items: vec![sample_summary(7, false)],
+        });
+        let _ = thread.handle_key(key(KeyCode::Char('R')));
+        let (list_seq, thread_seq) = (thread.list_seq, thread.thread_seq);
+        assert_eq!(thread.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = thread.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: sample_detail(7, ItemStatus::Open, false, vec![]),
+        });
+        assert_eq!(thread.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = thread.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: list_seq,
+            items: vec![sample_summary(7, false)],
+        });
+        assert_eq!(thread.status.as_ref().unwrap().text, "Refreshed");
+        let exp = thread.status.as_ref().unwrap().expires_at.unwrap();
+        let _ = thread.tick(exp);
+        assert!(thread.status.is_none());
+    }
+
+    #[test]
+    fn manual_refresh_failure_modes_and_partial_failures() {
+        // Single-request RequestError.
+        let mut single = App::new(Some(sample_git_ctx("billing")), None);
+        single.terminal_width = 80;
+        let _ = single.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = single.handle_key(key(KeyCode::Char('R')));
+        let _ = single.handle_worker_event(WorkerEvent::RequestError {
+            seq: single.list_seq,
+            message: "db locked".into(),
+        });
+        let status = single.status.as_ref().unwrap();
+        assert_eq!(status.text, "Refresh failed: db locked");
+        assert!(status.is_error);
+        let exp = status.expires_at.unwrap();
+        let _ = single.tick(exp);
+        assert!(single.status.is_none());
+
+        // Partial failure order 1: first fails, second succeeds -> still "Refresh failed".
+        let mut p1 = App::new(Some(sample_git_ctx("billing")), Some(7));
+        let _ = p1.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = p1.handle_key(key(KeyCode::Char('R')));
+        let (list_seq, thread_seq) = (p1.list_seq, p1.thread_seq);
+        let _ = p1.handle_worker_event(WorkerEvent::RequestError {
+            seq: list_seq,
+            message: "list boom".into(),
+        });
+        assert_eq!(p1.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = p1.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: sample_detail(7, ItemStatus::Open, false, vec![]),
+        });
+        assert_eq!(
+            p1.status.as_ref().unwrap().text,
+            "Refresh failed: list boom"
+        );
+        assert!(p1.status.as_ref().unwrap().is_error);
+
+        // Partial failure order 2: first succeeds, second fails -> still "Refresh failed".
+        let mut p2 = App::new(Some(sample_git_ctx("billing")), Some(7));
+        let _ = p2.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = p2.handle_key(key(KeyCode::Char('R')));
+        let (list_seq, thread_seq) = (p2.list_seq, p2.thread_seq);
+        let _ = p2.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: list_seq,
+            items: vec![sample_summary(7, false)],
+        });
+        assert_eq!(p2.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = p2.handle_worker_event(WorkerEvent::RequestError {
+            seq: thread_seq,
+            message: "thread boom".into(),
+        });
+        assert_eq!(
+            p2.status.as_ref().unwrap().text,
+            "Refresh failed: thread boom"
+        );
+        assert!(p2.status.as_ref().unwrap().is_error);
+
+        // Disconnect mid-refresh.
+        let mut disc = App::new(Some(sample_git_ctx("billing")), None);
+        disc.terminal_width = 80;
+        let _ = disc.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = disc.handle_key(key(KeyCode::Char('R')));
+        let _ = disc.handle_worker_event(WorkerEvent::Disconnected {
+            message: "broken pipe".into(),
+        });
+        let status = disc.status.as_ref().unwrap();
+        assert_eq!(status.text, "Refresh failed: broken pipe");
+        assert!(status.is_error);
+        let exp = status.expires_at.unwrap();
+        let _ = disc.tick(exp);
+        assert!(disc.status.is_none());
+    }
+
+    #[test]
+    fn superseded_refresh_and_selection_change_mid_refresh() {
+        // Tab supersedes an in-flight manual refresh.
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 80;
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = app.handle_key(key(KeyCode::Char('R')));
+        let old_refresh_seq = app.list_seq;
+        let _ = app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.status.as_ref().unwrap().text, "Kind: issues");
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: old_refresh_seq,
+            items: vec![],
+        });
+        assert_eq!(app.status.as_ref().unwrap().text, "Kind: issues");
+
+        // Second R supersedes first R.
+        let _ = app.handle_key(key(KeyCode::Char('R')));
+        let first_seq = app.list_seq;
+        let _ = app.handle_key(key(KeyCode::Char('R')));
+        let second_seq = app.list_seq;
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: first_seq,
+            items: vec![],
+        });
+        assert_eq!(app.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: second_seq,
+            items: vec![],
+        });
+        assert_eq!(app.status.as_ref().unwrap().text, "Refreshed");
+
+        // Moving selection in wide List View mid-refresh does not stall "Refreshing…".
+        let mut wide = App::new(Some(sample_git_ctx("billing")), None);
+        wide.terminal_width = 140;
+        let _ = wide.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = wide.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: wide.list_seq,
+            items: vec![sample_summary(1, false), sample_summary(2, false)],
+        });
+        let _ = wide.handle_key(key(KeyCode::Char('R')));
+        let (refresh_list_seq, refresh_preview_seq) = (wide.list_seq, wide.preview_seq);
+        let _ = wide.handle_key(key(KeyCode::Char('j')));
+        let _ = wide.flush_preview_debounce();
+        assert!(wide.preview_seq > refresh_preview_seq);
+        // Even though refresh_preview_seq is now stale relative to wide.preview_seq, it settles.
+        let _ = wide.handle_worker_event(WorkerEvent::ItemLoaded {
+            seq: refresh_preview_seq,
+            target: LoadTarget::PreviewPane,
+            detail: sample_detail(1, ItemStatus::Open, false, vec![]),
+        });
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = wide.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: refresh_list_seq,
+            items: vec![sample_summary(1, false), sample_summary(2, false)],
+        });
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshed");
+    }
+
+    #[test]
+    fn reconnect_lifecycle_and_silent_initial_connect() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        // Initial connect stays silent so keybind hints show immediately.
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        assert!(app.status.is_none());
+
+        // Disconnect + R -> Reconnecting… -> Reconnected (expires after STATUS_INFO_TTL).
+        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+            message: "EOF".into(),
+        });
+        let _ = app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
+        assert!(app.status.as_ref().unwrap().expires_at.is_none());
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let ok = app.status.as_ref().unwrap();
+        assert_eq!(ok.text, "Reconnected");
+        assert!(!ok.is_error);
+        let ok_exp = ok.expires_at.unwrap();
+        let _ = app.tick(ok_exp);
+        assert!(app.status.is_none());
+
+        // Disconnect + R -> Reconnecting… -> Reconnect failed (expires after STATUS_ERROR_TTL).
+        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+            message: "network down".into(),
+        });
+        let _ = app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
+        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+            message: "still down".into(),
+        });
+        let err = app.status.as_ref().unwrap();
+        assert_eq!(err.text, "Reconnect failed: still down");
+        assert!(err.is_error);
+        let err_exp = err.expires_at.unwrap();
+        let _ = app.tick(err_exp);
+        assert!(app.status.is_none());
     }
 }

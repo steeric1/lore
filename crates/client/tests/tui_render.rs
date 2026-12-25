@@ -2210,3 +2210,85 @@ fn preview_and_thread_show_created_and_updated_timestamps_narrow_and_wide() {
     assert!(c.is_some() && u.is_some(), "{rows:#?}");
     assert_ne!(c, u, "{rows:#?}");
 }
+
+#[test]
+fn footer_notices_expire_and_refresh_shows_outcome() {
+    use std::time::Instant;
+
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+
+    let init_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+
+    // Tab shows "Kind: issues", then reverts to keybind hints after TTL.
+    let _ = app.handle_key(key(KeyCode::Tab));
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert!(row_text(&buf, 23).contains("Kind: issues"));
+    let exp = app.status.as_ref().unwrap().expires_at.unwrap();
+    let _ = app.tick(exp);
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    let footer = row_text(&buf, 23);
+    assert!(footer.contains("j/k:nav"), "footer={footer:?}");
+    assert!(footer.contains("Enter:open"), "footer={footer:?}");
+
+    // R shows persistent "Refreshing…", then "Refreshed", then keybind hints.
+    let refresh_reqs = app.handle_key(key(KeyCode::Char('R')));
+    let refresh_seq = match refresh_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.tick(Instant::now() + Duration::from_secs(10));
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert!(row_text(&buf, 23).contains("Refreshing…"));
+
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: refresh_seq,
+        items: sample_items(),
+    });
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert!(row_text(&buf, 23).contains("Refreshed"));
+    let exp = app.status.as_ref().unwrap().expires_at.unwrap();
+    let _ = app.tick(exp);
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert!(row_text(&buf, 23).contains("j/k:nav"));
+
+    // Failed R shows "Refresh failed: …" in Color::LightRed, then reverts to keybind hints.
+    let fail_reqs = app.handle_key(key(KeyCode::Char('R')));
+    let fail_seq = match fail_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::RequestError {
+        seq: fail_seq,
+        message: "db locked".into(),
+    });
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    let fail_footer = row_text(&buf, 23);
+    assert!(
+        fail_footer.contains("Refresh failed: db locked"),
+        "fail_footer={fail_footer:?}"
+    );
+    assert_substr_style(
+        &buf,
+        23,
+        "Refresh failed: db locked",
+        Color::LightRed,
+        true,
+        "refresh failed footer",
+    );
+    let exp = app.status.as_ref().unwrap().expires_at.unwrap();
+    let _ = app.tick(exp);
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    assert!(row_text(&buf, 23).contains("j/k:nav"));
+}
