@@ -478,10 +478,13 @@ fn draw_preview_pane(
         return;
     };
 
-    let [meta_area, feed_area] =
-        Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(inner);
-
     let meta_lines = build_compact_meta_lines(&detail, now);
+    // Reserve one empty separator line below the metadata block (including tags when present)
+    // so thread content never sits flush against the header, even while scrolling.
+    let meta_height = u16::try_from(meta_lines.len() + 1).unwrap_or(4);
+    let [meta_area, feed_area] =
+        Layout::vertical([Constraint::Length(meta_height), Constraint::Min(1)]).areas(inner);
+
     frame.render_widget(Paragraph::new(meta_lines), meta_area);
 
     // Reserve 1 column for scrollbar when overflowing.

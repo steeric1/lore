@@ -1740,3 +1740,113 @@ fn mouse_wheel_scrolls_dual_pane_preview_list_and_thread_view() {
     let thread_scrolled_buf = render_to_buffer(&mut app, &mut cache, 100, 36);
     assert!(!buffer_text(&thread_scrolled_buf).contains("LINE_01"));
 }
+
+#[test]
+fn wide_preview_leaves_blank_line_between_metadata_and_content() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+
+    let init_reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let list_seq = match init_reqs[0] {
+        WorkerRequest::ListItems { seq, .. } => seq,
+        _ => unreachable!(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: list_seq,
+        items: sample_items(),
+    });
+    let resize_reqs = app.on_resize(140);
+    let preview_seq = match resize_reqs[0] {
+        WorkerRequest::GetItem {
+            seq,
+            target: LoadTarget::PreviewPane,
+            ..
+        } => seq,
+        _ => unreachable!(),
+    };
+    let [_, preview_rect] =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .areas(Rect::new(0, 1, 140, 34));
+    let px_start = preview_rect.x + 1;
+    let px_end = preview_rect.x + preview_rect.width - 1;
+
+    // 1. Tagged item: tags on y+3, blank line on y+4, content on y+5.
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: sample_thread_detail(),
+    });
+    let tagged_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    assert!(
+        row_slice(&tagged_buf, preview_rect.y + 3, px_start, px_end).contains("tags: bug, ops"),
+        "expected tags line at preview y+3"
+    );
+    assert!(
+        row_slice(&tagged_buf, preview_rect.y + 4, px_start, px_end)
+            .trim()
+            .is_empty(),
+        "expected blank separator line at preview y+4 below tags, got {:?}",
+        row_slice(&tagged_buf, preview_rect.y + 4, px_start, px_end)
+    );
+    assert!(
+        row_slice(&tagged_buf, preview_rect.y + 5, px_start, px_end).contains("Root cause"),
+        "expected thread content to begin at preview y+5"
+    );
+
+    // 2. Scrolled overflowing tagged item: blank separator remains intact including scrollbar col.
+    let mut long_detail = sample_thread_detail();
+    long_detail.item.body = (1..=50)
+        .map(|i| format!("LINE_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: long_detail,
+    });
+    let _ = render_to_buffer(&mut app, &mut cache, 140, 36);
+    app.preview.scroll = 3;
+    let scrolled_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    let sep_row = row_slice(&scrolled_buf, preview_rect.y + 4, px_start, px_end);
+    assert!(
+        sep_row.trim().is_empty(),
+        "expected blank separator line at preview y+4 while scrolled (including scrollbar col), got {sep_row:?}"
+    );
+    let sb_x = preview_rect.x + preview_rect.width - 2;
+    let has_scrollbar = (preview_rect.y + 5..preview_rect.y + preview_rect.height - 1).any(|y| {
+        let sym = scrolled_buf[(sb_x, y)].symbol();
+        sym == "█" || sym == "│" || sym == "║"
+    });
+    assert!(
+        has_scrollbar,
+        "expected vertical scrollbar starting at preview y+5"
+    );
+
+    // 3. Untagged item: info line on y+2, single blank line on y+3, content on y+4.
+    let mut untagged_detail = sample_thread_detail();
+    untagged_detail.tags.clear();
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: preview_seq,
+        target: LoadTarget::PreviewPane,
+        detail: untagged_detail,
+    });
+    let untagged_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
+    assert!(
+        row_slice(&untagged_buf, preview_rect.y + 2, px_start, px_end).contains("[ISS]"),
+        "expected metadata info line at preview y+2"
+    );
+    assert!(
+        row_slice(&untagged_buf, preview_rect.y + 3, px_start, px_end)
+            .trim()
+            .is_empty(),
+        "expected single blank separator line at preview y+3 below info line, got {:?}",
+        row_slice(&untagged_buf, preview_rect.y + 3, px_start, px_end)
+    );
+    assert!(
+        row_slice(&untagged_buf, preview_rect.y + 4, px_start, px_end).contains("Root cause"),
+        "expected thread content to begin at preview y+4 for untagged item"
+    );
+}
