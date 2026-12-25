@@ -1,0 +1,48 @@
+# Agent Instructions (`lore` / `lored`)
+
+Read `SPEC.md` before planning or implementing any feature. Build strictly one slice or task at a time and do not introduce features listed under **Explicit Non-Goals (V1)**.
+
+## 1. Architecture & Crates
+
+- **Workspace:** 3 crates under `crates/`:
+    - `protocol`: Shared `serde`-serialized NDJSON `Request` / `Response` envelopes, DTOs, and `PROTOCOL_VERSION`. Keep dependency-light (`serde`, `serde_json`, `thiserror`).
+    - `server` (`lored`): SQLite via `rusqlite` with `features = ["bundled"]` (so FTS5 and an up-to-date SQLite are statically linked). Subcommands via `clap` (`serve` default, `ingest-hook`, `digest`).
+    - `client` (`lore`): `clap` CLI + `ratatui` (with `crossterm`) TUI, `tui-markdown` + `syntect` for Markdown and `@ref` code highlighting, `serde_yaml` (or lightweight frontmatter parser) for `$EDITOR` templates.
+- **Error handling:** Use `anyhow` in `client` and `server` binaries; use typed `thiserror` enums in `protocol` and library modules.
+
+## 2. Hard Invariants (Never Violate)
+
+1. **Server `stdout` is strictly the NDJSON wire:** `lored` MUST NEVER call `println!` or write logs to `stdout` in NDJSON server mode. Route all logging/diagnostics to `stderr`.
+2. **Always flush after every NDJSON line:** Both `lored` (`stdout`) and `SshClient` (`ChildStdin`) MUST `.flush()` immediately after writing each `\n`-terminated compact JSON line. Never use pretty-printed JSON on the wire.
+3. **SSH flags:** Always invoke system `ssh` with `-T` (disable PTY) and `-o BatchMode=yes` (fail fast instead of hanging on prompts).
+4. **Never block the Ratatui UI loop:** All SSH/transport calls in the TUI MUST run on a dedicated background worker thread communicating via `std::sync::mpsc` channels (do not pull in `tokio` unless clearly justified—keep the binary simple and synchronous threads clean).
+5. **SQLite concurrency & safety:** Every SQLite connection MUST enable `WAL` mode, `busy_timeout = 5000`, and `foreign_keys = ON`. Use parameterized queries only.
+6. **Immutable `@ref` snapshots:** Always resolve and store snippet text in `code_refs` on write; never rely on live `git show` to render a saved thread. Enforce the 60-line maximum per `@ref`.
+7. **Draft preservation:** Never delete a user's `$EDITOR` temp file if parsing, `@ref` resolution, or SSH submission fails.
+8. **Hook safety:** `lored ingest-hook` must be idempotent and exit `0` on missing `#ID`s or non-fatal parse errors so it never blocks `git push`.
+
+## 3. Security & Environment Rules
+
+- **NEVER run `ssh` against any real remote host or VPS.** All tests and verification must run strictly locally.
+- Use an injectable server command (e.g., `LORE_LOCAL_CMD` or a transport builder accepting `Command`) so client integration tests spawn the locally compiled `lored` binary directly against a temporary SQLite database.
+
+## 4. Testing Expectations
+
+- **Server integration tests:** Spawn the compiled `lored` binary in tests, pipe NDJSON over `stdin`, assert on `stdout` responses, and verify FTS5 search, `code_refs`, and `ingest-hook` using temporary bare Git repos (`git init --bare` in `tempfile::TempDir`).
+- **TUI tests:** Cover state transitions, keybindings, and layout rendering (both narrow and wide terminals) using Ratatui's `TestBackend`.
+- **Keep tests deterministic:** Use `tempfile::TempDir` for all databases and scratch Git repositories; never write test artifacts into the project directory or `$HOME`.
+
+## 5. Verification Before Finishing Any Task
+
+After every code change, run and ensure zero errors and zero warnings:
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --check
+```
+
+When reporting completion, summarize what changed, note any trade-offs or assumptions made, and list any interactive terminal behaviors (such as `$EDITOR` suspend/resume or clipboard copying) that require manual human verification. ## 6. Up-to-Date Crate Documentation - Target `ratatui` 0.30.x (using `ratatui::run()` / `ratatui::init()` / `ratatui::restore()`, not legacy `Terminal::new` boilerplate unless needed for `$EDITOR` suspension).
+
+- Before using unfamiliar APIs in `ratatui`, `tui-markdown`, `syntect`, `clap`, or `rusqlite`, query the `rustdocs` MCP server for the exact version pinned in `Cargo.lock`.
+- If an MCP lookup is unavailable or unclear, inspect the exact installed crate source directly under `~/.cargo/registry/src/` (or check `Cargo.lock`) instead of guessing APIs.
