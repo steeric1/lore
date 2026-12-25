@@ -22,6 +22,7 @@ Back to [README.md](../README.md).
   linker = "clang"
   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
   ```
+- **Optional (`bun`):** Required only to run the standalone visual stress-test sandbox script (`scripts/seed-sandbox.ts`); zero external npm dependencies.
 
 ---
 
@@ -73,6 +74,17 @@ export LORE_LOCAL_CMD="$PWD/target/debug/lored --db /tmp/lore-dev.db --user dev"
 ```
 
 If you want to test server-side `@ref` fallback locally, append `--repos-dir /path/to/bare-repos` to `LORE_LOCAL_CMD`.
+
+### Pre-Populated Visual Sandbox
+
+If you have `bun` installed, `scripts/seed-sandbox.ts` builds `lore`/`lored`, seeds a throwaway multi-repo database under `/tmp/lore-sandbox` with realistic threads, `@ref` cards, and `commit_links`, prints a cheat sheet of notable `#ID`s, and launches the TUI:
+
+```bash
+bun scripts/seed-sandbox.ts --reset --offline
+bun scripts/seed-sandbox.ts --offline --release   # optimized release binaries
+```
+
+See [testing.md](./testing.md#visual-stress-test-sandbox) for all CLI flags, fixture details, and FTS5 search tokens.
 
 ### Testing `lored` Directly Over NDJSON `stdin`
 

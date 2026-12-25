@@ -348,7 +348,7 @@ pub fn run_tui(
 ) -> Result<()> {
     let worker = TuiWorker::spawn(target);
     let mut app = App::new(git_ctx, initial_item_id);
-    let mut cache = ThreadRenderCache::default();
+    let mut cache = ThreadRenderCache::with_background_highlighter();
 
     let result = ratatui::run(|terminal| -> Result<()> {
         if let Ok(size) = terminal.size() {
@@ -363,6 +363,8 @@ pub fn run_tui(
 
             let tick_reqs = app.tick(Instant::now());
             dispatch_all(&worker, tick_reqs);
+
+            cache.poll_highlights();
 
             terminal.draw(|frame| render::draw(frame, &mut app, &mut cache, Utc::now()))?;
 

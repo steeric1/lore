@@ -88,7 +88,63 @@ The shared harness in [crates/client/tests/common/mod.rs](../crates/client/tests
 
 ---
 
+## Visual Stress-Test Sandbox
+
+[scripts/seed-sandbox.ts](../scripts/seed-sandbox.ts) is a standalone, executable, zero-dependency Bun TypeScript script (requires `bun`; no `package.json` or npm packages) for manual visual QA of the `lore` TUI. It builds `lore` and `lored`, sets up two Git repositories, populates a throwaway SQLite database strictly through the real `lored` NDJSON wire (alternating across `alice`, `bob`, `matti`, and `sara`) and `lored ingest-hook`, verifies FTS5 search and `commit_links`, prints a cheat sheet of notable `#ID`s, and launches `lore` interactively inside the primary repo.
+
+- **Isolation:** All cloned repos, bare hook repo, push worktree, and SQLite state live strictly under `/tmp/lore-sandbox` (`lore.db`, `repos/`, `bare/`, `push-worktree/`), and `lore` is launched with `LORE_CONFIG=/tmp/lore-sandbox/config.toml` alongside `LORE_LOCAL_CMD` so `~/.config/lore` and this repository are never touched.
+- **Offline test safety:** The script is intentionally **not** wired into `cargo nextest` so automated tests stay offline and deterministic.
+
+### Common Invocations
+
+```bash
+# Online: shallow-clone default GitHub repos, fetch real issues/comments, and launch lore
+bun scripts/seed-sandbox.ts --reset
+
+# Offline: synthesize two local multi-commit repos (sandbox-core, sandbox-ui) and synthetic issues
+bun scripts/seed-sandbox.ts --reset --offline
+
+# Build and launch optimized release binaries (or add --skip-build on subsequent runs)
+bun scripts/seed-sandbox.ts --offline --release
+bun scripts/seed-sandbox.ts --offline --release --skip-build
+
+# Seed, verify FTS5 + commit_links, print cheat sheet + launch command, and exit without launching TUI
+bun scripts/seed-sandbox.ts --reset --offline --no-launch
+
+# Custom GitHub repos (optionally set GITHUB_TOKEN for higher API rate limits)
+bun scripts/seed-sandbox.ts --reset --primary-repo BurntSushi/ripgrep --secondary-repo ratatui/ratatui
+```
+
+### CLI Flags
+
+| Flag | Default | Behavior |
+| :--- | :--- | :--- |
+| `--reset` | `false` | Wipe `/tmp/lore-sandbox` completely (including cloned repos) before rebuilding. Without `--reset`, existing clones under `/tmp/lore-sandbox/repos/` are reused while `lore.db`, `bare/`, and `push-worktree/` are rebuilt cleanly so `#ID`s stay deterministic. |
+| `--offline` | `false` | Skip all network calls; synthesize local repos (`sandbox-core`, `sandbox-ui`) and 15 synthetic backlog items. |
+| `--release` | `false` | Build (`cargo build --workspace --release`) and run `target/release/{lore,lored}` instead of debug binaries. |
+| `--skip-build` | `false` | Skip `cargo build` and reuse existing binaries for the selected profile (`debug` or `release`). |
+| `--no-launch` | `false` | Seed, run post-seed FTS5 and `commit_links` verification, print the cheat sheet and manual re-launch command, and exit `0`. |
+| `--primary-repo <slug>` | `BurntSushi/ripgrep` | Primary GitHub `owner/repo` to shallow-clone (`--depth 30`) and fetch issues/comments from. |
+| `--secondary-repo <slug>` | `ratatui/ratatui` | Secondary GitHub `owner/repo` for testing `a` (Current Repo vs. All Repos). |
+| `--user <name>` | `alice` | Persona identity passed to `lored` when launching `lore`. |
+| `-h`, `--help` | — | Print usage and exit. |
+
+### Seeded Fixtures
+
+- **5 targeted UI stress fixtures on the primary repo:**
+  - `#1` (**pinned, open**) — Deep thread with 14 replies, Markdown table, fenced `sql`/`rust`/`diff` blocks, inline `@ref` cards in body and reply, deep-comment FTS5 token `KINETIC_WAL_SENTINEL_742`, and both `Refs` and `Fixes` `commit_links` ingested via `lored ingest-hook` (reopened after hook ingestion so it stays visible under the default `open` filter).
+  - `#2` (**pinned, open**) — Multi-extension `@ref` showcase covering a single-line `.rs` ref (with highlight line), `.toml` and `.md` range refs, a wide unwrapped line, a stale `HEAD~N` snapshot triggering `[changed since <sha>]`, and an `@ref`-snippet FTS5 token (`ZEPHYR_SNIPPET_NEEDLE_909` offline; dynamically extracted identifier online).
+  - `#3` (**open**) — 140+ character title with Finnish `ÅÄÖ/åäö`, wide emojis (`🐛`, `🚀`, `🦀`, `🇫🇮`), 6 tags, and a long unbroken URL.
+  - `#4` (**closed**) — Discussion auto-closed strictly by a `Fixes #4` commit pushed to the bare repo and ingested via `lored ingest-hook` (visible under `s` → Closed / All).
+  - `#5` (**open**) — Minimal empty-body discussion.
+- **Primary backlog (~15–17 items):** Online mode fetches up to 17 non-PR issues and up to 8 comment threads from the GitHub REST API (honoring `GITHUB_TOKEN` if set and gracefully falling back to 15 synthetic items on rate-limit, offline, or clone failure).
+- **Secondary repo (6 items):** Mixed `issue`/`discussion`, `open`/`closed`, 1 pinned item, tags, replies, and a real `@ref` resolved from the secondary repo for testing `a` (Current Repo vs. All Repos).
+
+---
+
 ## Manual Terminal QA Checklist
+
+Run `bun scripts/seed-sandbox.ts --offline` (or `--reset` online) for a pre-populated sandbox that covers most items below.
 
 Automated tests use `LORE_LOCAL_CMD`, `TestBackend`, and fake shell `$EDITOR` scripts. Manually verify these behaviors when changing TUI, editor, clipboard, or transport code:
 

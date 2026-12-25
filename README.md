@@ -28,6 +28,8 @@ export LORE_LOCAL_CMD="$PWD/target/debug/lored --db /tmp/lore-demo.db --user $US
 ./target/debug/lore            # launches interactive TUI
 ```
 
+> For a pre-populated multi-repo sandbox (with `@ref` cards, commit links, and UI edge cases), run `bun scripts/seed-sandbox.ts --offline` — see [docs/testing.md](docs/testing.md#visual-stress-test-sandbox).
+
 ### Connect to a VPS
 
 Once `lored` is deployed with OpenSSH forced commands (see [docs/deployment.md](docs/deployment.md)), create `~/.config/lore/config.toml`:
@@ -51,6 +53,6 @@ lore
 | [docs/user-guide.md](docs/user-guide.md) | Client install & config, CLI reference, TUI walkthrough & keybindings, `$EDITOR` workflow, `@ref` snapshots, Git commit linking |
 | [docs/deployment.md](docs/deployment.md) | Release builds, VPS user/permissions, WAL-safe SQLite backups, OpenSSH forced commands, `post-receive` hooks, Slack cron digest, upgrades |
 | [docs/development.md](docs/development.md) | Toolchain & optional `mold`/`cargo-nextest`, workspace crate map, architectural invariants, local `LORE_LOCAL_CMD` & NDJSON debugging |
-| [docs/testing.md](docs/testing.md) | Unit, stdio integration, `TestBackend`, `assert_cmd` smoke, and `termlens` PTY test layers; fast vs. full commands; manual QA checklist |
+| [docs/testing.md](docs/testing.md) | Unit, stdio integration, `TestBackend`, `assert_cmd` smoke, and `termlens` PTY test layers; fast vs. full commands; visual sandbox script (`scripts/seed-sandbox.ts`); manual QA checklist |
 | [docs/architecture.md](docs/architecture.md) | Component flow, TUI threading model, NDJSON wire protocol (`Request`/`Response`/`ErrorCode`), SQLite + FTS5 schema, V1 non-goals |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Runbook for SSH `BatchMode=yes`, shell banners breaking stdout, `version_mismatch`, SQLite locks, hooks, draft recovery, `@ref` & clipboard |

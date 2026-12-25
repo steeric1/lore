@@ -5,9 +5,13 @@
 //! `CodeRef` (`content`, `path`, `commit_sha`, `start_line`, `end_line`, `highlight_line`).
 //! This module never invokes `git`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
 
 use chrono::{DateTime, Utc};
 use lore_protocol::{CodeRef, CommitAction, ThreadDetail};
@@ -22,6 +26,202 @@ use unicode_width::UnicodeWidthChar;
 use crate::format::format_relative_time;
 
 const HIGHLIGHT_LINE_BG: Color = Color::Rgb(42, 48, 66);
+const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HighlightKey {
+    path: String,
+    content_len: usize,
+    content_hash: u64,
+}
+
+impl HighlightKey {
+    fn new(path: &str, content: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        content.hash(&mut hasher);
+        Self {
+            path: path.to_string(),
+            content_len: content.len(),
+            content_hash: hasher.finish(),
+        }
+    }
+}
+
+enum HighlightRequest {
+    Highlight {
+        key: HighlightKey,
+        path: String,
+        content: String,
+    },
+    Shutdown,
+}
+
+struct HighlightResult {
+    key: HighlightKey,
+    lines: Vec<Vec<Span<'static>>>,
+}
+
+#[derive(Debug)]
+struct HighlightWorker {
+    tx: Option<Sender<HighlightRequest>>,
+    rx: Receiver<HighlightResult>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HighlightWorker {
+    fn spawn() -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<HighlightRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<HighlightResult>();
+        let handle = thread::spawn(move || {
+            // Pre-warm SyntaxSet + ThemeSet off the UI thread while the client connects.
+            let _ = syntax_assets();
+            while let Ok(req) = req_rx.recv() {
+                match req {
+                    HighlightRequest::Shutdown => break,
+                    HighlightRequest::Highlight { key, path, content } => {
+                        let lines = highlight_code_lines(&path, &content);
+                        if res_tx.send(HighlightResult { key, lines }).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            tx: Some(req_tx),
+            rx: res_rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn send(&self, req: HighlightRequest) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(req);
+        }
+    }
+
+    fn try_recv(&self) -> Option<HighlightResult> {
+        self.rx.try_recv().ok()
+    }
+
+    #[cfg(test)]
+    fn shutdown_and_join(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(HighlightRequest::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for HighlightWorker {
+    fn drop(&mut self) {
+        // Send shutdown and detach without joining so quitting the TUI never blocks
+        // on an in-progress cold syntax regex compilation.
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(HighlightRequest::Shutdown);
+        }
+        drop(self.handle.take());
+    }
+}
+
+#[derive(Debug)]
+struct SnippetHighlightStore {
+    cache: HashMap<HighlightKey, Vec<Vec<Span<'static>>>>,
+    order: VecDeque<HighlightKey>,
+    in_flight: HashSet<HighlightKey>,
+    worker: Option<HighlightWorker>,
+    rev: u64,
+    max_entries: usize,
+}
+
+impl Default for SnippetHighlightStore {
+    fn default() -> Self {
+        Self {
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            in_flight: HashSet::new(),
+            worker: None,
+            rev: 0,
+            max_entries: MAX_HIGHLIGHT_CACHE_ENTRIES,
+        }
+    }
+}
+
+impl SnippetHighlightStore {
+    fn with_background_highlighter() -> Self {
+        Self {
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            in_flight: HashSet::new(),
+            worker: Some(HighlightWorker::spawn()),
+            rev: 0,
+            max_entries: MAX_HIGHLIGHT_CACHE_ENTRIES,
+        }
+    }
+
+    fn insert_cached(&mut self, key: HighlightKey, lines: Vec<Vec<Span<'static>>>) {
+        if let Some(existing) = self.cache.get_mut(&key) {
+            *existing = lines;
+            return;
+        }
+        while self.max_entries > 0 && self.cache.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if self.max_entries > 0 {
+            self.order.push_back(key.clone());
+            self.cache.insert(key, lines);
+        }
+    }
+
+    fn resolve_lines(&mut self, code_ref: &CodeRef) -> Vec<Vec<Span<'static>>> {
+        let key = HighlightKey::new(&code_ref.path, &code_ref.content);
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        if let Some(worker) = &self.worker {
+            if self.in_flight.insert(key.clone()) {
+                worker.send(HighlightRequest::Highlight {
+                    key,
+                    path: code_ref.path.clone(),
+                    content: code_ref.content.clone(),
+                });
+            }
+            return code_ref
+                .content
+                .lines()
+                .map(|line| vec![Span::raw(line.to_string())])
+                .collect();
+        }
+        let lines = highlight_code_lines(&code_ref.path, &code_ref.content);
+        self.insert_cached(key, lines.clone());
+        lines
+    }
+
+    fn poll(&mut self) -> bool {
+        let mut completed = Vec::new();
+        if let Some(worker) = &self.worker {
+            while let Some(res) = worker.try_recv() {
+                completed.push(res);
+            }
+        }
+        if completed.is_empty() {
+            return false;
+        }
+        for res in completed {
+            self.in_flight.remove(&res.key);
+            self.insert_cached(res.key, res.lines);
+            self.rev = self.rev.wrapping_add(1);
+        }
+        true
+    }
+}
 
 struct SyntaxAssets {
     syntax_set: SyntaxSet,
@@ -353,6 +553,17 @@ pub fn render_code_ref_card(
     focused: bool,
     stale_badge: Option<&str>,
 ) -> Vec<Line<'static>> {
+    let highlighted = highlight_code_lines(&code_ref.path, &code_ref.content);
+    render_code_ref_card_with_highlighted(code_ref, width, focused, stale_badge, &highlighted)
+}
+
+fn render_code_ref_card_with_highlighted(
+    code_ref: &CodeRef,
+    width: usize,
+    focused: bool,
+    stale_badge: Option<&str>,
+    highlighted: &[Vec<Span<'static>>],
+) -> Vec<Line<'static>> {
     let card_w = width.max(20).min(width.max(4));
     let border_style = if focused {
         Style::default()
@@ -405,7 +616,6 @@ pub fn render_code_ref_card(
     let overhead = num_w + 7;
     let code_budget = card_w.saturating_sub(overhead);
 
-    let highlighted = highlight_code_lines(&code_ref.path, &code_ref.content);
     let raw_lines: Vec<&str> = code_ref.content.lines().collect();
 
     for (idx, raw_line) in raw_lines.iter().enumerate() {
@@ -500,6 +710,7 @@ fn push_body_with_refs(
     focused_ref: Option<usize>,
     stale_badges: &HashMap<i64, String>,
     ref_cursor: &mut usize,
+    mut snippets: Option<&mut SnippetHighlightStore>,
 ) {
     let segments = split_body_segments(body, code_refs);
     for (seg_idx, segment) in segments.into_iter().enumerate() {
@@ -521,7 +732,19 @@ fn push_body_with_refs(
                 let focused = focused_ref == Some(idx);
                 let stale = stale_badges.get(&code_ref.id).map(String::as_str);
                 let start_row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-                let card = render_code_ref_card(code_ref, width, focused, stale);
+                let card = match snippets.as_deref_mut() {
+                    Some(store) => {
+                        let highlighted = store.resolve_lines(code_ref);
+                        render_code_ref_card_with_highlighted(
+                            code_ref,
+                            width,
+                            focused,
+                            stale,
+                            &highlighted,
+                        )
+                    }
+                    None => render_code_ref_card(code_ref, width, focused, stale),
+                };
                 lines.extend(card);
                 let end_row = u16::try_from(lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
                 ref_spans.push((start_row, end_row));
@@ -538,6 +761,17 @@ pub fn build_rendered_thread(
     stale_badges: &HashMap<i64, String>,
     now: DateTime<Utc>,
 ) -> RenderedThread {
+    build_rendered_thread_with_snippets(detail, width, focused_ref, stale_badges, now, None)
+}
+
+fn build_rendered_thread_with_snippets(
+    detail: &ThreadDetail,
+    width: u16,
+    focused_ref: Option<usize>,
+    stale_badges: &HashMap<i64, String>,
+    now: DateTime<Utc>,
+    mut snippets: Option<&mut SnippetHighlightStore>,
+) -> RenderedThread {
     let w = usize::from(width.max(20));
     let mut lines = Vec::new();
     let mut ref_spans = Vec::new();
@@ -552,6 +786,7 @@ pub fn build_rendered_thread(
         focused_ref,
         stale_badges,
         &mut ref_cursor,
+        snippets.as_deref_mut(),
     );
 
     if lines.is_empty() {
@@ -606,6 +841,7 @@ pub fn build_rendered_thread(
                         focused_ref,
                         stale_badges,
                         &mut ref_cursor,
+                        snippets.as_deref_mut(),
                     );
                 }
                 Event::Commit(link) => {
@@ -644,6 +880,7 @@ struct CacheKey {
     commit_link_count: usize,
     focused_ref: Option<usize>,
     stale_rev: u64,
+    highlight_rev: u64,
     width: u16,
 }
 
@@ -654,9 +891,28 @@ pub struct ThreadRenderCache {
     thread_val: Option<RenderedThread>,
     preview_key: Option<CacheKey>,
     preview_val: Option<RenderedThread>,
+    snippets: SnippetHighlightStore,
 }
 
 impl ThreadRenderCache {
+    /// Creates a cache backed by a dedicated background `syntect` worker thread so
+    /// cold syntax compilation never blocks the Ratatui draw loop.
+    pub fn with_background_highlighter() -> Self {
+        Self {
+            thread_key: None,
+            thread_val: None,
+            preview_key: None,
+            preview_val: None,
+            snippets: SnippetHighlightStore::with_background_highlighter(),
+        }
+    }
+
+    /// Drains completed background syntax-highlight results without blocking.
+    /// Returns `true` if any snippet cache entry was updated.
+    pub fn poll_highlights(&mut self) -> bool {
+        self.snippets.poll()
+    }
+
     pub fn get_or_render_thread(
         &mut self,
         detail: &ThreadDetail,
@@ -673,15 +929,17 @@ impl ThreadRenderCache {
             commit_link_count: detail.commit_links.len(),
             focused_ref,
             stale_rev,
+            highlight_rev: self.snippets.rev,
             width,
         };
         if self.thread_key.as_ref() != Some(&key) || self.thread_val.is_none() {
-            self.thread_val = Some(build_rendered_thread(
+            self.thread_val = Some(build_rendered_thread_with_snippets(
                 detail,
                 width,
                 focused_ref,
                 stale_badges,
                 now,
+                Some(&mut self.snippets),
             ));
             self.thread_key = Some(key);
         }
@@ -703,15 +961,17 @@ impl ThreadRenderCache {
             commit_link_count: detail.commit_links.len(),
             focused_ref: None,
             stale_rev,
+            highlight_rev: self.snippets.rev,
             width,
         };
         if self.preview_key.as_ref() != Some(&key) || self.preview_val.is_none() {
-            self.preview_val = Some(build_rendered_thread(
+            self.preview_val = Some(build_rendered_thread_with_snippets(
                 detail,
                 width,
                 None,
                 stale_badges,
                 now,
+                Some(&mut self.snippets),
             ));
             self.preview_key = Some(key);
         }
@@ -918,5 +1178,146 @@ Outro";
                 "width={width}"
             );
         }
+    }
+
+    fn sample_thread_with_rust_ref() -> ThreadDetail {
+        ThreadDetail {
+            item: Item {
+                id: 99,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Async highlight".into(),
+                body: "@ref src/main.rs:11".into(),
+                author: "alice".into(),
+                branch: Some("main".into()),
+                commit_sha: Some("9f4a21c01234".into()),
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T11:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![sample_ref("src/main.rs:11", "src/main.rs", Some(11))],
+            comments: vec![],
+            commit_links: vec![],
+        }
+    }
+
+    #[test]
+    fn async_highlight_renders_plain_immediately_then_upgrades() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let detail = sample_thread_with_rust_ref();
+        let mut cache = ThreadRenderCache::with_background_highlighter();
+
+        let (initial_spans, initial_len, initial_text) = {
+            let rendered =
+                cache.get_or_render_thread(&detail, 72, Some(0), &HashMap::new(), 0, now);
+            let text = rendered
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            (rendered.ref_spans.clone(), rendered.lines.len(), text)
+        };
+        assert_eq!(initial_spans.len(), 1);
+        assert!(initial_text.contains("src/main.rs:10-12"));
+        assert!(initial_text.contains("11 >"));
+        assert!(initial_text.contains("let x = 42;"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut upgraded = false;
+        while std::time::Instant::now() < deadline {
+            if cache.poll_highlights() {
+                upgraded = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(upgraded, "expected background highlight worker to finish");
+
+        let rendered = cache.get_or_render_thread(&detail, 72, Some(0), &HashMap::new(), 0, now);
+        assert_eq!(rendered.ref_spans, initial_spans);
+        assert_eq!(rendered.lines.len(), initial_len);
+
+        let fn_line = rendered
+            .lines
+            .iter()
+            .find(|l| l.to_string().contains("fn main()"))
+            .expect("code line present");
+        let has_rgb_syntax = fn_line
+            .spans
+            .iter()
+            .any(|s| matches!(s.style.fg, Some(Color::Rgb(_, _, _))));
+        assert!(
+            has_rgb_syntax,
+            "expected syntect RGB styles after upgrade: {fn_line:?}"
+        );
+    }
+
+    #[test]
+    fn snippet_cache_deduplicates_across_focus_and_width_changes() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let detail = sample_thread_with_rust_ref();
+        let mut sync_cache = ThreadRenderCache::default();
+
+        sync_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
+        sync_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, now);
+        sync_cache.get_or_render_preview(&detail, 60, &HashMap::new(), 2, now);
+
+        assert_eq!(sync_cache.snippets.cache.len(), 1);
+        assert_eq!(sync_cache.snippets.order.len(), 1);
+
+        let mut async_cache = ThreadRenderCache::with_background_highlighter();
+        async_cache.get_or_render_thread(&detail, 72, None, &HashMap::new(), 0, now);
+        async_cache.get_or_render_thread(&detail, 90, Some(0), &HashMap::new(), 1, now);
+        assert!(async_cache.snippets.in_flight.len() <= 1);
+    }
+
+    #[test]
+    fn snippet_cache_evicts_fifo_at_capacity() {
+        let mut store = SnippetHighlightStore {
+            max_entries: 2,
+            ..SnippetHighlightStore::default()
+        };
+        let k1 = HighlightKey::new("a.rs", "let a = 1;");
+        let k2 = HighlightKey::new("b.rs", "let b = 2;");
+        let k3 = HighlightKey::new("c.rs", "let c = 3;");
+
+        store.insert_cached(k1.clone(), vec![vec![Span::raw("a")]]);
+        store.insert_cached(k2.clone(), vec![vec![Span::raw("b")]]);
+        store.insert_cached(k3.clone(), vec![vec![Span::raw("c")]]);
+
+        assert_eq!(store.cache.len(), 2);
+        assert!(!store.cache.contains_key(&k1));
+        assert!(store.cache.contains_key(&k2));
+        assert!(store.cache.contains_key(&k3));
+    }
+
+    #[test]
+    fn highlight_worker_shuts_down_cleanly() {
+        let mut worker = HighlightWorker::spawn();
+        let key = HighlightKey::new("src/x.rs", "fn x() {}");
+        worker.send(HighlightRequest::Highlight {
+            key: key.clone(),
+            path: "src/x.rs".to_string(),
+            content: "fn x() {}".to_string(),
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut received = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = worker.try_recv() {
+                assert_eq!(res.key, key);
+                received = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(received, "expected worker response");
+        worker.shutdown_and_join();
     }
 }
