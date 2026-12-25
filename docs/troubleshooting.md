@@ -1,0 +1,137 @@
+# Troubleshooting & Runbook
+
+Common failures, root causes, and concrete fixes grounded in `lore` / `lored` behavior.
+
+Back to [README.md](../README.md).
+
+## SSH `BatchMode=yes` / `ssh-agent` Failures
+
+**Symptoms:** `Permission denied (publickey)`, `Host key verification failed`, or immediate disconnect on startup.
+
+**Cause:** `lore` always runs `ssh -T -o BatchMode=yes <host> <remote_cmd>`, which disables interactive passphrase and host-key prompts so the TUI never hangs.
+
+**Fix:**
+1. Test the exact command manually:
+   ```bash
+   ssh -T -o BatchMode=yes lore@vps.example.com
+   ```
+2. Add your key to `ssh-agent`:
+   ```bash
+   ssh-add -l
+   ssh-add ~/.ssh/id_ed25519
+   ```
+3. Accept the host key once interactively (or via `ssh-keyscan`) so it is stored in `~/.ssh/known_hosts`.
+4. Confirm your key line exists in `/var/lib/lore/.ssh/authorized_keys` with mode `0600` (`.ssh` mode `0700`).
+
+---
+
+## Remote Shell Profile or MOTD Breaking NDJSON `stdout`
+
+**Symptoms:** JSON decode error on connect (unexpected non-JSON characters before `hello_ok`).
+
+**Cause:** `lored serve` shares `stdout` with OpenSSH's command output. If `.bashrc`, `.profile`, or `/etc/motd` prints text on non-interactive SSH login, `lore` tries to parse it as NDJSON.
+
+**Fix:**
+- Preferred: use a forced `command="/usr/local/bin/lored ..."` entry in `authorized_keys` with the `lore` user's shell set to `/bin/sh` (see [deployment.md](./deployment.md)).
+- Otherwise, guard shell rc output so it only runs for interactive shells:
+  ```sh
+  case $- in
+    *i*) ;;
+    *) return ;;
+  esac
+  ```
+- Confirm `stdout` starts cleanly with JSON:
+  ```bash
+  printf '{"req_id":1,"type":"hello","protocol_version":1}\n' \
+    | ssh -T -o BatchMode=yes lore@vps.example.com
+  ```
+
+---
+
+## `version_mismatch` Errors
+
+**Symptoms:** `protocol version mismatch: client=<x>, server=<y>`.
+
+**Cause:** The client `lore` and server `lored` were compiled with different `PROTOCOL_VERSION` values.
+
+**Fix:**
+1. Compare versions:
+   ```bash
+   lore --version
+   ssh -T -o BatchMode=yes lore@vps.example.com --version  # if no forced command
+   ```
+2. Upgrade the mismatched binary following the atomic upgrade procedure in [deployment.md](./deployment.md#safe-upgrade-procedure-protocol_version-changes).
+
+---
+
+## SQLite Lock or Permission Errors
+
+**Symptoms:** `database is locked`, `attempt to write a readonly database`, or `unable to open database file`.
+
+**Cause:** SQLite WAL mode requires write permission on the **directory** containing `lore.db` (to create/update `lore.db-wal` and `lore.db-shm`), not just the `.db` file. NFS/network filesystems also break WAL shared-memory locking.
+
+**Fix:**
+1. Check ownership and permissions on `/var/lib/lore` and its files:
+   ```bash
+   ls -la /var/lib/lore
+   ```
+   Ensure both the SSH user running `lored serve` and the user running `hooks/post-receive` share read/write access (e.g. `chown lore:git /var/lib/lore && chmod 2770 /var/lib/lore`).
+2. Confirm `/var/lib/lore` is on a local filesystem (`df -T /var/lib/lore`).
+3. Verify no process holds an orphaned exclusive lock:
+   ```bash
+   lsof /var/lib/lore/lore.db
+   ```
+
+---
+
+## `post-receive` Hook Not Triggering or Not Closing Items
+
+**Symptoms:** Pushing a commit with `Fixes #42` succeeds, but `#42` stays open and has no commit link.
+
+**Checks:**
+1. **Executable bit:** `ls -l /srv/git/<repo>.git/hooks/post-receive` must show `-rwxr-xr-x`. Fix with `chmod 0755`.
+2. **Matching `--db` path:** Verify the hook points to the exact same `--db` file as `authorized_keys`.
+3. **Matching repo name:** `basename "$(pwd)" .git` must match `items.repo`. If a bare repo directory is named differently, hardcode `--repo <name>` in that hook.
+4. **Commit directive syntax:** Must match word-bounded `refs`/`ref`/`see`/`relate(s) to #ID` or `fix(es/ed)`/`close(s/d)`/`resolve(s/d) #ID`. Words like `prefixes #42` or `discloses #42` intentionally do not match.
+5. **Check `stderr` warnings on push:** `lored ingest-hook` always exits `0` so it never blocks `git push`; warnings are printed to `stderr` (`remote: lored ingest-hook: warning: ...`).
+6. **Re-run safely:** Because `commit_links` has `UNIQUE (item_id, repo, commit_sha)`, manually replaying a ref update into `lored ingest-hook` is idempotent.
+
+---
+
+## Recovering Unsent `$EDITOR` Draft Files
+
+Drafts are stored under `$TMPDIR` (default `/tmp`) as `lore-draft-<pid>-<nanos>-<attempt>.md` and are **never deleted** on failure or when a new item has an empty title with a non-empty body.
+
+- **Inside the TUI:** When submission fails, the **Draft Preserved** modal shows the exact path.
+  - Press `Enter` or `e` to re-open the draft with `<!-- LORE ERROR: ... -->` prepended at the top, fix the issue, and save to resubmit.
+  - Press `Esc` or `q` to dismiss while keeping the file on disk (the path also appears in the footer).
+- **From CLI (`lore new -e`):** Read the `draft preserved at '...'` path printed to `stderr`.
+- **Finding older drafts:**
+  ```bash
+  ls -lt "${TMPDIR:-/tmp}"/lore-draft-*.md
+  ```
+
+---
+
+## `@ref` Resolution Failures
+
+| Error | Cause & Fix |
+| :--- | :--- |
+| `NoLocalHead` / unborn repo | Repository has zero commits yet. Create an initial commit before using `@ref path:line`, or specify an explicit commit. |
+| `server --repos-dir is not configured` | You referenced a file outside the matching local repo (or with an unpushed/unknown commit), and `lored` lacks `--repos-dir`. Add `--repos-dir /srv/git` to `authorized_keys` (or `LORE_LOCAL_CMD`). |
+| `code ref has N lines, exceeding maximum of 60` | Narrow the range to 60 lines or fewer; `lore` strictly rejects oversized refs rather than truncating them. |
+| `uncommitted local changes` warning | Non-fatal: `lore` always snapshots from `HEAD` (not dirty working-tree lines). Commit changes first if you want the edited lines captured. |
+| Invalid path error | `@ref` paths must be repo-relative POSIX paths (no leading `/`, no `..` or `.`, no `\`). |
+
+---
+
+## TUI & Clipboard Quirks
+
+- **Bare `lore` exits with TTY error:** `lore` refuses to start the TUI when `stdin` or `stdout` is piped. Use `lore ls`, `lore new`, `lore <id>`, or `lore digest` in scripts.
+- **`y` prints `Sent 'Refs #N' via OSC 52 clipboard` but clipboard is empty:**
+  - Inside `tmux`, enable OSC 52 passthrough in `~/.tmux.conf`:
+    ```tmux
+    set -s set-clipboard on
+    ```
+  - On Linux desktops without OSC 52 support, install `wl-clipboard` (`wl-copy`) on Wayland or `xclip`/`xsel` on X11.
+- **No split pane in List View:** Terminals narrower than `120` columns collapse to single-pane mode by design. Widen the terminal to `>= 120` columns for List + Preview.
