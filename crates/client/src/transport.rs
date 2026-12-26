@@ -218,6 +218,17 @@ impl SshClient {
                 std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
             ) {
                 self.wait_briefly_for_stderr();
+                let exit_status = self.child.try_wait().ok().flatten();
+                emit_log(
+                    self.verbose_sink.as_ref(),
+                    LogKind::Error,
+                    || match exit_status {
+                        Some(status) => {
+                            format!("transport: disconnected (broken pipe, exit {status})")
+                        }
+                        None => "transport: disconnected (broken pipe)".to_string(),
+                    },
+                );
                 return Err(TransportError::Disconnected {
                     stderr: self.captured_stderr(),
                 });
@@ -449,15 +460,15 @@ impl SshClient {
     }
 
     fn wait_briefly_for_stderr(&mut self) {
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        if let Some(handle) = self.stderr_thread.take()
-            && matches!(self.child.try_wait(), Ok(Some(_)))
+        if matches!(self.child.try_wait(), Ok(Some(_)))
+            && let Some(handle) = self.stderr_thread.take()
         {
             let _ = handle.join();
         }

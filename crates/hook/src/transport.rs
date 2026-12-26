@@ -317,7 +317,7 @@ mod tests {
         assert!(err.to_string().contains("auth denied"), "err={err}");
 
         let mut bad_json_cmd = Command::new("sh");
-        bad_json_cmd.args(["-c", "printf 'not-json\\n'"]);
+        bad_json_cmd.args(["-c", "IFS= read -r _line; printf 'not-json\\n'"]);
         let err = send_push_batches(bad_json_cmd, &[sample_batch()], Duration::from_secs(5))
             .expect_err("expected decode error");
         assert!(matches!(err, HookTransportError::Decode(_)));

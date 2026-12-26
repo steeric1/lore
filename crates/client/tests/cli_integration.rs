@@ -528,7 +528,10 @@ fn ssh_client_verbose_sink_captures_handshake_crud_latency_stderr_and_eof() {
         });
 
         let mut eof_cmd = Command::new("sh");
-        eof_cmd.args(["-c", "echo 'ssh auth notice' >&2; exit 255"]);
+        eof_cmd.args([
+            "-c",
+            "IFS= read -r _line; echo 'ssh auth notice' >&2; exit 255",
+        ]);
         assert!(SshClient::connect_with_command_and_sink(eof_cmd, Some(sink)).is_err());
 
         let recorded = logs.lock().unwrap();
