@@ -32,7 +32,8 @@ Back to [README.md](../README.md).
 | Path | Package | Binary | Responsibility |
 | :--- | :--- | :--- | :--- |
 | `crates/protocol` | `lore-protocol` | — | Shared `serde` NDJSON envelopes (`Request`/`Response`), DTOs, `PROTOCOL_VERSION`, `ErrorCode`, validation, `@ref` spec parsing & line slicing, duration parsing & digest formatting. Minimal deps: `serde`, `serde_json`, `thiserror`. |
-| `crates/server` | `lore-server` | `lored` | `clap` CLI (`serve` default, `digest`, `ingest-hook`), NDJSON `stdin`/`stdout` loop, SQLite + FTS5 persistence (`Store`, `ReadOnlyStore`, `ItemPage`, `rusqlite` `bundled`), bare-repo `@ref` fallback & staleness check (`check_code_refs_staleness_bare`), `post-receive` hook ingestion. |
+| `crates/server` | `lore-server` | `lored` | `clap` CLI (`serve` default, `digest`, `ingest-hook`, `ingest-push`), NDJSON `stdin`/`stdout` loop, SQLite + FTS5 persistence (`Store`, `ReadOnlyStore`, `ItemPage`, `rusqlite` `bundled`), bare-repo `@ref` fallback & staleness check (`check_code_refs_staleness_bare`), local & remote `post-receive` hook ingestion. |
+| `crates/hook` | `lore-hook` | `lore-hook` | Lightweight remote `post-receive` hook forwarder for split-VPS Git hosts (`lore-protocol`, `clap`, `thiserror` only — zero `rusqlite`, `lore-server`, or `tokio`). Walks bare-repo commits, skips empty pushes, and streams bounded `HookPushRequest` NDJSON over one-way SSH (or `LORE_HOOK_LOCAL_CMD`). |
 | `crates/client` | `lore-client` | `lore` | `clap` CLI (with global `-v`/`--verbose`), config & `SshClient` transport, `verbose` logging, local Git context & `@ref` resolution, `$EDITOR` frontmatter & `DraftFile` guard, OSC 52 + native clipboard, Ratatui TUI (`state`, `render`, `highlight`, `search`, `worker`). |
 | `crates/web` | `lore-web` | `lore-web` | Optional strictly read-only (`GET`/`HEAD`), mobile-first zero-JS HTTP companion (`axum`, `tokio`, `maud`, `pulldown-cmark`, `ammonia`, `syntect`), embedded CSS matching [DESIGN.md](../DESIGN.md). Reuses `lore-server`'s `ReadOnlyStore` and `check_code_refs_staleness_bare`. |
 | `tools/vps-sim` | `vps-sim` | `vps-sim` | Internal Docker single-VPS OpenSSH simulator & 7-step E2E runner using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies. |
@@ -48,14 +49,14 @@ From [AGENTS.md](../AGENTS.md)—preserve these across every change:
 
 1. **Server `stdout` is strictly the NDJSON wire:** Never write logs or `println!` to `stdout` in `serve` mode. Send diagnostics to `stderr`.
 2. **Flush after every NDJSON line:** Both `lored` and `SshClient` write compact single-line JSON terminated by `\n` and call `.flush()` immediately.
-3. **SSH flags:** Always spawn system `ssh` with `-T` and `-o BatchMode=yes` (plus `-F <path>` when `LORE_SSH_CONFIG` is set).
-4. **Never block the TUI loop:** All `SshClient` calls, local Git staleness checks, input reads, and `syntect` highlighting run on dedicated OS threads communicating over `std::sync::mpsc` (no `tokio` in `lore` or `lored`; `tokio` is isolated strictly to the optional `lore-web` HTTP companion, which runs `ReadOnlyStore` and staleness checks via `spawn_blocking`).
+3. **SSH flags:** Always spawn system `ssh` with `-T` and `-o BatchMode=yes` (plus `-F <path>` when `LORE_SSH_CONFIG` is set; `lore-hook` also passes `-o ConnectTimeout=<secs>` and optional `-i <path> -o IdentitiesOnly=yes`).
+4. **Never block the TUI loop:** All `SshClient` calls, local Git staleness checks, input reads, and `syntect` highlighting run on dedicated OS threads communicating over `std::sync::mpsc` (no `tokio` in `lore`, `lored`, or `lore-hook`; `tokio` is isolated strictly to the optional `lore-web` HTTP companion, which runs `ReadOnlyStore` and staleness checks via `spawn_blocking`).
 5. **SQLite concurrency & safety:** Every connection enables `busy_timeout = 5000`, `journal_mode = WAL`, and `foreign_keys = ON`. Write transactions use `BEGIN IMMEDIATE`. Parameterized queries only.
 6. **Immutable `@ref` snapshots:** Resolve and persist snippet content in `code_refs` on write; never call `git show` during thread rendering. Enforce the 60-line maximum.
 7. **Draft preservation:** Never delete the user's `$EDITOR` temp file if parsing, `@ref` resolution, or submission fails.
-8. **Hook safety:** `lored ingest-hook` must remain idempotent and exit `0` on missing `#ID`s or non-fatal parse errors.
+8. **Hook safety:** Both `lored ingest-hook` and `lore-hook` must remain idempotent and exit `0` on missing `#ID`s, SSH/timeout errors, or non-fatal parse errors. `lore-hook` must skip spawning SSH when a push yields zero new commits.
 
-Also never run `ssh` against any real remote host in tests—use `LORE_LOCAL_CMD` or `SshClient::connect_with_command`.
+Also never run `ssh` against any real remote host in tests—use `LORE_LOCAL_CMD` / `LORE_HOOK_LOCAL_CMD` or `SshClient::connect_with_command`.
 
 ---
 
@@ -81,6 +82,11 @@ export LORE_LOCAL_CMD="$PWD/target/debug/lored --db /tmp/lore-dev.db --user dev"
 # Optional read-only web companion (http://127.0.0.1:8080)
 ./target/debug/lore-web --db /tmp/lore-dev.db
 ./target/debug/lore-web --db /tmp/lore-dev.db --repos-dir /path/to/bare-repos
+
+# Local offline split-VPS hook testing (bypasses SSH)
+export LORE_HOOK_LOCAL_CMD="$PWD/target/debug/lored ingest-push --db /tmp/lore-dev.db"
+printf '%040d %s refs/heads/main\n' 0 "$(git -C /path/to/bare.git rev-parse HEAD)" \
+  | ./target/debug/lore-hook --repo sandbox --git-dir /path/to/bare.git
 ```
 
 If you want to test server-side `@ref` fallback locally, append `--repos-dir /path/to/bare-repos` to `LORE_LOCAL_CMD`.

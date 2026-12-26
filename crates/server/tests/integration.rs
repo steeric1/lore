@@ -4,7 +4,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use lore_protocol::{
-    CodeRefInput, CommitAction, ErrorCode, ItemKind, ItemStatus, ListItemsFilter, PROTOCOL_VERSION,
+    CodeRefInput, CommitAction, ErrorCode, HOOK_PROTOCOL_VERSION, HookCommit, HookIngestStats,
+    HookPushRequest, HookPushResponse, ItemKind, ItemStatus, ListItemsFilter, PROTOCOL_VERSION,
     RefRange, Request, RequestEnvelope, Response, ResponseEnvelope, decode_ndjson_line,
     encode_ndjson_line,
 };
@@ -1433,4 +1434,256 @@ fn item_timestamps_equal_on_create_and_bump_per_spec() {
     assert_eq!(after_tags.tags, vec!["later".to_string()]);
     assert_eq!(after_tags.item.created_at, created_at);
     assert_eq!(after_tags.item.updated_at, after_status.item.updated_at);
+}
+
+#[test]
+fn ingest_push_over_ndjson_stdio_and_repo_restriction() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let lored_bin = env!("CARGO_BIN_EXE_lored");
+
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+    let item1 = match proc
+        .call(Request::CreateItem {
+            repo: "billing".into(),
+            kind: ItemKind::Issue,
+            title: "First issue".into(),
+            body: "body".into(),
+            branch: Some("main".into()),
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    let item2 = match proc
+        .call(Request::CreateItem {
+            repo: "billing".into(),
+            kind: ItemKind::Issue,
+            title: "Second issue".into(),
+            body: "body".into(),
+            branch: Some("main".into()),
+            commit_sha: None,
+            tags: vec![],
+            code_refs: vec![],
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    assert!(proc.finish().success());
+
+    let sha1 = "1".repeat(40);
+    let sha2 = "2".repeat(40);
+    let batch1 = encode_ndjson_line(&HookPushRequest {
+        protocol_version: HOOK_PROTOCOL_VERSION,
+        repo: "billing".to_string(),
+        commits: vec![HookCommit {
+            sha: sha1.clone(),
+            author: "Bob Å".to_string(),
+            summary: "Add backoff \"quoted\"".to_string(),
+            message: format!(
+                "Add backoff \"quoted\"\n\nRefs #{}, see #9999\nUnicode: ÅÄÖ 🦀",
+                item1.item.id
+            ),
+        }],
+    })
+    .unwrap();
+    let dev_hello = "{\"req_id\":1,\"type\":\"hello\",\"protocol_version\":1}\n".to_string();
+    let dev_delete = format!(
+        "{{\"req_id\":2,\"type\":\"delete_item\",\"id\":{}}}\n",
+        item1.item.id
+    );
+    let bad_version = encode_ndjson_line(&HookPushRequest {
+        protocol_version: HOOK_PROTOCOL_VERSION + 10,
+        repo: "billing".to_string(),
+        commits: vec![],
+    })
+    .unwrap();
+    let bad_json = "not json at all\n".to_string();
+    let batch2 = encode_ndjson_line(&HookPushRequest {
+        protocol_version: HOOK_PROTOCOL_VERSION,
+        repo: "billing".to_string(),
+        commits: vec![HookCommit {
+            sha: sha2.clone(),
+            author: "Bob".to_string(),
+            summary: "Close issue".to_string(),
+            message: format!("Fixes #{}", item2.item.id),
+        }],
+    })
+    .unwrap();
+
+    // Run without $USER to confirm ingest-push never requires user identity.
+    let mut child = Command::new(lored_bin)
+        .args(["ingest-push", "--db"])
+        .arg(&db_path)
+        .env_remove("USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lored ingest-push");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(
+            format!("{batch1}{dev_hello}{dev_delete}{bad_version}{bad_json}{batch2}").as_bytes(),
+        )
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let responses: Vec<HookPushResponse> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| decode_ndjson_line(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 6);
+    assert_eq!(
+        responses[0],
+        HookPushResponse::IngestOk {
+            server_version: HOOK_PROTOCOL_VERSION,
+            stats: HookIngestStats {
+                inserted_links: 1,
+                duplicate_links: 0,
+                closed_items: 0,
+                skipped_missing_items: 1,
+            },
+        }
+    );
+    assert!(matches!(
+        responses[1],
+        HookPushResponse::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert!(matches!(
+        responses[2],
+        HookPushResponse::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert!(matches!(
+        responses[3],
+        HookPushResponse::Error {
+            code: ErrorCode::VersionMismatch,
+            ..
+        }
+    ));
+    assert!(matches!(
+        responses[4],
+        HookPushResponse::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(
+        responses[5],
+        HookPushResponse::IngestOk {
+            server_version: HOOK_PROTOCOL_VERSION,
+            stats: HookIngestStats {
+                inserted_links: 1,
+                duplicate_links: 0,
+                closed_items: 1,
+                skipped_missing_items: 0,
+            },
+        }
+    );
+
+    // Verify item1 stayed intact & open, item2 auto-closed.
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+    let d1 = match proc.call(Request::GetItem { id: item1.item.id }).payload {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    assert_eq!(d1.item.status, ItemStatus::Open);
+    assert_eq!(d1.commit_links.len(), 1);
+    assert_eq!(d1.commit_links[0].commit_sha, sha1);
+    assert_eq!(d1.commit_links[0].action, CommitAction::Refs);
+
+    let reopened = match proc
+        .call(Request::SetItemStatus {
+            id: item2.item.id,
+            status: ItemStatus::Open,
+        })
+        .payload
+    {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    let reopened_updated_at = reopened.item.updated_at.clone();
+    assert!(proc.finish().success());
+
+    // Enforce --repo allow-list and replay batch2 idempotently.
+    let other_repo = encode_ndjson_line(&HookPushRequest {
+        protocol_version: HOOK_PROTOCOL_VERSION,
+        repo: "other".to_string(),
+        commits: vec![],
+    })
+    .unwrap();
+    let mut restricted = Command::new(lored_bin)
+        .args(["ingest-push", "--db"])
+        .arg(&db_path)
+        .args(["--repo", "billing"])
+        .env_remove("USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn restricted ingest-push");
+    let mut r_stdin = restricted.stdin.take().unwrap();
+    r_stdin
+        .write_all(format!("{other_repo}{batch2}").as_bytes())
+        .unwrap();
+    drop(r_stdin);
+    let r_out = restricted.wait_with_output().unwrap();
+    assert!(r_out.status.success());
+    let r_resps: Vec<HookPushResponse> = String::from_utf8(r_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| decode_ndjson_line(l).unwrap())
+        .collect();
+    assert_eq!(r_resps.len(), 2);
+    assert!(matches!(
+        r_resps[0],
+        HookPushResponse::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert_eq!(
+        r_resps[1],
+        HookPushResponse::IngestOk {
+            server_version: HOOK_PROTOCOL_VERSION,
+            stats: HookIngestStats {
+                inserted_links: 0,
+                duplicate_links: 1,
+                closed_items: 0,
+                skipped_missing_items: 0,
+            },
+        }
+    );
+
+    // Reopened item must stay open with unchanged updated_at.
+    let mut proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    proc.hello();
+    let d2 = match proc.call(Request::GetItem { id: item2.item.id }).payload {
+        Response::ItemDetail { detail } => detail,
+        other => panic!("expected ItemDetail, got {other:?}"),
+    };
+    assert_eq!(d2.item.status, ItemStatus::Open);
+    assert_eq!(d2.item.updated_at, reopened_updated_at);
+    assert_eq!(d2.commit_links.len(), 1);
+    assert!(proc.finish().success());
 }

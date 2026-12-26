@@ -25,6 +25,9 @@ cargo build --release -p lore-client
 
 # Optional read-only web companion binary
 cargo build --release -p lore-web
+
+# Optional lightweight remote post-receive hook binary (for split-VPS Git host)
+cargo build --release -p lore-hook
 ```
 
 Install `lored` (and optionally `lore-web`) on the VPS atomically:
@@ -37,6 +40,8 @@ sudo install -m 0755 target/release/lored /usr/local/bin/lored
 sudo install -m 0755 target/release/lore-web /usr/local/bin/lore-web
 /usr/local/bin/lore-web --version
 ```
+
+For split-VPS deployments, install `target/release/lore-hook` on the **Git VPS** instead of `lored` (see [Split-VPS Deployment (`git-vps` + `lore-vps`)](#split-vps-deployment-git-vps--lore-vps) below).
 
 ---
 
@@ -107,13 +112,13 @@ no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/usr/lo
 
 ### `lored` Server CLI & Environment Variables
 
-Global flags work across `serve` (default), `digest`, and `ingest-hook`:
+Global flags work across `serve` (default), `digest`, `ingest-hook`, and `ingest-push`:
 
 | Flag | Env Var | Default | Notes |
 | :--- | :--- | :--- | :--- |
 | `--db <PATH>` | `LORE_DB` | `lore.db` | Path to SQLite database |
-| `--user <USER>` | `USER` | — | Required for `serve` |
-| `--repos-dir <DIR>` | `LORE_REPOS_DIR` | none | Directory containing `<repo>.git` bare repos for fallback `@ref` resolution |
+| `--user <USER>` | `USER` | — | Required for `serve` (not used by `digest`, `ingest-hook`, or `ingest-push`) |
+| `--repos-dir <DIR>` | `LORE_REPOS_DIR` | none | Directory containing `<repo>.git` bare repos for fallback `@ref` resolution (`serve` only) |
 
 ---
 
@@ -175,6 +180,102 @@ echo "exit=$?"
 ```
 
 `lored ingest-hook` always exits `0` on missing `#ID`s or non-fatal parse errors and writes warnings to `stderr`, so it never blocks `git push`.
+
+---
+
+## Split-VPS Deployment (`git-vps` + `lore-vps`)
+
+When bare Git repositories live on a separate **Git VPS** from the **Lore VPS** running `lored` and SQLite, deploy `lore-hook` on `git-vps` and keep `lored` (and bundled SQLite) strictly on `lore-vps`. No shared filesystem or reverse SSH (`lore-vps` → `git-vps`) is required.
+
+### One-Way SSH Architecture & Least Privilege
+
+- SSH trust flows strictly **one way**: `git-vps` → `lore-vps`.
+- The dedicated hook deploy key on `git-vps` is restricted in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps` to **`lored ingest-push`**, which:
+  - Only deserializes `HookPushRequest` payloads (`HOOK_PROTOCOL_VERSION = 1`).
+  - Cannot invoke `lored serve`, impersonate developers, or create/edit/delete arbitrary items or comments.
+  - Optionally accepts `--repo <NAME>` to pin a deploy key to a single repository (rejecting pushes for any other repo with `forbidden`).
+
+### 1. Configure the Hook Deploy Key (`git-vps` → `lore-vps`)
+
+On **`git-vps`**, generate a dedicated Ed25519 key (no passphrase so `BatchMode=yes` succeeds) and pin `lore-vps`'s host key:
+
+```bash
+sudo install -d -o git -g git -m 0700 /etc/lore-hook
+sudo -u git ssh-keygen -t ed25519 -N '' -C 'lore-hook@git-vps' -f /etc/lore-hook/id_ed25519
+sudo -u git sh -c 'ssh-keyscan -t ed25519 lore-vps.example.com > /home/git/.ssh/known_hosts'
+sudo chmod 0644 /home/git/.ssh/known_hosts
+sudo cat /etc/lore-hook/id_ed25519.pub
+```
+
+On **`lore-vps`**, append that public key to `/var/lib/lore/.ssh/authorized_keys` (`chmod 0600`) with a forced `lored ingest-push` command:
+
+```text
+# Allow pushing commit links for any valid repository:
+restrict,command="/usr/local/bin/lored ingest-push --db /var/lib/lore/lore.db" ssh-ed25519 AAAA... lore-hook@git-vps
+
+# Or pin this deploy key to a single repository:
+restrict,command="/usr/local/bin/lored ingest-push --db /var/lib/lore/lore.db --repo billing" ssh-ed25519 AAAA... lore-hook@git-vps-billing
+```
+
+### 2. Install `lore-hook` & `hooks/post-receive` on `git-vps`
+
+```bash
+sudo install -m 0755 target/release/lore-hook /usr/local/bin/lore-hook
+/usr/local/bin/lore-hook --version
+```
+
+Create `/srv/git/<repo>.git/hooks/post-receive` (`chmod 0755`):
+
+```sh
+#!/bin/sh
+REPO_NAME="$(basename "$(pwd)" .git)"
+exec /usr/local/bin/lore-hook \
+  --host lore@lore-vps.example.com \
+  --repo "$REPO_NAME" \
+  --git-dir "$(pwd)" \
+  --identity /etc/lore-hook/id_ed25519
+```
+
+`lore-hook` always invokes `ssh -T -o BatchMode=yes -o ConnectTimeout=<secs>` (plus `-i <key> -o IdentitiesOnly=yes` and `-F <ssh_config>` when set), skips spawning SSH completely when a push has zero new commits (empty input, delete-only push, no-op update, or branch pointing at an already-reachable commit), logs warnings to `stderr` (`remote: lore-hook: warning: ...`), and always exits `0` so it never blocks `git push`.
+
+### `lore-hook` CLI Flags & Environment Variables
+
+| Flag | Env Var | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--host <TARGET>` | `LORE_HOOK_HOST` | — | SSH destination (`user@host` or alias); required unless `LORE_HOOK_LOCAL_CMD` is set |
+| `--repo <NAME>` | `LORE_HOOK_REPO` | inferred from `--git-dir` | Repository name matching `items.repo` (strips trailing `.git`) |
+| `--git-dir <PATH>` | `LORE_HOOK_GIT_DIR` | `.` | Path to local bare Git repository |
+| `--remote-cmd <CMD>` | `LORE_HOOK_REMOTE_CMD` | `lored ingest-push` | Remote command passed to `ssh` (ignored when forced `command="..."` is set) |
+| `--identity <PATH>` | `LORE_HOOK_IDENTITY` | — | Optional private key (`-i <path> -o IdentitiesOnly=yes`) |
+| `--ssh-config <PATH>` | `LORE_SSH_CONFIG` | — | Optional SSH config file (`-F <path>`) |
+| `--connect-timeout <SECS>` | `LORE_HOOK_CONNECT_TIMEOUT` | `5` | SSH connect timeout (`-o ConnectTimeout=<SECS>`) |
+| `--timeout <SECS>` | `LORE_HOOK_TIMEOUT` | `15` | Overall wall-clock timeout before killing the transport process |
+| `--max-commits <N>` | `LORE_HOOK_MAX_COMMITS` | `2000` | Max commits collected and forwarded per push |
+| *(env only)* | `LORE_HOOK_LOCAL_CMD` | — | Local command override for offline tests/dev (bypasses SSH) |
+
+### Verifying `lore-hook`
+
+Replay `HEAD` safely (idempotent) without modifying history:
+
+```bash
+HEAD_SHA="$(git --git-dir=/srv/git/billing.git rev-parse HEAD)"
+printf '%s %s refs/heads/main\n' "$HEAD_SHA" "$HEAD_SHA" \
+  | /usr/local/bin/lore-hook \
+      --host lore@lore-vps.example.com \
+      --repo billing \
+      --git-dir /srv/git/billing.git \
+      --identity /etc/lore-hook/id_ed25519
+echo "exit=$?"
+```
+
+Note that `oldrev == newrev` is a no-op and skips spawning SSH; to test SSH end-to-end, pass `<40 zeros> <HEAD_SHA> refs/heads/main` (safe because `commit_links` deduplicates on `(item_id, repo, commit_sha)`).
+
+### Intentional V1 Trade-Offs (No `--repos-dir` on `lore-vps`)
+
+Because bare repos do not exist on `lore-vps` and there is no reverse SSH (`lore-vps` → `git-vps`):
+
+- **Developer `@ref` resolution & staleness:** Developers continue resolving `@ref` snapshots and viewing `@ref` staleness badges locally inside their Git clones as usual. Server-side `--repos-dir` `@ref` fallback (creating items from outside a Git clone or referencing commits missing locally) is unavailable.
+- **`lore-web` companion:** Continues to work strictly read-only without `--repos-dir`, omitting `@ref` staleness badges for now. Remote staleness tracking (for example, pushing changed file paths from `lore-hook` in a future schema version) may be added later.
 
 ---
 
@@ -244,6 +345,7 @@ Example run command:
 Check the current constants before deploying:
 
 - Wire protocol version: `PROTOCOL_VERSION` in [crates/protocol/src/types.rs](../crates/protocol/src/types.rs) (currently `1`).
+- Remote hook wire protocol version: `HOOK_PROTOCOL_VERSION` in [crates/protocol/src/hook.rs](../crates/protocol/src/hook.rs) (currently `1`).
 - SQLite schema version: `SCHEMA_VERSION` in [crates/server/src/db.rs](../crates/server/src/db.rs) (currently `1`).
 
 Upgrade steps:
@@ -256,5 +358,6 @@ Upgrade steps:
    ```
    Already-open sessions finish on the old inode; new SSH connections start the new binary and run any pending schema migration inside an `IMMEDIATE` transaction.
 3. **If `PROTOCOL_VERSION` changed:** upgrade developer `lore` binaries at the same time. Mismatched clients fail cleanly at the `hello` handshake with `version_mismatch` without touching the database.
-4. **If `SCHEMA_VERSION` changed (and running `lore-web`):** upgrade `lore-web` atomically alongside `lored`, since `ReadOnlyStore` rejects databases newer than its compiled `SCHEMA_VERSION`.
-5. **Verify:** Run `lore ls --all-repos` from a developer machine, confirm `lored digest --since 1h` exits `0`, and (if running `lore-web`) check `GET /healthz` returns `200 ok`.
+4. **If `HOOK_PROTOCOL_VERSION` changed (split-VPS deployments):** upgrade `lore-hook` on `git-vps` alongside `lored` on `lore-vps`. Mismatched hooks receive `version_mismatch`, log a warning to `stderr`, and exit `0` without blocking `git push`.
+5. **If `SCHEMA_VERSION` changed (and running `lore-web`):** upgrade `lore-web` atomically alongside `lored`, since `ReadOnlyStore` rejects databases newer than its compiled `SCHEMA_VERSION`.
+6. **Verify:** Run `lore ls --all-repos` from a developer machine, confirm `lored digest --since 1h` exits `0`, and (if running `lore-web`) check `GET /healthz` returns `200 ok`.

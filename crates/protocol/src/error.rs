@@ -38,4 +38,7 @@ pub enum ProtocolError {
 
     #[error("code ref out of range for '{path}': {detail}")]
     CodeRefOutOfRange { path: String, detail: String },
+
+    #[error("invalid hook push request: {reason}")]
+    InvalidHookPush { reason: String },
 }

@@ -4,9 +4,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use lore_protocol::{DigestFormat, format_digest, parse_duration_secs};
+use lore_protocol::{DigestFormat, format_digest, parse_duration_secs, validate_repo_name};
 use lore_server::db::{Store, compute_since_utc};
-use lore_server::hook::{HookReport, run_ingest_hook};
+use lore_server::hook::{HookReport, IngestPushConfig, run_ingest_hook, run_ingest_push_session};
 use lore_server::server::{ServerConfig, run_session};
 
 #[derive(Debug, Parser)]
@@ -52,6 +52,12 @@ enum Command {
         /// Path to the bare Git repository directory.
         #[arg(long)]
         git_dir: PathBuf,
+    },
+    /// Ingest remote Git push batches over NDJSON stdin/stdout (for forced SSH commands).
+    IngestPush {
+        /// Optional repository name allow-list (rejects pushes for any other repo).
+        #[arg(long)]
+        repo: Option<String>,
     },
 }
 
@@ -118,6 +124,20 @@ fn run(cli: Cli) -> Result<()> {
                     eprintln!("lored ingest-hook: warning: {err:#}");
                 }
             }
+        }
+        Command::IngestPush { repo } => {
+            let allowed_repo = repo
+                .as_deref()
+                .map(validate_repo_name)
+                .transpose()
+                .context("invalid --repo value")?;
+            let mut store = Store::open(&cli.db)
+                .with_context(|| format!("failed to open database at '{}'", cli.db.display()))?;
+            let config = IngestPushConfig { allowed_repo };
+            let stdin = std::io::stdin().lock();
+            let stdout = BufWriter::new(std::io::stdout().lock());
+            run_ingest_push_session(stdin, stdout, &mut store, &config)
+                .context("NDJSON ingest-push session failed")?;
         }
     }
 

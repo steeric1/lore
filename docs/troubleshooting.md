@@ -120,6 +120,21 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 
 ---
 
+## Split-VPS `lore-hook` & `lored ingest-push` Failures
+
+`lore-hook` always exits `0` so it never blocks `git push`, surfacing diagnostics on `stderr` (`remote: lore-hook: warning: ...`).
+
+| Symptom | Cause & Fix |
+| :--- | :--- |
+| `Permission denied (publickey)` or `Host key verification failed` | Verify the deploy key in `/etc/lore-hook/id_ed25519` is readable by the `git` user (`0600`), its `.pub` line is in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps`, and `lore-vps`'s host key is present in `git`'s `known_hosts` (`ssh-keyscan`). |
+| `transport timed out after Ns` | Network latency or hung SSH session exceeded `--timeout` (default `15s`) or `--connect-timeout` (default `5s`). Test connectivity from `git-vps` with `ssh -T -o BatchMode=yes -o ConnectTimeout=5 -i /etc/lore-hook/id_ed25519 lore@lore-vps.example.com`. |
+| `server rejected push (version_mismatch)` | `lore-hook` on `git-vps` and `lored` on `lore-vps` were compiled with different `HOOK_PROTOCOL_VERSION` values. Upgrade `lore-hook` alongside `lored`. |
+| `server rejected push (forbidden): push for repo '...' is not permitted` | The deploy key's forced `lored ingest-push --repo <NAME>` allow-list does not match the pushed repo name. Update `--repo` in `authorized_keys` or remove it to allow all valid repos. |
+| `missing SSH target host` | Pass `--host user@lore-vps` (or set `LORE_HOOK_HOST` / `LORE_HOOK_LOCAL_CMD`) in `hooks/post-receive`. |
+| No server `--repos-dir` fallback or `lore-web` staleness badges | Expected in V1 split-VPS deployments where bare repos do not live on `lore-vps`. Developers still resolve `@ref`s and view staleness locally inside their Git clones. |
+
+---
+
 ## Recovering Unsent `$EDITOR` Draft Files
 
 Drafts are stored under `$TMPDIR` (default `/tmp`) as `lore-draft-<pid>-<nanos>-<attempt>.md` and are **never deleted** on failure or when a new item has an empty title with a non-empty body.

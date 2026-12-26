@@ -5,6 +5,7 @@ members = [
     "crates/server",
     "crates/client",
     "crates/web",
+    "crates/hook",
     "tools/vps-sim",
     "tools/seed-sandbox",
 ]
@@ -13,6 +14,7 @@ default-members = [
     "crates/server",
     "crates/client",
     "crates/web",
+    "crates/hook",
 ]
 
 [workspace.package]

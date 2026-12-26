@@ -1,11 +1,18 @@
 pub mod digest;
 pub mod error;
+pub mod hook;
 pub mod types;
 pub mod validation;
 pub mod wire;
 
 pub use digest::{format_digest, parse_duration_secs};
 pub use error::ProtocolError;
+pub use hook::{
+    HOOK_PROTOCOL_VERSION, HookCommit, HookIngestStats, HookPushRequest, HookPushResponse,
+    MAX_HOOK_AUTHOR_BYTES, MAX_HOOK_COMMITS_PER_BATCH, MAX_HOOK_LINE_BYTES, MAX_HOOK_MESSAGE_BYTES,
+    MAX_HOOK_SUMMARY_BYTES, RefUpdate, is_valid_hex_oid, is_zero_oid, parse_post_receive_lines,
+    truncate_utf8_bytes, validate_hook_push_request,
+};
 pub use types::{
     CodeRef, CodeRefInput, Comment, CommentDetail, CommitAction, CommitLink, DigestEntry,
     DigestFormat, DigestRepoGroup, DigestReport, ErrorCode, Item, ItemKind, ItemStatus,

@@ -1319,6 +1319,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lore-hook"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "lore-protocol",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "lore-protocol"
 version = "0.1.0"
 dependencies = [

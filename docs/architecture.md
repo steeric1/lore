@@ -12,15 +12,19 @@ Back to [README.md](../README.md).
 | OpenSSH transport | VPS `authorized_keys` | Authenticates the developer's key and invokes forced `command="lored --db ... --user <name> --repos-dir ..."` |
 | `lored serve` | VPS (per SSH session) | Reads compact NDJSON from `stdin`, enforces author-only edit/delete checks, runs SQLite queries, writes responses to `stdout`, logs diagnostics to `stderr` |
 | SQLite database | `/var/lib/lore/lore.db` | Single-file persistence in `WAL` mode with `FTS5` full-text index |
-| Bare Git repos | `/srv/git/<repo>.git` | Serve fallback `@ref` reads (and `lore-web` staleness checks) via `--repos-dir` and invoke `lored ingest-hook` from `hooks/post-receive` |
+| Bare Git repos | `/srv/git/<repo>.git` | Serve fallback `@ref` reads (and `lore-web` staleness checks) via `--repos-dir` and invoke `lored ingest-hook` (single-VPS) or `lore-hook` (split-VPS) from `hooks/post-receive` |
+| `lore-hook` (optional) | Git VPS (split-host) | Lightweight `post-receive` forwarder (no SQLite, `lore-server`, or `tokio`) that walks new commits locally and streams `HookPushRequest` NDJSON over one-way SSH to `lored ingest-push` |
 | `lore-web` (optional) | VPS or local host | Strictly read-only (`GET`/`HEAD`), mobile-first zero-JS HTTP companion (`axum` + `maud`) reading SQLite via `ReadOnlyStore` and optional bare repos via `--repos-dir` |
 
 ### Request Paths
 
 1. **Interactive / CLI path:** `lore` → `SshClient` (`stdin`/`stdout` pipes) → `ssh -T -o BatchMode=yes` → `lored serve` → SQLite (`WAL`).
-2. **Hook ingestion path:** `git push` → bare repo `hooks/post-receive` → `lored ingest-hook --db ... --repo ... --git-dir ...` → SQLite (`WAL`).
-3. **Digest path:** `cron` → `lored digest --db ... --since 24h --format slack-mrkdwn` (or remotely via `lore digest`).
-4. **Read-only web path:** Browser (behind TLS/auth reverse proxy) → `lore-web` (`GET`/`HEAD` only, `axum` + `maud`) → `ReadOnlyStore` (`SQLITE_OPEN_READ_ONLY`, `query_only = ON`) + optional `check_code_refs_staleness_bare`.
+2. **Local hook ingestion path (single-VPS):** `git push` → bare repo `hooks/post-receive` → `lored ingest-hook --db ... --repo ... --git-dir ...` → SQLite (`WAL`).
+3. **Remote hook ingestion path (split-VPS):** `git push` → `git-vps` `hooks/post-receive` → `lore-hook` → one-way `ssh -T -o BatchMode=yes -o ConnectTimeout=5` → `lore-vps` forced `lored ingest-push --db ...` → SQLite (`WAL`).
+4. **Digest path:** `cron` → `lored digest --db ... --since 24h --format slack-mrkdwn` (or remotely via `lore digest`).
+5. **Read-only web path:** Browser (behind TLS/auth reverse proxy) → `lore-web` (`GET`/`HEAD` only, `axum` + `maud`) → `ReadOnlyStore` (`SQLITE_OPEN_READ_ONLY`, `query_only = ON`) + optional `check_code_refs_staleness_bare`.
+
+In V1 split-VPS deployments where `--repos-dir` is absent on `lore-vps`, developers resolve `@ref` snapshots and staleness badges locally inside their Git clones, server-side `--repos-dir` fallback is unavailable, and `lore-web` omits `@ref` staleness badges (remote staleness tracking via pushed file paths may be added in a future schema version).
 
 ### TUI Threading Model
 
@@ -127,6 +131,21 @@ Envelope shape: `{"req_id": <u64>, "type": "<snake_case>", ...}`.
 | `ref_too_large` | Code reference exceeds `MAX_CODE_REF_LINES` (`60`) |
 | `ref_resolution_failed` | Server fallback could not resolve repo, commit, UTF-8 file, or line range |
 | `internal_error` | Database, I/O, or unexpected internal failure (details logged to `stderr` only) |
+
+---
+
+## Remote Hook Wire Protocol (`HOOK_PROTOCOL_VERSION = 1`)
+
+Defined in [crates/protocol/src/hook.rs](../crates/protocol/src/hook.rs) independently of `PROTOCOL_VERSION` and the developer `Request`/`Response` enums:
+
+- **Why separate:** Evolving hook ingestion never forces developer `lore` upgrades, and `lored ingest-push` enforces least privilege at the type and subcommand boundary (it never enters `lored serve`, requires no `--user`, ignores `--repos-dir`, and rejects developer RPCs such as `hello` or `delete_item` with `invalid_request`).
+- **Framing:** Compact `\n`-terminated NDJSON flushed after every line, streamed over a single one-way SSH session from `lore-hook` to `lored ingest-push`. `protocol_version` is carried inline in each request to avoid an extra handshake RTT.
+- **Request (`HookPushRequest`):** `{"protocol_version":1,"repo":"billing","commits":[{"sha":"...","author":"...","summary":"...","message":"..."}]}`.
+- **Response (`HookPushResponse`):**
+  - `{"type":"ingest_ok","server_version":1,"stats":{"inserted_links":...,"duplicate_links":...,"closed_items":...,"skipped_missing_items":...}}`
+  - `{"type":"error","code":"<ErrorCode>","message":"..."}`
+- **Bounds:** `MAX_HOOK_COMMITS_PER_BATCH = 200`, `MAX_HOOK_LINE_BYTES = 1 MiB` (bounded reader on `lored`), `MAX_HOOK_BATCHES_PER_SESSION = 500`, `MAX_HOOK_AUTHOR_BYTES = 256`, `MAX_HOOK_SUMMARY_BYTES = 1 KiB`, `MAX_HOOK_MESSAGE_BYTES = 64 KiB`, sender target batch size `512 KiB`, default `--max-commits = 2000`.
+- **Optional repo pinning:** `lored ingest-push --repo <name>` rejects payloads targeting any other repo with `forbidden`.
 
 ---
 

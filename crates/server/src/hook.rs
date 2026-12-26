@@ -11,43 +11,35 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use lore_protocol::{CommitAction, validate_repo_name};
+use lore_protocol::{
+    CommitAction, ErrorCode, HOOK_PROTOCOL_VERSION, HookCommit, HookIngestStats, HookPushRequest,
+    HookPushResponse, MAX_HOOK_LINE_BYTES, decode_ndjson_line, encode_ndjson_line,
+    validate_hook_push_request, validate_repo_name,
+};
+pub use lore_protocol::{RefUpdate, is_zero_oid, parse_post_receive_lines};
 use regex::Regex;
 
 use crate::db::{CommitLinkIngest, IngestStats, Store};
 use crate::error::ServerError;
 
-/// One `<oldrev> <newrev> <refname>` line received from Git's `post-receive` hook.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefUpdate {
-    pub oldrev: String,
-    pub newrev: String,
-    pub refname: String,
+/// Maximum number of NDJSON push batches accepted in a single `lored ingest-push` session.
+pub const MAX_HOOK_BATCHES_PER_SESSION: usize = 500;
+
+/// Configuration for a restricted `lored ingest-push` session.
+#[derive(Debug, Clone, Default)]
+pub struct IngestPushConfig {
+    /// Optional repository name allow-list; when set, pushes for any other repo fail with `forbidden`.
+    pub allowed_repo: Option<String>,
 }
 
-/// Commit metadata extracted from `git log`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitCommit {
-    pub sha: String,
-    pub author: String,
-    pub summary: String,
-    pub message: String,
-}
+/// Commit metadata extracted from `git log` (aliased to [`HookCommit`] for wire compatibility).
+pub type GitCommit = HookCommit;
 
 /// Outcome of running `lored ingest-hook` over a batch of ref updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HookReport {
     pub stats: IngestStats,
     pub warnings: Vec<String>,
-}
-
-/// Returns `true` for all-zero Git OIDs (supports both SHA-1 and SHA-256).
-pub fn is_zero_oid(oid: &str) -> bool {
-    !oid.is_empty() && oid.bytes().all(|b| b == b'0')
-}
-
-fn is_valid_hex_oid(oid: &str) -> bool {
-    (40..=64).contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn refs_regex() -> &'static Regex {
@@ -89,55 +81,6 @@ pub fn parse_commit_directives(message: &str) -> Vec<(i64, CommitAction)> {
     }
 
     actions.into_iter().collect()
-}
-
-/// Parses Git `post-receive` lines (`<oldrev> <newrev> <refname>`) from `reader`.
-///
-/// Blank lines are ignored; malformed lines or invalid OIDs are skipped and recorded as warnings.
-pub fn parse_post_receive_lines<R: BufRead>(
-    mut reader: R,
-) -> std::io::Result<(Vec<RefUpdate>, Vec<String>)> {
-    let mut updates = Vec::new();
-    let mut warnings = Vec::new();
-    let mut line = String::new();
-    let mut line_no = 0usize;
-
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        line_no += 1;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() != 3 {
-            warnings.push(format!(
-                "line {line_no}: expected '<oldrev> <newrev> <refname>', got '{trimmed}'"
-            ));
-            continue;
-        }
-
-        let (oldrev, newrev, refname) = (parts[0], parts[1], parts[2]);
-        if !is_valid_hex_oid(oldrev) || !is_valid_hex_oid(newrev) {
-            warnings.push(format!(
-                "line {line_no}: invalid object ID in ref update '{trimmed}'"
-            ));
-            continue;
-        }
-
-        updates.push(RefUpdate {
-            oldrev: oldrev.to_string(),
-            newrev: newrev.to_string(),
-            refname: refname.to_string(),
-        });
-    }
-
-    Ok((updates, warnings))
 }
 
 fn list_other_refs(git_dir: &Path, excluded: &HashSet<&str>) -> Result<Vec<String>, String> {
@@ -303,6 +246,30 @@ pub fn collect_commits_for_updates(
     (commits, warnings)
 }
 
+/// Parses `Refs #ID` / `Fixes #ID` directives from `commits` and idempotently persists them.
+///
+/// Shared by both local `lored ingest-hook` and remote `lored ingest-push`.
+pub fn ingest_hook_commits(
+    store: &mut Store,
+    repo: &str,
+    commits: &[HookCommit],
+) -> Result<IngestStats, ServerError> {
+    let safe_repo = validate_repo_name(repo)?;
+    let mut links = Vec::new();
+    for commit in commits {
+        for (item_id, action) in parse_commit_directives(&commit.message) {
+            links.push(CommitLinkIngest {
+                item_id,
+                commit_sha: commit.sha.clone(),
+                author: commit.author.clone(),
+                summary: commit.summary.clone(),
+                action,
+            });
+        }
+    }
+    store.ingest_commit_links(&safe_repo, &links)
+}
+
 /// Executes full `post-receive` ingestion against `store`.
 pub fn run_ingest_hook<R: BufRead>(
     store: &mut Store,
@@ -322,26 +289,222 @@ pub fn run_ingest_hook<R: BufRead>(
     let (commits, walk_warnings) = collect_commits_for_updates(git_dir, &updates);
     warnings.extend(walk_warnings);
 
-    let mut links = Vec::new();
-    for commit in commits {
-        for (item_id, action) in parse_commit_directives(&commit.message) {
-            links.push(CommitLinkIngest {
-                item_id,
-                commit_sha: commit.sha.clone(),
-                author: commit.author.clone(),
-                summary: commit.summary.clone(),
-                action,
-            });
+    let stats = ingest_hook_commits(store, &safe_repo, &commits)?;
+    Ok(HookReport { stats, warnings })
+}
+
+fn ingest_stats_to_wire(stats: IngestStats) -> HookIngestStats {
+    HookIngestStats {
+        inserted_links: u64::try_from(stats.inserted_links).unwrap_or(u64::MAX),
+        duplicate_links: u64::try_from(stats.duplicate_links).unwrap_or(u64::MAX),
+        closed_items: u64::try_from(stats.closed_items).unwrap_or(u64::MAX),
+        skipped_missing_items: u64::try_from(stats.skipped_missing_items).unwrap_or(u64::MAX),
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut too_long = false;
+    let mut saw_any = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if !saw_any {
+                Ok(BoundedLine::Eof)
+            } else if too_long {
+                Ok(BoundedLine::TooLong)
+            } else {
+                Ok(BoundedLine::Line)
+            };
         }
+        saw_any = true;
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=pos];
+            if !too_long {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(pos + 1);
+            return if too_long {
+                Ok(BoundedLine::TooLong)
+            } else {
+                Ok(BoundedLine::Line)
+            };
+        }
+
+        let len = available.len();
+        if !too_long {
+            if buf.len().saturating_add(len) > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn write_hook_response<W: Write>(writer: &mut W, resp: &HookPushResponse) -> std::io::Result<()> {
+    let encoded = match encode_ndjson_line(resp) {
+        Ok(line) => line,
+        Err(err) => {
+            eprintln!("lored ingest-push: failed to serialize response: {err}");
+            let fallback =
+                HookPushResponse::error(ErrorCode::InternalError, "internal server error");
+            encode_ndjson_line(&fallback).unwrap_or_else(|_| {
+                "{\"type\":\"error\",\"code\":\"internal_error\",\"message\":\"internal server error\"}\n"
+                    .to_string()
+            })
+        }
+    };
+    writer.write_all(encoded.as_bytes())?;
+    writer.flush()
+}
+
+fn handle_ingest_push_line(
+    raw: &str,
+    store: &mut Store,
+    config: &IngestPushConfig,
+) -> HookPushResponse {
+    let req: HookPushRequest = match decode_ndjson_line(raw) {
+        Ok(req) => req,
+        Err(err) => {
+            return HookPushResponse::error(
+                ErrorCode::InvalidRequest,
+                format!("invalid hook push JSON: {err}"),
+            );
+        }
+    };
+
+    if req.protocol_version != HOOK_PROTOCOL_VERSION {
+        return HookPushResponse::error(
+            ErrorCode::VersionMismatch,
+            format!(
+                "hook protocol version mismatch: client={}, server={HOOK_PROTOCOL_VERSION}",
+                req.protocol_version
+            ),
+        );
     }
 
-    let stats = store.ingest_commit_links(&safe_repo, &links)?;
-    Ok(HookReport { stats, warnings })
+    let safe_repo = match validate_hook_push_request(&req) {
+        Ok(repo) => repo,
+        Err(err) => {
+            return HookPushResponse::error(ErrorCode::InvalidRequest, err.to_string());
+        }
+    };
+
+    if let Some(allowed) = &config.allowed_repo
+        && safe_repo != *allowed
+    {
+        return HookPushResponse::error(
+            ErrorCode::Forbidden,
+            format!(
+                "push for repo '{safe_repo}' is not permitted by this key (allowed: '{allowed}')"
+            ),
+        );
+    }
+
+    match ingest_hook_commits(store, &safe_repo, &req.commits) {
+        Ok(stats) => HookPushResponse::IngestOk {
+            server_version: HOOK_PROTOCOL_VERSION,
+            stats: ingest_stats_to_wire(stats),
+        },
+        Err(err) => {
+            if err.is_internal() {
+                eprintln!("lored ingest-push: internal error: {err}");
+            }
+            HookPushResponse::error(err.error_code(), err.client_message())
+        }
+    }
+}
+
+/// Runs the restricted NDJSON `lored ingest-push` session until EOF on `reader`.
+///
+/// Guarantees that only compact `\n`-terminated `HookPushResponse` JSON lines are written
+/// to `writer`, flushing immediately after every line.
+pub fn run_ingest_push_session<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    store: &mut Store,
+    config: &IngestPushConfig,
+) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    let mut batches_processed = 0usize;
+
+    loop {
+        match read_bounded_line(&mut reader, &mut buf, MAX_HOOK_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let resp = HookPushResponse::error(
+                    ErrorCode::InvalidRequest,
+                    format!("request line exceeds maximum size of {MAX_HOOK_LINE_BYTES} bytes"),
+                );
+                write_hook_response(&mut writer, &resp)?;
+                continue;
+            }
+            BoundedLine::Line => {}
+        }
+
+        let line = match String::from_utf8(std::mem::take(&mut buf)) {
+            Ok(text) => text,
+            Err(err) => {
+                buf = err.into_bytes();
+                let resp = HookPushResponse::error(
+                    ErrorCode::InvalidRequest,
+                    "request line is not valid UTF-8",
+                );
+                write_hook_response(&mut writer, &resp)?;
+                continue;
+            }
+        };
+
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            batches_processed += 1;
+            if batches_processed > MAX_HOOK_BATCHES_PER_SESSION {
+                let resp = HookPushResponse::error(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "maximum of {MAX_HOOK_BATCHES_PER_SESSION} batches per session exceeded"
+                    ),
+                );
+                write_hook_response(&mut writer, &resp)?;
+                break;
+            }
+
+            let resp = handle_ingest_push_line(trimmed, store, config);
+            write_hook_response(&mut writer, &resp)?;
+        }
+
+        buf = line.into_bytes();
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+
+    use lore_protocol::{ItemKind, ItemStatus};
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -411,5 +574,191 @@ Ref #0
         assert_eq!(updates[0].newrev, sha2);
         assert_eq!(updates[0].refname, "refs/heads/main");
         assert_eq!(warnings.len(), 3);
+    }
+
+    fn sha(ch: char) -> String {
+        std::iter::repeat_n(ch, 40).collect()
+    }
+
+    #[test]
+    fn ingest_push_session_handles_batches_errors_bounds_and_repo_allowlist() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("lore.db")).unwrap();
+        let i1 = store
+            .create_item(
+                "alice",
+                "billing",
+                ItemKind::Issue,
+                "Item 1",
+                "",
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .unwrap()
+            .item
+            .id;
+        let i2 = store
+            .create_item(
+                "alice",
+                "billing",
+                ItemKind::Issue,
+                "Item 2",
+                "",
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .unwrap()
+            .item
+            .id;
+
+        let batch1 = encode_ndjson_line(&HookPushRequest {
+            protocol_version: HOOK_PROTOCOL_VERSION,
+            repo: "billing".to_string(),
+            commits: vec![HookCommit {
+                sha: sha('1'),
+                author: "Bob".to_string(),
+                summary: "Refs #1".to_string(),
+                message: format!("Refs #{i1}\n\nalso see #9999"),
+            }],
+        })
+        .unwrap();
+        let bad_version = encode_ndjson_line(&HookPushRequest {
+            protocol_version: HOOK_PROTOCOL_VERSION + 1,
+            repo: "billing".to_string(),
+            commits: vec![],
+        })
+        .unwrap();
+        let bad_json = "{not valid json\n".to_string();
+        let oversized = format!("{}\n", "x".repeat(MAX_HOOK_LINE_BYTES + 16));
+        let forbidden_repo = encode_ndjson_line(&HookPushRequest {
+            protocol_version: HOOK_PROTOCOL_VERSION,
+            repo: "other".to_string(),
+            commits: vec![],
+        })
+        .unwrap();
+        let batch2 = encode_ndjson_line(&HookPushRequest {
+            protocol_version: HOOK_PROTOCOL_VERSION,
+            repo: "billing".to_string(),
+            commits: vec![HookCommit {
+                sha: sha('2'),
+                author: "Bob".to_string(),
+                summary: "Fixes #2".to_string(),
+                message: format!("Fixes #{i2}"),
+            }],
+        })
+        .unwrap();
+
+        let input = format!("{batch1}\n{bad_version}{bad_json}{oversized}{forbidden_repo}{batch2}");
+        let mut out = Vec::new();
+        let cfg = IngestPushConfig {
+            allowed_repo: Some("billing".to_string()),
+        };
+        run_ingest_push_session(Cursor::new(input), &mut out, &mut store, &cfg).unwrap();
+
+        let responses: Vec<HookPushResponse> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| decode_ndjson_line(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 6);
+        assert_eq!(
+            responses[0],
+            HookPushResponse::IngestOk {
+                server_version: HOOK_PROTOCOL_VERSION,
+                stats: HookIngestStats {
+                    inserted_links: 1,
+                    duplicate_links: 0,
+                    closed_items: 0,
+                    skipped_missing_items: 1,
+                },
+            }
+        );
+        assert!(matches!(
+            responses[1],
+            HookPushResponse::Error {
+                code: ErrorCode::VersionMismatch,
+                ..
+            }
+        ));
+        assert!(matches!(
+            responses[2],
+            HookPushResponse::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            responses[3],
+            HookPushResponse::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            responses[4],
+            HookPushResponse::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert_eq!(
+            responses[5],
+            HookPushResponse::IngestOk {
+                server_version: HOOK_PROTOCOL_VERSION,
+                stats: HookIngestStats {
+                    inserted_links: 1,
+                    duplicate_links: 0,
+                    closed_items: 1,
+                    skipped_missing_items: 0,
+                },
+            }
+        );
+        assert_eq!(store.get_item(i2).unwrap().item.status, ItemStatus::Closed);
+
+        // Replay batch2 -> idempotent duplicate.
+        let mut replay_out = Vec::new();
+        run_ingest_push_session(Cursor::new(batch2), &mut replay_out, &mut store, &cfg).unwrap();
+        let replay_resp: HookPushResponse =
+            decode_ndjson_line(&String::from_utf8(replay_out).unwrap()).unwrap();
+        assert_eq!(
+            replay_resp,
+            HookPushResponse::IngestOk {
+                server_version: HOOK_PROTOCOL_VERSION,
+                stats: HookIngestStats {
+                    inserted_links: 0,
+                    duplicate_links: 1,
+                    closed_items: 0,
+                    skipped_missing_items: 0,
+                },
+            }
+        );
+
+        // Exceeding MAX_HOOK_BATCHES_PER_SESSION stops cleanly with InvalidRequest.
+        let empty_batch = encode_ndjson_line(&HookPushRequest {
+            protocol_version: HOOK_PROTOCOL_VERSION,
+            repo: "billing".to_string(),
+            commits: vec![],
+        })
+        .unwrap();
+        let too_many = empty_batch.repeat(MAX_HOOK_BATCHES_PER_SESSION + 2);
+        let mut cap_out = Vec::new();
+        run_ingest_push_session(Cursor::new(too_many), &mut cap_out, &mut store, &cfg).unwrap();
+        let cap_resps: Vec<HookPushResponse> = String::from_utf8(cap_out)
+            .unwrap()
+            .lines()
+            .map(|l| decode_ndjson_line(l).unwrap())
+            .collect();
+        assert_eq!(cap_resps.len(), MAX_HOOK_BATCHES_PER_SESSION + 1);
+        assert!(matches!(
+            cap_resps.last(),
+            Some(HookPushResponse::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            })
+        ));
     }
 }
