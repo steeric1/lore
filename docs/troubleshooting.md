@@ -53,7 +53,7 @@ Verbose output logs strictly to `stderr` in CLI mode so `stdout` stays clean.
    ssh-add ~/.ssh/id_ed25519
    ```
 3. Accept the host key once interactively (or via `ssh-keyscan`) so it is stored in `~/.ssh/known_hosts`.
-4. Confirm your key line exists in `/var/lib/lore/.ssh/authorized_keys` with mode `0600` (`.ssh` mode `0700`).
+4. Confirm your key line exists in `/var/lib/lore/.ssh/authorized_keys` with mode `0600` (`.ssh` mode `0700`). Under OpenSSH `StrictModes yes`, the home directory (`/var/lib/lore`) must also not be group-writable—see the `StrictModes yes` note in [Step 2 of deployment.md](./deployment.md#step-2--create-the-lore-user--data-directory).
 
 ### `invalid LORE_SSH_CONFIG` Errors
 
@@ -115,7 +115,9 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
    ```bash
    ls -la /var/lib/lore
    ```
-   Ensure both the SSH user running `lored serve` and the user running `hooks/post-receive` share read/write access (e.g. `chown lore:git /var/lib/lore && chmod 2770 /var/lib/lore`).
+   Ensure the right user(s) have read/write access:
+   - **Single-VPS:** `chown lore:git /var/lib/lore && chmod 2770 /var/lib/lore` (or a `2770 lore:git` data subdirectory if OpenSSH `StrictModes yes` rejects a group-writable home directory).
+   - **Split-VPS (`lore-vps`):** only `lore` accesses `/var/lib/lore` (`chown lore:lore /var/lib/lore && chmod 0750 /var/lib/lore`).
 2. Confirm `/var/lib/lore` is on a local filesystem (`df -T /var/lib/lore`).
 3. Verify no process holds an orphaned exclusive lock:
    ```bash

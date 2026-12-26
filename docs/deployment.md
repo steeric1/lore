@@ -1,8 +1,12 @@
-# Deployment (Single-VPS Quickstart)
+# Server Deployment (`lored`)
 
-Deploying `lore` on a single VPS takes about 5 minutes: one static binary (`lored`), one SQLite database file, and OpenSSH forced commands. No HTTP ports, no custom auth, and no background daemon required.
+This guide sets up the VPS hosting `lored` and SQLite (with OpenSSH forced commands) for **both** deployment topologies:
 
-- **Bare Git repos on a separate VPS?** See [Split-VPS Deployment](./split-vps.md) (`lore-hook` + `lored ingest-push`).
+- **Single-VPS:** `lored` and your bare Git repositories (`/srv/git`) live on the same server — follow **Steps 1–5**.
+- **Split-VPS (`lore-vps`):** `lored` runs on its own server while bare Git repositories live on a separate `git-vps` — follow **Steps 1–3 and 5** using the **Split-VPS** options, skip Step 4, then continue to [Split-VPS Deployment](./split-vps.md) to configure `lore-hook` on `git-vps`.
+
+No HTTP ports, no custom auth, and no background daemon are required.
+
 - **Backups, Slack cron digests, `lore-web`, or upgrades?** See [Operations & Add-Ons](./operations.md).
 - Back to [README.md](../README.md).
 
@@ -19,7 +23,7 @@ The built-in `lored key`, `lored hook`, and `lored doctor` helpers are designed 
 
 ## Step 1 — Install `lored`
 
-`lored` statically bundles SQLite (with FTS5) via `rusqlite`. Requires `git` on `PATH` (for `ingest-hook` and `--repos-dir` fallback) and OpenSSH on the VPS.
+`lored` statically bundles SQLite (with FTS5) via `rusqlite`. Requires OpenSSH on the VPS; `git` on `PATH` is required only on **Single-VPS** (for `ingest-hook` and `--repos-dir` fallback).
 
 ### Option A: Download prebuilt static Linux binary (recommended)
 
@@ -54,6 +58,8 @@ sudo install -m 0755 target/release/lored /usr/local/bin/lored
 
 ## Step 2 — Create the `lore` User & Data Directory
 
+### Single-VPS
+
 Create a dedicated `lore` system user with read access to your bare repos (here via the shared `git` group) and a setgid `2770` data directory so both `lored` (SSH) and `git` (`post-receive` hooks) can update SQLite WAL/SHM files:
 
 ```bash
@@ -62,32 +68,51 @@ sudo usermod -aG git lore
 sudo install -d -o lore -g git -m 2770 /var/lib/lore
 ```
 
+> **OpenSSH `StrictModes yes` note:** OpenSSH's default `StrictModes yes` rejects group-writable home directories (`2770`). If SSH refuses `lore`'s key, keep `/var/lib/lore` at `0750 lore:lore` and store the database in a `2770 lore:git` subdirectory (for example, `/var/lib/lore/data/lore.db`, updating `--db` in the commands below accordingly).
+
+### Split-VPS (`lore-vps`)
+
+No `git` group is needed on `lore-vps` because bare Git repositories live on `git-vps` and `lore-hook` connects over SSH as the `lore` user, so only `lore` accesses `/var/lib/lore`:
+
+```bash
+sudo useradd --system --home-dir /var/lib/lore --shell /bin/sh --create-home lore
+sudo install -d -o lore -g lore -m 0750 /var/lib/lore
+```
+
+*(Mode `0700` works equally well if no other local group member needs read access.)*
+
 > Keep `/var/lib/lore` on a local filesystem—never on NFS or network mounts where SQLite WAL shared-memory locking is unreliable.
 
 ---
 
 ## Step 3 — Register Developer SSH Keys
 
-Always run `lored key` as the `lore` user so `/var/lib/lore/.ssh/authorized_keys` remains owned by `lore:lore` (`0600`) with `.ssh` at `0700`.
+**Server admin (on the `lored` VPS):** Run once per developer via `sudo -u lore` so `/var/lib/lore/.ssh/authorized_keys` remains owned by `lore:lore` (`0600`) with `.ssh` at `0700`.
 
 Preview the change with `--dry-run`, then apply:
 
 ```bash
-# Preview diff without modifying disk
+# Preview diff without modifying disk (omit --repos-dir on Split-VPS)
 sudo -u lore lored key add-dev \
   --db /var/lib/lore/lore.db \
   --repos-dir /srv/git \
-  --user alice \
-  --pubkey alice.pub \
+  --user <USERNAME> \
+  --pubkey <PATH_TO_PUBKEY> \
   --dry-run
 
-# Apply
+# Apply (omit --repos-dir on Split-VPS)
 sudo -u lore lored key add-dev \
   --db /var/lib/lore/lore.db \
   --repos-dir /srv/git \
-  --user alice \
-  --pubkey alice.pub
+  --user <USERNAME> \
+  --pubkey <PATH_TO_PUBKEY>
 ```
+
+**Replace before running:**
+
+- `<USERNAME>` — the author name recorded on issues and comments created with this key (e.g., `alice`).
+- `<PATH_TO_PUBKEY>` — path to that developer's SSH public key (`.pub`) readable by the `lore` user (or replace `--pubkey <PATH_TO_PUBKEY>` with `--pubkey-stdin` to pipe or paste the key directly without file-permission issues).
+- `--repos-dir /srv/git` — **Single-VPS only** (adjust if your bare repos live elsewhere; omit completely on **Split-VPS**).
 
 Useful options:
 
@@ -96,16 +121,16 @@ Useful options:
 - `--legacy-ssh-options` for older OpenSSH versions that do not support `restrict`.
 - `sudo -u lore lored key list` to inspect Lore-managed and unmanaged entries.
 
-On their workstation, each developer adds `~/.config/lore/config.toml`:
+**Each developer (on their workstation):** Add `~/.config/lore/config.toml` (or `%APPDATA%\lore\config.toml` on Windows), replacing `<YOUR_VPS_HOST>` with the `lored` VPS hostname or SSH config alias:
 
 ```toml
-host = "lore@vps.example.com"
+host = "lore@<YOUR_VPS_HOST>"
 ```
 
 <details>
 <summary>Under the hood & manual format</summary>
 
-`lored key add-dev` appends a single forced-command line with a `lore:managed:v1` comment marker (OpenSSH ignores any client-supplied `remote_cmd` when `command="..."` is set):
+`lored key add-dev` appends a single forced-command line with a `lore:managed:v1` comment marker (OpenSSH ignores any client-supplied `remote_cmd` when `command="..."` is set). For example, with `--user alice`:
 
 ```text
 restrict,command="/usr/local/bin/lored --db /var/lib/lore/lore.db --user alice --repos-dir /srv/git" ssh-ed25519 AAAA... lore:managed:v1 role=dev user=alice
@@ -123,9 +148,11 @@ With `--label laptop`, the trailing marker appends `label=laptop`.
 
 ---
 
-## Step 4 — Install Bare-Repo `post-receive` Hooks
+## Step 4 — Install Bare-Repo `post-receive` Hooks (Single-VPS Only)
 
-Run `lored hook install` as the user that owns the bare repositories (e.g., `git`). Preview across all `*.git` repos under `/srv/git`, then apply:
+> **Split-VPS setup?** Skip this step—bare Git repositories live on `git-vps`. Finish [Step 5](#step-5--verify-with-lored-doctor) below (omitting `--repos-dir`), then continue to [Split-VPS Deployment](./split-vps.md) to configure `lore-hook` on `git-vps` and register its deploy key on `lore-vps`.
+
+**Server admin (on the VPS, as the `git` user owning `/srv/git`):** Preview across all `*.git` repos under `/srv/git`, then apply:
 
 ```bash
 # Preview across all bare *.git repositories
@@ -145,7 +172,7 @@ sudo -u git lored hook install \
 To target specific repositories instead of `--all`, pass explicit paths (and optionally `--repo <NAME>` when targeting a single repository whose directory name differs from `items.repo`):
 
 ```bash
-sudo -u git lored hook install --db /var/lib/lore/lore.db /srv/git/billing.git
+sudo -u git lored hook install --db /var/lib/lore/lore.db /srv/git/<REPO>.git
 ```
 
 <details>
@@ -183,6 +210,8 @@ exec /usr/local/bin/lored ingest-hook \
 
 `lored doctor` is strictly read-only—it checks database directory writability (`-wal`/`-shm`), SQLite `journal_mode=wal` and `PRAGMA quick_check`, `git`, `--repos-dir` bare-repo hooks, and `.ssh`/`authorized_keys` permissions and forced-command binaries:
 
+**Server admin (on the `lored` VPS):** Omit `--repos-dir /srv/git` on **Split-VPS**.
+
 ```bash
 sudo -u lore lored doctor \
   --db /var/lib/lore/lore.db \
@@ -190,7 +219,7 @@ sudo -u lore lored doctor \
   --authorized-keys /var/lib/lore/.ssh/authorized_keys
 ```
 
-Then smoke-test from a developer workstation:
+**Developer workstation:** Smoke-test the SSH connection:
 
 ```bash
 lore ls --all-repos
@@ -206,16 +235,18 @@ Every removal command supports `--dry-run` and leaves unrelated entries untouche
 
 ```bash
 # Remove a developer's key (pass --label <LABEL> or --all when multiple keys exist)
-sudo -u lore lored key remove --dev alice --dry-run
-sudo -u lore lored key remove --dev alice
+sudo -u lore lored key remove --dev <USERNAME> --dry-run
+sudo -u lore lored key remove --dev <USERNAME>
 
 # Or remove by public key file / stdin
-sudo -u lore lored key remove --pubkey alice.pub
+sudo -u lore lored key remove --pubkey <PATH_TO_PUBKEY>
 
-# Remove Lore-managed post-receive hooks (refuses custom or hand-edited hooks without --force)
+# Single-VPS only: remove Lore-managed post-receive hooks (refuses custom or hand-edited hooks without --force)
 sudo -u git lored hook uninstall --repos-dir /srv/git --all --dry-run
 sudo -u git lored hook uninstall --repos-dir /srv/git --all
 ```
+
+For **Split-VPS** hook and deploy-key removal (`lore-hook uninstall-hook` and `lored key remove --hook <LABEL>`), see [Split-VPS Surgical Rollback](./split-vps.md#surgical-rollback).
 
 Existing issues, comments, and commit links authored by a removed user remain intact.
 

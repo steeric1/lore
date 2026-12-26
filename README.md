@@ -65,7 +65,7 @@ lore
 ## Documentation
 
 - [User guide](docs/user-guide.md) — Installing `lore` ([Linux & Windows](docs/user-guide.md#install-lore)), CLI/TUI usage, `@ref` syntax, and commit linking
-- [Single-VPS deployment](docs/deployment.md) — Installing [`lored`](docs/deployment.md#step-1--install-lored), SSH keys, and bare-repo hooks
+- [Server deployment](docs/deployment.md) — Installing [`lored`](docs/deployment.md#step-1--install-lored), configuring single-VPS or split-VPS, SSH keys, and bare-repo hooks
 - [Split-VPS deployment](docs/split-vps.md) — Running [`lore-hook`](docs/split-vps.md#installing-lore-hook) on a separate Git host (including no-`sudo` and shared-home setups)
 - [Operations & add-ons](docs/operations.md) — Backups, Slack cron digests, upgrades, and installing [`lore-web`](docs/operations.md#install)
 - [Troubleshooting](docs/troubleshooting.md) — `doctor` diagnostics and fixes for common SSH, SQLite, and hook errors

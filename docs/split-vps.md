@@ -2,7 +2,7 @@
 
 When bare Git repositories live on a separate **`git-vps`** host from the **`lore-vps`** running `lored` and SQLite, deploy the lightweight `lore-hook` binary on `git-vps` and keep `lored` (and SQLite) strictly on `lore-vps`. No shared filesystem and no reverse SSH (`lore-vps` → `git-vps`) are required.
 
-- Single-VPS setup instead? See [Deployment (Single-VPS Quickstart)](./deployment.md).
+- Single-VPS setup instead? See [Server Deployment (`lored`)](./deployment.md).
 - Try this exact dual-host topology locally with Docker Compose: `cargo run -p vps-sim -- --up --topology dual` (see [testing.md](./testing.md#docker-vps-simulator--e2e-suite)).
 - Back to [README.md](../README.md).
 
@@ -14,7 +14,7 @@ When bare Git repositories live on a separate **`git-vps`** host from the **`lor
   - Cannot invoke `lored serve`, impersonate developers, or create/edit/delete arbitrary items or comments.
   - Optionally accepts `--repo <NAME>` to pin a deploy key to a single repository (rejecting any other repo with `forbidden`).
 
-First set up `lore-vps` using Steps 1–3 of [deployment.md](./deployment.md) (omitting `--repos-dir`, since bare repos live on `git-vps`), then configure `git-vps` and register its hook key(s) below.
+First set up `lore-vps` by following **Steps 1–3 and 5** of [Server Deployment (`lored`)](./deployment.md) using the **Split-VPS** options (skip `usermod -aG git lore`, create `/var/lib/lore` as `lore:lore` `0750` or `0700`, omit `--repos-dir`, and skip Step 4). Then configure `git-vps` and register its hook deploy key(s) below.
 
 ---
 

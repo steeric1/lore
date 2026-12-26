@@ -2,7 +2,7 @@
 
 Day-2 administration guides for `lore`: routine health checks, WAL-safe SQLite backups, Slack activity digests, the optional read-only `lore-web` companion, and safe upgrades.
 
-- First-time single-VPS setup: [deployment.md](./deployment.md)
+- First-time `lored` server setup (single-VPS & split-VPS): [deployment.md](./deployment.md)
 - Split-VPS (`git-vps` + `lore-vps`) setup: [split-vps.md](./split-vps.md)
 - Back to [README.md](../README.md).
 
@@ -51,6 +51,7 @@ sqlite3 "$BACKUP" "PRAGMA integrity_check;"
    ```bash
    sudo rm -f /var/lib/lore/lore.db-wal /var/lib/lore/lore.db-shm
    sudo install -o lore -g git -m 0660 /var/backups/lore/<chosen>.db /var/lib/lore/lore.db
+   # Split-VPS (lore-vps): use `-o lore -g lore -m 0640` (or `0600`) instead.
    sqlite3 /var/lib/lore/lore.db "PRAGMA integrity_check;"
    ```
 3. Restore SSH access. The next `lored` invocation re-enables WAL mode cleanly.
