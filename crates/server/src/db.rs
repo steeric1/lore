@@ -12,8 +12,8 @@ use lore_protocol::{
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{
-    Connection, ErrorCode as SqliteErrorCode, OptionalExtension, Transaction, TransactionBehavior,
-    params, params_from_iter,
+    Connection, ErrorCode as SqliteErrorCode, OpenFlags, OptionalExtension, Transaction,
+    TransactionBehavior, params, params_from_iter,
 };
 
 use crate::error::ServerError;
@@ -331,6 +331,383 @@ pub struct IngestStats {
     pub skipped_missing_items: usize,
 }
 
+/// Paginated list result returned by [`ReadOnlyStore::list_items_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemPage {
+    pub items: Vec<ItemSummary>,
+    pub total_count: u64,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+fn is_fts5_syntax_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+            if msg.to_ascii_lowercase().contains("fts5")
+    )
+}
+
+struct ListQueryParts {
+    joins: String,
+    conditions: Vec<String>,
+    bind: Vec<SqlValue>,
+}
+
+fn build_list_query_parts(filter: &ListItemsFilter) -> Result<Option<ListQueryParts>, ServerError> {
+    let mut joins = String::new();
+    let mut conditions = Vec::new();
+    let mut bind: Vec<SqlValue> = Vec::new();
+
+    if let Some(raw_search) = &filter.search {
+        match build_fts_query(raw_search) {
+            FtsQuery::Empty => {}
+            FtsQuery::NoMatch => return Ok(None),
+            FtsQuery::Match(q) => {
+                joins.push_str(" JOIN items_fts ON items_fts.rowid = i.id");
+                conditions.push("items_fts MATCH ?".to_string());
+                bind.push(SqlValue::Text(q));
+            }
+        }
+    }
+
+    if let Some(repo) = &filter.repo {
+        let safe_repo = validate_repo_name(repo)?;
+        conditions.push("i.repo = ?".to_string());
+        bind.push(SqlValue::Text(safe_repo));
+    }
+
+    if let Some(status) = filter.status {
+        conditions.push("i.status = ?".to_string());
+        bind.push(SqlValue::Text(status.as_str().to_string()));
+    }
+
+    if let Some(kind) = filter.kind {
+        conditions.push("i.kind = ?".to_string());
+        bind.push(SqlValue::Text(kind.as_str().to_string()));
+    }
+
+    if let Some(raw_tag) = &filter.tag {
+        let tag = normalize_tag(raw_tag)?;
+        conditions.push(
+            "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.tag = ?)".to_string(),
+        );
+        bind.push(SqlValue::Text(tag));
+    }
+
+    Ok(Some(ListQueryParts {
+        joins,
+        conditions,
+        bind,
+    }))
+}
+
+fn map_item_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemSummary> {
+    let kind_str: String = r.get(2)?;
+    let status_str: String = r.get(3)?;
+    let pinned_int: i64 = r.get(4)?;
+    let comment_count: i64 = r.get(11)?;
+    Ok(ItemSummary {
+        id: r.get(0)?,
+        repo: r.get(1)?,
+        kind: parse_enum(&kind_str, "kind")?,
+        status: parse_enum(&status_str, "status")?,
+        pinned: pinned_int != 0,
+        title: r.get(5)?,
+        author: r.get(6)?,
+        branch: r.get(7)?,
+        commit_sha: r.get(8)?,
+        tags: Vec::new(),
+        comment_count: u32::try_from(comment_count).unwrap_or(u32::MAX),
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+fn hydrate_item_tags(conn: &Connection, items: &mut [ItemSummary]) -> Result<(), ServerError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut tags_map: HashMap<i64, Vec<String>> = HashMap::new();
+    let placeholders = std::iter::repeat_n("?", items.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tag_sql = format!(
+        "SELECT item_id, tag FROM item_tags WHERE item_id IN ({placeholders}) ORDER BY tag ASC"
+    );
+    let ids: Vec<SqlValue> = items.iter().map(|it| SqlValue::Integer(it.id)).collect();
+    let mut tag_stmt = conn.prepare(&tag_sql)?;
+    let rows = tag_stmt.query_map(params_from_iter(ids), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (item_id, tag) = row?;
+        tags_map.entry(item_id).or_default().push(tag);
+    }
+    for item in items {
+        if let Some(tags) = tags_map.remove(&item.id) {
+            item.tags = tags;
+        }
+    }
+    Ok(())
+}
+
+fn query_repos(conn: &Connection) -> Result<Vec<String>, ServerError> {
+    let mut stmt = conn.prepare("SELECT DISTINCT repo FROM items ORDER BY repo ASC")?;
+    let repos = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(repos)
+}
+
+fn query_item(conn: &Connection, id: i64) -> Result<ThreadDetail, ServerError> {
+    let item = conn
+        .query_row(
+            "SELECT id, repo, kind, status, pinned, title, body, author, branch, commit_sha, created_at, updated_at
+             FROM items WHERE id = ?1",
+            params![id],
+            |r| {
+                let kind_str: String = r.get(2)?;
+                let status_str: String = r.get(3)?;
+                let pinned_int: i64 = r.get(4)?;
+                Ok(Item {
+                    id: r.get(0)?,
+                    repo: r.get(1)?,
+                    kind: parse_enum(&kind_str, "kind")?,
+                    status: parse_enum(&status_str, "status")?,
+                    pinned: pinned_int != 0,
+                    title: r.get(5)?,
+                    body: r.get(6)?,
+                    author: r.get(7)?,
+                    branch: r.get(8)?,
+                    commit_sha: r.get(9)?,
+                    created_at: r.get(10)?,
+                    updated_at: r.get(11)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| ServerError::NotFound(format!("item #{id} not found")))?;
+
+    let tags = {
+        let mut stmt =
+            conn.prepare("SELECT tag FROM item_tags WHERE item_id = ?1 ORDER BY tag ASC")?;
+        stmt.query_map(params![id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+    };
+
+    let mut item_code_refs = Vec::new();
+    let mut comment_code_refs: HashMap<i64, Vec<CodeRef>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, item_id, comment_id, ref_key, commit_sha, path, start_line, end_line, highlight_line, content
+             FROM code_refs WHERE item_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![id], map_code_ref_row)?;
+        for row in rows {
+            let code_ref = row?;
+            if let Some(cid) = code_ref.comment_id {
+                comment_code_refs.entry(cid).or_default().push(code_ref);
+            } else {
+                item_code_refs.push(code_ref);
+            }
+        }
+    }
+
+    let comments = {
+        let mut stmt = conn.prepare(
+            "SELECT id, item_id, author, body, created_at, updated_at
+             FROM comments WHERE item_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows: Vec<Comment> = stmt
+            .query_map(params![id], map_comment_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter()
+            .map(|comment| {
+                let refs = comment_code_refs.remove(&comment.id).unwrap_or_default();
+                CommentDetail {
+                    comment,
+                    code_refs: refs,
+                }
+            })
+            .collect()
+    };
+
+    let commit_links = {
+        let mut stmt = conn.prepare(
+            "SELECT id, item_id, repo, commit_sha, author, summary, action, created_at
+             FROM commit_links WHERE item_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        stmt.query_map(params![id], |r| {
+            let action_str: String = r.get(6)?;
+            Ok(CommitLink {
+                id: r.get(0)?,
+                item_id: r.get(1)?,
+                repo: r.get(2)?,
+                commit_sha: r.get(3)?,
+                author: r.get(4)?,
+                summary: r.get(5)?,
+                action: parse_enum::<CommitAction>(&action_str, "action")?,
+                created_at: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    Ok(ThreadDetail {
+        item,
+        tags,
+        code_refs: item_code_refs,
+        comments,
+        commit_links,
+    })
+}
+
+/// Strictly read-only SQLite handle for companion readers such as `lore-web`.
+///
+/// Opens with `SQLITE_OPEN_READ_ONLY`, `busy_timeout = 5000`, `foreign_keys = ON`,
+/// and `query_only = ON`, never attempting migrations or `journal_mode` changes.
+pub struct ReadOnlyStore {
+    conn: Connection,
+}
+
+impl ReadOnlyStore {
+    pub fn open(path: &Path) -> Result<Self, ServerError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA query_only = ON;")?;
+
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            return Err(ServerError::Internal(
+                "database is not initialized (run lored first)".to_string(),
+            ));
+        }
+        if version > SCHEMA_VERSION {
+            return Err(ServerError::Internal(format!(
+                "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+            )));
+        }
+
+        Ok(Self { conn })
+    }
+
+    pub fn check_health(&self) -> Result<(), ServerError> {
+        let _: i64 = self.conn.query_row("SELECT 1", [], |r| r.get(0))?;
+        Ok(())
+    }
+
+    pub fn list_repos(&self) -> Result<Vec<String>, ServerError> {
+        query_repos(&self.conn)
+    }
+
+    pub fn list_items_page(
+        &self,
+        filter: &ListItemsFilter,
+        page: u32,
+        page_size: u32,
+    ) -> Result<ItemPage, ServerError> {
+        let page = page.max(1);
+        let page_size = page_size.max(1);
+
+        let Some(ListQueryParts {
+            joins,
+            conditions,
+            bind,
+        }) = build_list_query_parts(filter)?
+        else {
+            return Ok(ItemPage {
+                items: Vec::new(),
+                total_count: 0,
+                page,
+                page_size,
+            });
+        };
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+
+        let count_sql = format!("SELECT COUNT(*) FROM items i{joins}{where_clause}");
+        let total_count_i64: i64 =
+            match self
+                .conn
+                .query_row(&count_sql, params_from_iter(bind.iter().cloned()), |r| {
+                    r.get(0)
+                }) {
+                Ok(n) => n,
+                Err(err) if is_fts5_syntax_error(&err) => {
+                    return Ok(ItemPage {
+                        items: Vec::new(),
+                        total_count: 0,
+                        page,
+                        page_size,
+                    });
+                }
+                Err(err) => return Err(err.into()),
+            };
+        let total_count = u64::try_from(total_count_i64).unwrap_or(0);
+
+        let offset = i64::from(page - 1) * i64::from(page_size);
+        let mut list_bind = bind;
+        list_bind.push(SqlValue::Integer(i64::from(page_size)));
+        list_bind.push(SqlValue::Integer(offset));
+
+        let list_sql = format!(
+            "SELECT i.id, i.repo, i.kind, i.status, i.pinned, i.title, i.author, i.branch,
+                    i.commit_sha, i.created_at, i.updated_at,
+                    (SELECT COUNT(*) FROM comments c WHERE c.item_id = i.id) AS comment_count
+             FROM items i{joins}{where_clause}
+             ORDER BY i.pinned DESC, i.updated_at DESC, i.id DESC
+             LIMIT ? OFFSET ?"
+        );
+
+        let mut stmt = match self.conn.prepare(&list_sql) {
+            Ok(s) => s,
+            Err(err) if is_fts5_syntax_error(&err) => {
+                return Ok(ItemPage {
+                    items: Vec::new(),
+                    total_count: 0,
+                    page,
+                    page_size,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let mut items: Vec<ItemSummary> = match stmt
+            .query_map(params_from_iter(list_bind), map_item_summary_row)
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        {
+            Ok(items) => items,
+            Err(err) if is_fts5_syntax_error(&err) => {
+                return Ok(ItemPage {
+                    items: Vec::new(),
+                    total_count: 0,
+                    page,
+                    page_size,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        hydrate_item_tags(&self.conn, &mut items)?;
+
+        Ok(ItemPage {
+            items,
+            total_count,
+            page,
+            page_size,
+        })
+    }
+
+    pub fn get_item(&self, id: i64) -> Result<ThreadDetail, ServerError> {
+        query_item(&self.conn, id)
+    }
+}
+
 /// SQLite-backed persistence store for `lored`.
 pub struct Store {
     conn: Connection,
@@ -387,61 +764,25 @@ impl Store {
     }
 
     pub fn list_repos(&self) -> Result<Vec<String>, ServerError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT repo FROM items ORDER BY repo ASC")?;
-        let repos = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(repos)
+        query_repos(&self.conn)
     }
 
     pub fn list_items(&self, filter: &ListItemsFilter) -> Result<Vec<ItemSummary>, ServerError> {
-        let mut sql = String::from(
+        let Some(ListQueryParts {
+            joins,
+            conditions,
+            mut bind,
+        }) = build_list_query_parts(filter)?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut sql = format!(
             "SELECT i.id, i.repo, i.kind, i.status, i.pinned, i.title, i.author, i.branch,
                     i.commit_sha, i.created_at, i.updated_at,
                     (SELECT COUNT(*) FROM comments c WHERE c.item_id = i.id) AS comment_count
-             FROM items i",
+             FROM items i{joins}"
         );
-        let mut conditions = Vec::new();
-        let mut bind: Vec<SqlValue> = Vec::new();
-
-        if let Some(raw_search) = &filter.search {
-            match build_fts_query(raw_search) {
-                FtsQuery::Empty => {}
-                FtsQuery::NoMatch => return Ok(Vec::new()),
-                FtsQuery::Match(q) => {
-                    sql.push_str(" JOIN items_fts ON items_fts.rowid = i.id");
-                    conditions.push("items_fts MATCH ?".to_string());
-                    bind.push(SqlValue::Text(q));
-                }
-            }
-        }
-
-        if let Some(repo) = &filter.repo {
-            let safe_repo = validate_repo_name(repo)?;
-            conditions.push("i.repo = ?".to_string());
-            bind.push(SqlValue::Text(safe_repo));
-        }
-
-        if let Some(status) = filter.status {
-            conditions.push("i.status = ?".to_string());
-            bind.push(SqlValue::Text(status.as_str().to_string()));
-        }
-
-        if let Some(kind) = filter.kind {
-            conditions.push("i.kind = ?".to_string());
-            bind.push(SqlValue::Text(kind.as_str().to_string()));
-        }
-
-        if let Some(raw_tag) = &filter.tag {
-            let tag = normalize_tag(raw_tag)?;
-            conditions.push(
-                "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.tag = ?)"
-                    .to_string(),
-            );
-            bind.push(SqlValue::Text(tag));
-        }
 
         if !conditions.is_empty() {
             sql.push_str(" WHERE ");
@@ -457,159 +798,15 @@ impl Store {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut items: Vec<ItemSummary> = stmt
-            .query_map(params_from_iter(bind), |r| {
-                let kind_str: String = r.get(2)?;
-                let status_str: String = r.get(3)?;
-                let pinned_int: i64 = r.get(4)?;
-                let comment_count: i64 = r.get(11)?;
-                Ok(ItemSummary {
-                    id: r.get(0)?,
-                    repo: r.get(1)?,
-                    kind: parse_enum(&kind_str, "kind")?,
-                    status: parse_enum(&status_str, "status")?,
-                    pinned: pinned_int != 0,
-                    title: r.get(5)?,
-                    author: r.get(6)?,
-                    branch: r.get(7)?,
-                    commit_sha: r.get(8)?,
-                    tags: Vec::new(),
-                    comment_count: u32::try_from(comment_count).unwrap_or(u32::MAX),
-                    created_at: r.get(9)?,
-                    updated_at: r.get(10)?,
-                })
-            })?
+            .query_map(params_from_iter(bind), map_item_summary_row)?
             .collect::<rusqlite::Result<_>>()?;
 
-        if !items.is_empty() {
-            let mut tags_map: HashMap<i64, Vec<String>> = HashMap::new();
-            let placeholders = std::iter::repeat_n("?", items.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let tag_sql = format!(
-                "SELECT item_id, tag FROM item_tags WHERE item_id IN ({placeholders}) ORDER BY tag ASC"
-            );
-            let ids: Vec<SqlValue> = items.iter().map(|it| SqlValue::Integer(it.id)).collect();
-            let mut tag_stmt = self.conn.prepare(&tag_sql)?;
-            let rows = tag_stmt.query_map(params_from_iter(ids), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (item_id, tag) = row?;
-                tags_map.entry(item_id).or_default().push(tag);
-            }
-            for item in &mut items {
-                if let Some(tags) = tags_map.remove(&item.id) {
-                    item.tags = tags;
-                }
-            }
-        }
-
+        hydrate_item_tags(&self.conn, &mut items)?;
         Ok(items)
     }
 
     pub fn get_item(&self, id: i64) -> Result<ThreadDetail, ServerError> {
-        let item = self
-            .conn
-            .query_row(
-                "SELECT id, repo, kind, status, pinned, title, body, author, branch, commit_sha, created_at, updated_at
-                 FROM items WHERE id = ?1",
-                params![id],
-                |r| {
-                    let kind_str: String = r.get(2)?;
-                    let status_str: String = r.get(3)?;
-                    let pinned_int: i64 = r.get(4)?;
-                    Ok(Item {
-                        id: r.get(0)?,
-                        repo: r.get(1)?,
-                        kind: parse_enum(&kind_str, "kind")?,
-                        status: parse_enum(&status_str, "status")?,
-                        pinned: pinned_int != 0,
-                        title: r.get(5)?,
-                        body: r.get(6)?,
-                        author: r.get(7)?,
-                        branch: r.get(8)?,
-                        commit_sha: r.get(9)?,
-                        created_at: r.get(10)?,
-                        updated_at: r.get(11)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or_else(|| ServerError::NotFound(format!("item #{id} not found")))?;
-
-        let tags = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT tag FROM item_tags WHERE item_id = ?1 ORDER BY tag ASC")?;
-            stmt.query_map(params![id], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?
-        };
-
-        let mut item_code_refs = Vec::new();
-        let mut comment_code_refs: HashMap<i64, Vec<CodeRef>> = HashMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, item_id, comment_id, ref_key, commit_sha, path, start_line, end_line, highlight_line, content
-                 FROM code_refs WHERE item_id = ?1 ORDER BY id ASC",
-            )?;
-            let rows = stmt.query_map(params![id], map_code_ref_row)?;
-            for row in rows {
-                let code_ref = row?;
-                if let Some(cid) = code_ref.comment_id {
-                    comment_code_refs.entry(cid).or_default().push(code_ref);
-                } else {
-                    item_code_refs.push(code_ref);
-                }
-            }
-        }
-
-        let comments = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, item_id, author, body, created_at, updated_at
-                 FROM comments WHERE item_id = ?1 ORDER BY created_at ASC, id ASC",
-            )?;
-            let rows: Vec<Comment> = stmt
-                .query_map(params![id], map_comment_row)?
-                .collect::<rusqlite::Result<_>>()?;
-            rows.into_iter()
-                .map(|comment| {
-                    let refs = comment_code_refs.remove(&comment.id).unwrap_or_default();
-                    CommentDetail {
-                        comment,
-                        code_refs: refs,
-                    }
-                })
-                .collect()
-        };
-
-        let commit_links = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, item_id, repo, commit_sha, author, summary, action, created_at
-                 FROM commit_links WHERE item_id = ?1 ORDER BY created_at ASC, id ASC",
-            )?;
-            stmt.query_map(params![id], |r| {
-                let action_str: String = r.get(6)?;
-                Ok(CommitLink {
-                    id: r.get(0)?,
-                    item_id: r.get(1)?,
-                    repo: r.get(2)?,
-                    commit_sha: r.get(3)?,
-                    author: r.get(4)?,
-                    summary: r.get(5)?,
-                    action: parse_enum::<CommitAction>(&action_str, "action")?,
-                    created_at: r.get(7)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        Ok(ThreadDetail {
-            item,
-            tags,
-            code_refs: item_code_refs,
-            comments,
-            commit_links,
-        })
+        query_item(&self.conn, id)
     }
 
     pub fn get_item_repo_and_author(&self, id: i64) -> Result<(String, String), ServerError> {
@@ -1478,5 +1675,115 @@ mod tests {
         for handle in handles {
             handle.join().expect("thread should not panic");
         }
+    }
+
+    #[test]
+    fn read_only_store_reads_wal_concurrently_and_rejects_writes() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("lore.db");
+        let mut writer = Store::open(&db_path).expect("open writer");
+        writer
+            .create_item(
+                "alice",
+                "billing",
+                ItemKind::Issue,
+                "First",
+                "body one",
+                None,
+                None,
+                &["bug".to_string()],
+                &[],
+            )
+            .expect("seed first");
+
+        let reader = ReadOnlyStore::open(&db_path).expect("open read-only");
+        reader.check_health().expect("health ok");
+
+        // Writes must fail at the SQLite layer on ReadOnlyStore.
+        let write_res = reader.conn.execute(
+            "INSERT INTO items (repo, kind, status, pinned, title, body, author, created_at, updated_at)
+             VALUES ('billing', 'issue', 'open', 0, 'Nope', '', 'mallory', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        );
+        assert!(
+            write_res.is_err(),
+            "read-only connection must reject writes"
+        );
+
+        // Writer can still insert while reader is open, and reader sees new rows.
+        writer
+            .create_item(
+                "bob",
+                "core",
+                ItemKind::Discussion,
+                "Second",
+                "body two",
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .expect("seed second");
+        writer
+            .create_item(
+                "carol",
+                "billing",
+                ItemKind::Issue,
+                "Third",
+                "body three",
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .expect("seed third");
+
+        assert_eq!(reader.list_repos().expect("repos"), vec!["billing", "core"]);
+
+        let page1 = reader
+            .list_items_page(&ListItemsFilter::default(), 1, 2)
+            .expect("page 1");
+        assert_eq!(page1.total_count, 3);
+        assert_eq!(page1.page, 1);
+        assert_eq!(page1.page_size, 2);
+        assert_eq!(page1.items.len(), 2);
+
+        let page2 = reader
+            .list_items_page(&ListItemsFilter::default(), 2, 2)
+            .expect("page 2");
+        assert_eq!(page2.total_count, 3);
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].tags, vec!["bug"]);
+
+        let detail = reader.get_item(page2.items[0].id).expect("get_item");
+        assert_eq!(detail.item.title, "First");
+
+        // Punctuation-only query returns empty page without error.
+        let nomatch = reader
+            .list_items_page(
+                &ListItemsFilter {
+                    search: Some("--- !!!".to_string()),
+                    ..Default::default()
+                },
+                1,
+                25,
+            )
+            .expect("nomatch");
+        assert_eq!(nomatch.total_count, 0);
+        assert!(nomatch.items.is_empty());
+    }
+
+    #[test]
+    fn read_only_store_rejects_uninitialized_db() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("empty.db");
+        let _ = Connection::open(&db_path).expect("create empty db");
+        let err = ReadOnlyStore::open(&db_path)
+            .err()
+            .expect("uninitialized db must fail");
+        assert!(
+            err.to_string().contains("not initialized"),
+            "unexpected error: {err}"
+        );
     }
 }

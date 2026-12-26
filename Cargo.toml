@@ -4,6 +4,7 @@ members = [
     "crates/protocol",
     "crates/server",
     "crates/client",
+    "crates/web",
 ]
 
 [workspace.package]
@@ -12,6 +13,7 @@ edition = "2024"
 
 [workspace.dependencies]
 lore-protocol = { path = "crates/protocol" }
+lore-server = { path = "crates/server" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
