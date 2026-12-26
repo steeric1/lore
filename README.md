@@ -78,4 +78,4 @@ lore
 - [Development](docs/development.md) — Workspace layout, local workflow, and cutting releases
 - [Testing](docs/testing.md) — Test suite, [visual sandbox](docs/testing.md#visual-stress-test-sandbox), and Docker VPS simulator
 - [Web design spec](DESIGN.md) — Layout and styling for `lore-web`
-- [Changelog](CHANGELOG.md) — Release history for `v0.1.0` and `v0.2.0`
+- [Changelog](CHANGELOG.md) — Release history

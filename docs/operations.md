@@ -102,7 +102,7 @@ SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
 Static `musl` binaries for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/steeric1/lore/releases):
 
 ```bash
-VERSION="0.2.0"
+VERSION="0.2.1"
 ARCH="$(uname -m)" # x86_64 or aarch64
 ARCHIVE="lore-web-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz"
 BASE_URL="https://github.com/steeric1/lore/releases/download/v${VERSION}"
