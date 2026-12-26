@@ -449,48 +449,51 @@ fn worker_round_trips_against_local_lored_and_reconnects() {
     worker.shutdown();
 
     // Disconnect + Reconnect test using a scripted local NDJSON responder.
-    let marker = dir.path().join("reconnect_ok");
-    let script = format!(
-        r#"read line; if [ -f '{m}' ]; then printf '{{"req_id":1,"type":"hello_ok","server_version":1,"user":"dev"}}\n'; sleep 1; else touch '{m}'; printf '{{"req_id":1,"type":"hello_ok","server_version":1,"user":"dev"}}\n'; exit 0; fi"#,
-        m = marker.to_string_lossy()
-    );
-    let flakey_worker = TuiWorker::spawn(TransportTarget::LocalCommand {
-        program: "sh".into(),
-        args: vec!["-c".into(), script],
-    });
+    #[cfg(unix)]
+    {
+        let marker = dir.path().join("reconnect_ok");
+        let script = format!(
+            r#"read line; if [ -f '{m}' ]; then printf '{{"req_id":1,"type":"hello_ok","server_version":1,"user":"dev"}}\n'; sleep 1; else touch '{m}'; printf '{{"req_id":1,"type":"hello_ok","server_version":1,"user":"dev"}}\n'; exit 0; fi"#,
+            m = marker.to_string_lossy()
+        );
+        let flakey_worker = TuiWorker::spawn(TransportTarget::LocalCommand {
+            program: "sh".into(),
+            args: vec!["-c".into(), script],
+        });
 
-    assert!(matches!(
-        flakey_worker
-            .recv_timeout(timeout)
-            .expect("initial connect"),
-        WorkerEvent::Connected { .. }
-    ));
-    flakey_worker.send(WorkerRequest::ListItems {
-        seq: 1,
-        filter: ListItemsFilter::default(),
-    });
-    assert!(matches!(
-        flakey_worker
-            .recv_timeout(timeout)
-            .expect("disconnect on EOF"),
-        WorkerEvent::Disconnected { .. }
-    ));
+        assert!(matches!(
+            flakey_worker
+                .recv_timeout(timeout)
+                .expect("initial connect"),
+            WorkerEvent::Connected { .. }
+        ));
+        flakey_worker.send(WorkerRequest::ListItems {
+            seq: 1,
+            filter: ListItemsFilter::default(),
+        });
+        assert!(matches!(
+            flakey_worker
+                .recv_timeout(timeout)
+                .expect("disconnect on EOF"),
+            WorkerEvent::Disconnected { .. }
+        ));
 
-    let mut app = App::new(None, None);
-    let _ = app.handle_worker_event(WorkerEvent::Disconnected {
-        message: "EOF".into(),
-    });
-    assert!(matches!(
-        app.connection,
-        ConnectionState::Disconnected { .. }
-    ));
+        let mut app = App::new(None, None);
+        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+            message: "EOF".into(),
+        });
+        assert!(matches!(
+            app.connection,
+            ConnectionState::Disconnected { .. }
+        ));
 
-    flakey_worker.send(WorkerRequest::Reconnect);
-    assert!(matches!(
-        flakey_worker.recv_timeout(timeout).expect("reconnected"),
-        WorkerEvent::Connected { .. }
-    ));
-    flakey_worker.shutdown();
+        flakey_worker.send(WorkerRequest::Reconnect);
+        assert!(matches!(
+            flakey_worker.recv_timeout(timeout).expect("reconnected"),
+            WorkerEvent::Connected { .. }
+        ));
+        flakey_worker.shutdown();
+    }
 }
 
 #[test]
@@ -2992,6 +2995,7 @@ fn worker_emits_verbose_events_only_when_enabled() {
     verbose_worker.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn worker_wakes_callback_and_coalesces_superseded_preview_fetches() {
     use std::sync::Arc;

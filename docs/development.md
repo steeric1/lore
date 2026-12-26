@@ -130,3 +130,36 @@ printf '%s\n' \
 You should receive three compact single-line JSON responses echoing `req_id` `1`, `2`, and `3`, and `lored` exits `0` on EOF.
 
 See [testing.md](./testing.md) for the test suite layout and verification workflow, and [architecture.md](./architecture.md) for all wire message variants.
+
+---
+
+## Cutting a Release
+
+Releases are built and published automatically by [.github/workflows/release.yml](../.github/workflows/release.yml) when a `v*` tag is pushed (publishing static Linux `x86_64`/`aarch64` `musl` archives for `lore`, `lored`, `lore-hook`, and `lore-web`, a Windows `x86_64` `.zip` for `lore.exe`, and `SHA256SUMS.txt`).
+
+1. **Check protocol & schema versions** if wire formats or SQLite tables changed:
+   - `PROTOCOL_VERSION` in [crates/protocol/src/types.rs](../crates/protocol/src/types.rs)
+   - `HOOK_PROTOCOL_VERSION` in [crates/protocol/src/hook.rs](../crates/protocol/src/hook.rs)
+   - `SCHEMA_VERSION` in [crates/server/src/db.rs](../crates/server/src/db.rs)
+2. **Bump the workspace version** in `[workspace.package]` inside root [Cargo.toml](../Cargo.toml) (all workspace crates inherit via `version.workspace = true`), then update `Cargo.lock` and check `--version`:
+   ```bash
+   cargo check --workspace
+   cargo run -q -p lore-client -- --version
+   cargo run -q -p lore-server -- --version
+   cargo run -q -p lore-hook -- --version
+   cargo run -q -p lore-web -- --version
+   ```
+3. **Run the full local verification suite:**
+   ```bash
+   cargo nextest run --profile agent --cargo-quiet --workspace
+   cargo clippy -q --workspace --all-targets -- -D warnings
+   cargo fmt --check
+   cargo run -p vps-sim -- --test
+   ```
+4. **Optional dry-run:** Trigger the `Release` workflow manually via `workflow_dispatch` on `main` to verify all runners, static `musl` smoke tests, and `SHA256SUMS.txt` without creating a GitHub Release.
+5. **Tag and push** (the workflow rejects any tag that does not match `Cargo.toml`):
+   ```bash
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+   Pre-release versions containing `-` (for example, `v0.2.0-rc.1`) are automatically marked as GitHub Pre-releases.

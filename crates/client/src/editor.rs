@@ -20,6 +20,11 @@ use crate::error::EditorError;
 
 const ERROR_COMMENT_PREFIX: &str = "<!-- LORE ERROR:";
 
+#[cfg(windows)]
+const DEFAULT_EDITOR: &str = "notepad";
+#[cfg(not(windows))]
+const DEFAULT_EDITOR: &str = "vi";
+
 /// Guard representing an on-disk draft file that is preserved unless explicitly cleaned up.
 #[derive(Debug)]
 pub struct DraftFile {
@@ -82,7 +87,7 @@ pub struct ParsedEditItem {
 pub enum EditorSource {
     VisualEnv,
     EditorEnv,
-    DefaultVi,
+    DefaultFallback,
 }
 
 impl EditorSource {
@@ -90,7 +95,10 @@ impl EditorSource {
         match self {
             Self::VisualEnv => "$VISUAL",
             Self::EditorEnv => "$EDITOR",
-            Self::DefaultVi => "default vi",
+            #[cfg(windows)]
+            Self::DefaultFallback => "default notepad",
+            #[cfg(not(windows))]
+            Self::DefaultFallback => "default vi",
         }
     }
 }
@@ -108,23 +116,25 @@ impl ResolvedEditor {
     }
 }
 
-/// Resolves the editor command and source using `$VISUAL`, then `$EDITOR`, falling back to `vi`.
-pub fn resolve_editor_with_source() -> Result<ResolvedEditor, EditorError> {
-    let candidate = std::env::var("VISUAL")
-        .ok()
+/// Resolves the editor command and source from explicit `$VISUAL`/`$EDITOR` values,
+/// falling back to `vi` (Unix) or `notepad` (Windows).
+fn resolve_editor_from(
+    visual: Option<&str>,
+    editor: Option<&str>,
+) -> Result<ResolvedEditor, EditorError> {
+    let candidate = visual
         .filter(|s| !s.trim().is_empty())
         .map(|spec| (spec, EditorSource::VisualEnv))
         .or_else(|| {
-            std::env::var("EDITOR")
-                .ok()
+            editor
                 .filter(|s| !s.trim().is_empty())
                 .map(|spec| (spec, EditorSource::EditorEnv))
         });
 
     match candidate {
         Some((spec, source)) => {
-            let words = split_command_words(&spec).map_err(|err| EditorError::InvalidCommand {
-                input: spec.clone(),
+            let words = split_command_words(spec).map_err(|err| EditorError::InvalidCommand {
+                input: spec.to_string(),
                 reason: match err {
                     crate::error::ConfigError::InvalidLocalCommand { reason, .. } => reason,
                     _ => "invalid editor command",
@@ -132,21 +142,30 @@ pub fn resolve_editor_with_source() -> Result<ResolvedEditor, EditorError> {
             })?;
             if words.is_empty() {
                 Ok(ResolvedEditor {
-                    words: vec!["vi".to_string()],
-                    source: EditorSource::DefaultVi,
+                    words: vec![DEFAULT_EDITOR.to_string()],
+                    source: EditorSource::DefaultFallback,
                 })
             } else {
                 Ok(ResolvedEditor { words, source })
             }
         }
         None => Ok(ResolvedEditor {
-            words: vec!["vi".to_string()],
-            source: EditorSource::DefaultVi,
+            words: vec![DEFAULT_EDITOR.to_string()],
+            source: EditorSource::DefaultFallback,
         }),
     }
 }
 
-/// Resolves the editor command words using `$VISUAL`, then `$EDITOR`, falling back to `vi`.
+/// Resolves the editor command and source using `$VISUAL`, then `$EDITOR`, falling back to
+/// `vi` (Unix) or `notepad` (Windows).
+pub fn resolve_editor_with_source() -> Result<ResolvedEditor, EditorError> {
+    let visual = std::env::var("VISUAL").ok();
+    let editor = std::env::var("EDITOR").ok();
+    resolve_editor_from(visual.as_deref(), editor.as_deref())
+}
+
+/// Resolves the editor command words using `$VISUAL`, then `$EDITOR`, falling back to
+/// `vi` (Unix) or `notepad` (Windows).
 pub fn resolve_editor() -> Result<Vec<String>, EditorError> {
     resolve_editor_with_source().map(|r| r.words)
 }
@@ -693,7 +712,8 @@ pub fn create_draft_file(template: &str) -> Result<DraftFile, EditorError> {
     )))
 }
 
-/// Spawns `$VISUAL`/`$EDITOR` (or `vi`) blocking on `path`, preserving `path` on any failure.
+/// Spawns `$VISUAL`/`$EDITOR` (or `vi` on Unix / `notepad` on Windows) blocking on `path`,
+/// preserving `path` on any failure.
 pub fn spawn_editor_on_file(path: &Path) -> Result<(), EditorError> {
     let editor_words = resolve_editor()?;
     let (program, args) = (&editor_words[0], &editor_words[1..]);
@@ -718,7 +738,8 @@ pub fn spawn_editor_on_file(path: &Path) -> Result<(), EditorError> {
     Ok(())
 }
 
-/// Opens `<repo_root>/<rel_path>` at `+<line>` in `$VISUAL`/`$EDITOR` (or `vi`).
+/// Opens `<repo_root>/<rel_path>` at `+<line>` in `$VISUAL`/`$EDITOR`
+/// (or `vi` on Unix / `notepad` on Windows).
 pub fn open_file_at_line_in_editor(
     repo_root: &Path,
     rel_path: &str,
@@ -758,8 +779,8 @@ pub fn open_file_at_line_in_editor(
     Ok(())
 }
 
-/// Opens `$VISUAL`/`$EDITOR` (or `vi`) on a temporary `.md` body draft and returns the
-/// stripped Markdown body along with the preserved `DraftFile` guard.
+/// Opens `$VISUAL`/`$EDITOR` (or `vi` on Unix / `notepad` on Windows) on a temporary `.md` body
+/// draft and returns the stripped Markdown body along with the preserved `DraftFile` guard.
 pub fn edit_body_in_editor(initial_refs: &[String]) -> Result<(String, DraftFile), EditorError> {
     let mut template = String::from(
         "<!-- Write Markdown below. Use `@ref path/to/file.rs:10-25` on its own line to embed code.\n     Save and close to submit. -->\n",
@@ -915,28 +936,28 @@ Body with @ref src/lib.rs:10
     }
 
     #[test]
+    fn resolve_editor_precedence_and_platform_fallback() {
+        let visual = resolve_editor_from(Some("code --wait"), Some("nvim")).unwrap();
+        assert_eq!(visual.source, EditorSource::VisualEnv);
+        assert_eq!(visual.words, vec!["code", "--wait"]);
+
+        let editor = resolve_editor_from(Some("   "), Some("nvim")).unwrap();
+        assert_eq!(editor.source, EditorSource::EditorEnv);
+        assert_eq!(editor.words, vec!["nvim"]);
+
+        let fallback = resolve_editor_from(None, Some("")).unwrap();
+        assert_eq!(fallback.source, EditorSource::DefaultFallback);
+        assert_eq!(fallback.words, vec![DEFAULT_EDITOR]);
+
+        assert!(matches!(
+            resolve_editor_from(Some("code \"--wait"), None),
+            Err(EditorError::InvalidCommand { .. })
+        ));
+    }
+
+    #[test]
     fn open_file_at_line_passes_plus_line_and_full_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new().unwrap();
-        let src = dir.path().join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        let file = src.join("lib.rs");
-        std::fs::write(&file, "fn main() {}\n").unwrap();
-
-        let args_log = dir.path().join("editor_args.txt");
-        let fake_editor = dir.path().join("fake_ed.sh");
-        std::fs::write(
-            &fake_editor,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
-                args_log.display()
-            ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&fake_editor).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_editor, perms).unwrap();
 
         // Use explicit path in EDITOR only inside a scoped helper? No, avoid mutating global env
         // in parallel tests by testing error paths directly and verifying resolve_editor separately.
@@ -949,16 +970,40 @@ Body with @ref src/lib.rs:10
             Err(EditorError::FrontmatterParse { .. })
         ));
 
-        // Spawn helper directly to verify exact argument contract for +<line> <path>.
-        let status = Command::new(&fake_editor)
-            .current_dir(dir.path())
-            .arg("+12")
-            .arg(&file)
-            .status()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            let file = src.join("lib.rs");
+            std::fs::write(&file, "fn main() {}\n").unwrap();
+
+            let args_log = dir.path().join("editor_args.txt");
+            let fake_editor = dir.path().join("fake_ed.sh");
+            std::fs::write(
+                &fake_editor,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                    args_log.display()
+                ),
+            )
             .unwrap();
-        assert!(status.success());
-        let recorded = std::fs::read_to_string(&args_log).unwrap();
-        let lines: Vec<&str> = recorded.lines().collect();
-        assert_eq!(lines, vec!["+12", file.to_str().unwrap()]);
+            let mut perms = std::fs::metadata(&fake_editor).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_editor, perms).unwrap();
+
+            // Spawn helper directly to verify exact argument contract for +<line> <path>.
+            let status = Command::new(&fake_editor)
+                .current_dir(dir.path())
+                .arg("+12")
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let recorded = std::fs::read_to_string(&args_log).unwrap();
+            let lines: Vec<&str> = recorded.lines().collect();
+            assert_eq!(lines, vec!["+12", file.to_str().unwrap()]);
+        }
     }
 }

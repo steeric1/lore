@@ -193,10 +193,6 @@ pub fn copy_to_clipboard<W: Write>(writer: &mut W, text: &str) -> std::io::Resul
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use tempfile::TempDir;
-
     use super::*;
 
     #[test]
@@ -226,24 +222,30 @@ mod tests {
             "Refs #1"
         ));
 
-        let dir = TempDir::new().unwrap();
-        let out_file = dir.path().join("clip.txt");
-        let script = dir.path().join("fake_clip.sh");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat > \"{}\"\n", out_file.display()),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tempfile::TempDir;
 
-        assert!(run_clipboard_command(
-            script.to_str().unwrap(),
-            &[],
-            "Refs #42"
-        ));
-        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "Refs #42");
+            let dir = TempDir::new().unwrap();
+            let out_file = dir.path().join("clip.txt");
+            let script = dir.path().join("fake_clip.sh");
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\ncat > \"{}\"\n", out_file.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+
+            assert!(run_clipboard_command(
+                script.to_str().unwrap(),
+                &[],
+                "Refs #42"
+            ));
+            assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "Refs #42");
+        }
     }
 
     #[test]

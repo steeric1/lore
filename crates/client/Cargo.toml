@@ -2,6 +2,8 @@
 name = "lore-client"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "lore_client"
@@ -30,4 +32,6 @@ unicode-width.workspace = true
 tempfile.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
 termlens.workspace = true

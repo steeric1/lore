@@ -1,0 +1,356 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-linux:
+    name: Verify (Linux)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: verify-linux
+
+      - name: Verify workspace versions and tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          metadata="$(cargo metadata --no-deps --format-version 1)"
+          versions="$(
+            printf '%s' "$metadata" | jq -r '
+              [.packages[] | select(.name == "lore-client" or .name == "lore-server" or .name == "lore-hook" or .name == "lore-web") | {name, version}]
+              | sort_by(.name)
+              | if length != 4 then error("expected all 4 release crates, found \(length)") else . end
+              | .[]
+              | "\(.name)=\(.version)"
+            '
+          )"
+          echo "Release crate versions:"
+          echo "$versions"
+
+          unique_versions="$(printf '%s\n' "$versions" | cut -d= -f2 | sort -u)"
+          count="$(printf '%s\n' "$unique_versions" | wc -l)"
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Release crate versions are out of sync:"
+            echo "$versions"
+            exit 1
+          fi
+
+          cargo_version="$unique_versions"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$GITHUB_REF_NAME" != "v${cargo_version}" ] || [ "$tag_version" != "$cargo_version" ]; then
+              echo "::error::Tag '${GITHUB_REF_NAME}' does not match Cargo.toml version 'v${cargo_version}'"
+              exit 1
+            fi
+          fi
+
+          is_prerelease="false"
+          if [[ "$cargo_version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          {
+            echo "version=${cargo_version}"
+            echo "tag=v${cargo_version}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy -q --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo nextest run --profile agent --cargo-quiet --workspace
+
+  verify-windows:
+    name: Verify (Windows client)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: verify-windows
+
+      - name: Run Clippy on lore-client
+        run: cargo clippy -q -p lore-client --all-targets -- -D warnings
+
+      - name: Run lore-client unit tests
+        run: cargo nextest run --profile agent --cargo-quiet -p lore-client --lib --bins
+
+  build-linux:
+    name: Build (${{ matrix.target }})
+    needs: [verify-linux, verify-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.verify-linux.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.target }}
+
+      - name: Build static musl binaries
+        run: |
+          cargo build --release --locked --target "$TARGET" \
+            -p lore-client --bin lore \
+            -p lore-server --bin lored \
+            -p lore-hook --bin lore-hook \
+            -p lore-web --bin lore-web
+
+      - name: Smoke-test and package archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          for bin in lore lored lore-hook lore-web; do
+            bin_path="target/${TARGET}/release/${bin}"
+            file_info="$(file "$bin_path")"
+            echo "$file_info"
+
+            if ! printf '%s' "$file_info" | grep -Eq 'statically linked|static-pie linked'; then
+              echo "::error::${bin_path} is not statically linked"
+              exit 1
+            fi
+            if printf '%s' "$file_info" | grep -Eq 'dynamically linked|interpreter'; then
+              echo "::error::${bin_path} has a dynamic linker dependency"
+              exit 1
+            fi
+            if readelf -d "$bin_path" 2>/dev/null | grep -E '\(NEEDED\)'; then
+              echo "::error::${bin_path} lists dynamic NEEDED libraries"
+              exit 1
+            fi
+
+            got_version="$("$bin_path" --version)"
+            expected_version="${bin} ${VERSION}"
+            echo "version check: ${got_version}"
+            if [ "$got_version" != "$expected_version" ]; then
+              echo "::error::Expected '${expected_version}', got '${got_version}'"
+              exit 1
+            fi
+
+            stage="$(mktemp -d)"
+            cp "$bin_path" "${stage}/${bin}"
+            cp LICENSE "${stage}/LICENSE"
+            chmod 0755 "${stage}/${bin}"
+            tar -C "$stage" -czf "dist/${bin}-v${VERSION}-${TARGET}.tar.gz" "$bin" LICENSE
+            rm -rf "$stage"
+          done
+
+          ls -lh dist/
+
+      - name: Upload Linux archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build (x86_64-pc-windows-msvc)
+    needs: [verify-linux, verify-windows]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.verify-linux.outputs.version }}
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: build-x86_64-pc-windows-msvc
+
+      - name: Build Windows lore client
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p lore-client --bin lore
+
+      - name: Smoke-test and package archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binPath = "target\$env:TARGET\release\lore.exe"
+          $gotVersion = (& $binPath --version).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "lore.exe --version exited with code $LASTEXITCODE"
+          }
+          $expectedVersion = "lore $env:VERSION"
+          Write-Host "version check: $gotVersion"
+          if ($gotVersion -ne $expectedVersion) {
+            throw "Expected '$expectedVersion', got '$gotVersion'"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          try {
+            Copy-Item $binPath (Join-Path $stage "lore.exe")
+            Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+            $archive = "dist\lore-v$env:VERSION-$env:TARGET.zip"
+            Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive -Force
+          } finally {
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          }
+
+          Get-ChildItem dist\
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-x86_64-pc-windows-msvc
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & Publish Release
+    needs: [verify-linux, build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify-linux.outputs.version }}
+      TAG: ${{ needs.verify-linux.outputs.tag }}
+      IS_PRERELEASE: ${{ needs.verify-linux.outputs.is_prerelease }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify expected archives and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          expected=(
+            "lore-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "lored-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "lore-hook-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "lore-web-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "lore-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "lored-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "lore-hook-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "lore-web-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "lore-v${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+
+          for file in "${expected[@]}"; do
+            if [ ! -f "dist/${file}" ]; then
+              echo "::error::Missing expected archive: dist/${file}"
+              exit 1
+            fi
+          done
+
+          (
+            cd dist
+            LC_ALL=C sha256sum -- "${expected[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          echo "Generated SHA256SUMS.txt:"
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(
+            release create "$TAG"
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            --verify-tag
+            --title "$TAG"
+            --generate-notes
+          )
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

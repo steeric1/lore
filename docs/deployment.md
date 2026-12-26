@@ -17,17 +17,38 @@ The built-in `lored key`, `lored hook`, and `lored doctor` helpers are designed 
 
 ---
 
-## Step 1 — Build & Install `lored`
+## Step 1 — Install `lored`
 
-`lored` statically bundles SQLite (with FTS5) via `rusqlite`. Build on the server (or a matching Linux host) and install atomically:
+`lored` statically bundles SQLite (with FTS5) via `rusqlite`. Requires `git` on `PATH` (for `ingest-hook` and `--repos-dir` fallback) and OpenSSH on the VPS.
+
+### Option A: Download prebuilt static Linux binary (recommended)
+
+Static `musl` binaries for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/steeric1/lore/releases) and run on older Linux VPSes without `glibc` mismatches:
+
+```bash
+VERSION="0.1.0"
+ARCH="$(uname -m)" # x86_64 or aarch64
+ARCHIVE="lored-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz"
+BASE_URL="https://github.com/steeric1/lore/releases/download/v${VERSION}"
+
+curl -fsSLO "${BASE_URL}/${ARCHIVE}"
+curl -fsSLO "${BASE_URL}/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+tar -xzf "${ARCHIVE}" lored
+sudo install -m 0755 lored /usr/local/bin/lored
+/usr/local/bin/lored --version
+```
+
+### Option B: Build from source
+
+Build on the server (or a matching Linux host) and install atomically:
 
 ```bash
 cargo build --release -p lore-server
 sudo install -m 0755 target/release/lored /usr/local/bin/lored
 /usr/local/bin/lored --version
 ```
-
-Requires `git` on `PATH` (for `ingest-hook` and `--repos-dir` fallback) and OpenSSH on the VPS.
 
 ---
 

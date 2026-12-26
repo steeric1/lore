@@ -92,7 +92,28 @@ SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
 
 `lore-web` serves a strictly read-only (`GET`/`HEAD`) mobile-first view of the same SQLite WAL database for phones and digest links (zero JavaScript, zero external requests; see [DESIGN.md](../DESIGN.md)).
 
-### Build & Install
+### Install
+
+#### Option A: Download prebuilt static Linux binary (recommended)
+
+Static `musl` binaries for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/steeric1/lore/releases):
+
+```bash
+VERSION="0.1.0"
+ARCH="$(uname -m)" # x86_64 or aarch64
+ARCHIVE="lore-web-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz"
+BASE_URL="https://github.com/steeric1/lore/releases/download/v${VERSION}"
+
+curl -fsSLO "${BASE_URL}/${ARCHIVE}"
+curl -fsSLO "${BASE_URL}/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+tar -xzf "${ARCHIVE}" lore-web
+sudo install -m 0755 lore-web /usr/local/bin/lore-web
+/usr/local/bin/lore-web --version
+```
+
+#### Option B: Build from source
 
 ```bash
 cargo build --release -p lore-web

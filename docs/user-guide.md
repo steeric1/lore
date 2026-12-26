@@ -8,6 +8,51 @@ Back to [README.md](../README.md).
 
 ### Install `lore`
 
+#### Option A: Download prebuilt binary
+
+Prebuilt static Linux (`x86_64` / `aarch64`, `musl`) and Windows (`x86_64`) binaries are published on [GitHub Releases](https://github.com/steeric1/lore/releases).
+
+**Linux (`x86_64` / `aarch64`):**
+
+```bash
+VERSION="0.1.0"
+ARCH="$(uname -m)" # x86_64 or aarch64
+ARCHIVE="lore-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz"
+BASE_URL="https://github.com/steeric1/lore/releases/download/v${VERSION}"
+
+curl -fsSLO "${BASE_URL}/${ARCHIVE}"
+curl -fsSLO "${BASE_URL}/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+tar -xzf "${ARCHIVE}" lore
+install -D -m 0755 lore "$HOME/.local/bin/lore"
+lore --version
+```
+
+**Windows (`x86_64`, PowerShell):**
+
+```powershell
+$Version = "0.1.0"
+$Archive = "lore-v$Version-x86_64-pc-windows-msvc.zip"
+$BaseUrl = "https://github.com/steeric1/lore/releases/download/v$Version"
+
+Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $Archive
+Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+
+$Expected = (Select-String -Path SHA256SUMS.txt -Pattern ([regex]::Escape($Archive))).Line.Split(" ")[0]
+$Actual = (Get-FileHash -Algorithm SHA256 $Archive).Hash.ToLower()
+if ($Actual -ne $Expected.ToLower()) { throw "SHA-256 mismatch for $Archive" }
+
+$InstallDir = "$env:LOCALAPPDATA\lore\bin"
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+Expand-Archive -Path $Archive -DestinationPath $InstallDir -Force
+& "$InstallDir\lore.exe" --version
+```
+
+Add `$env:LOCALAPPDATA\lore\bin` to your user `PATH`. On Windows, `lore` uses the built-in OpenSSH client (`ssh.exe` — enable the **OpenSSH Client** optional feature if missing) and falls back to `notepad` when `$env:VISUAL` and `$env:EDITOR` are unset (set `$env:EDITOR` to e.g. `nvim` or `code --wait` if you use `o` to jump to a specific line number).
+
+#### Option B: Build from source
+
 From the repository root:
 
 ```bash
@@ -21,7 +66,7 @@ cargo build --release -p lore-client
 install -m 0755 target/release/lore ~/.local/bin/lore
 ```
 
-Optional: symlink `lore` as `git-lore` so Git recognizes `git lore`:
+Optional (Unix): symlink `lore` as `git-lore` so Git recognizes `git lore`:
 
 ```bash
 ln -s "$(command -v lore)" ~/.local/bin/git-lore
@@ -52,13 +97,14 @@ Resolved in strict order:
 3. Config file path:
    1. `$LORE_CONFIG`
    2. `$XDG_CONFIG_HOME/lore/config.toml`
-   3. `$HOME/.config/lore/config.toml`
+   3. On Unix: `$HOME/.config/lore/config.toml`.
+      On Windows: the first existing file among `%APPDATA%\lore\config.toml`, `$HOME/.config/lore/config.toml`, and `%USERPROFILE%\.config\lore\config.toml` (defaulting to `%APPDATA%\lore\config.toml` when none exist yet).
 
 Optional SSH modifier:
 
 - `LORE_SSH_CONFIG` — when using SSH transport, passes `-F <path>` to `ssh` before `<host>` (useful for isolated/per-project SSH configs or the local VPS simulator). Must point to an existing, readable file; empty, whitespace-only, missing, directory, or unreadable paths fail fast before spawning `ssh`. Unset `LORE_SSH_CONFIG` to use OpenSSH's default config.
 
-Editor selection (`n`, `r`, `e`, `o`, and `lore new -e`) resolves in order: `$VISUAL` → `$EDITOR` → `vi` (also supports quoted arguments, e.g. `EDITOR="code --wait"`).
+Editor selection (`n`, `r`, `e`, `o`, and `lore new -e`) resolves in order: `$VISUAL` → `$EDITOR` → `vi` (Unix) / `notepad` (Windows) (also supports quoted arguments, e.g. `EDITOR="code --wait"`).
 
 ### Local Git Context Detection
 

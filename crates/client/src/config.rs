@@ -5,7 +5,9 @@
 //!    ignores `LORE_SSH_CONFIG`).
 //! 2. `LORE_HOST` (overrides `host` in `config.toml`).
 //! 3. Config file at `$LORE_CONFIG`, `$XDG_CONFIG_HOME/lore/config.toml`, or
-//!    `$HOME/.config/lore/config.toml`.
+//!    `$HOME/.config/lore/config.toml` (on Windows, falls back to
+//!    `%APPDATA%\lore\config.toml`, `$HOME/.config/lore/config.toml`, and
+//!    `%USERPROFILE%\.config\lore\config.toml`).
 //!
 //! For SSH targets, optional `LORE_SSH_CONFIG` passes `-F <path>` to `ssh` after validating that
 //! the path points to an existing, readable file.
@@ -14,6 +16,7 @@
 //! SSH targets always invoke `ssh -T -o BatchMode=yes [-F <path>] <host> <remote_cmd>` so no PTY is
 //! allocated and authentication prompts fail fast instead of hanging the client.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -209,29 +212,92 @@ pub fn split_command_words(input: &str) -> Result<Vec<String>, ConfigError> {
     Ok(words)
 }
 
-/// Returns the default config file path using `$LORE_CONFIG`, `$XDG_CONFIG_HOME`, or `$HOME`.
-pub fn default_config_path() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LORE_CONFIG")
-        && !explicit.is_empty()
-    {
+/// Resolves the default config file path from explicit environment values.
+///
+/// Precedence:
+/// 1. `LORE_CONFIG`
+/// 2. `XDG_CONFIG_HOME/lore/config.toml`
+/// 3. On Unix: `HOME/.config/lore/config.toml`.
+///    On Windows: the first existing file among `APPDATA\lore\config.toml`,
+///    `HOME/.config/lore/config.toml`, and `USERPROFILE\.config\lore\config.toml`,
+///    falling back to the first non-empty candidate if none exist yet.
+fn resolve_default_config_path_with_exists<F>(
+    lore_config: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    is_windows: bool,
+    exists: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    if let Some(explicit) = lore_config.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(explicit));
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("lore").join("config.toml"));
     }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Some(
-            PathBuf::from(home)
+
+    if !is_windows {
+        return home.filter(|v| !v.is_empty()).map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("lore")
+                .join("config.toml")
+        });
+    }
+
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(ad) = appdata.filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(ad).join("lore").join("config.toml"));
+    }
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(h)
                 .join(".config")
                 .join("lore")
                 .join("config.toml"),
         );
     }
-    None
+    if let Some(up) = userprofile.filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(up)
+                .join(".config")
+                .join("lore")
+                .join("config.toml"),
+        );
+    }
+
+    candidates
+        .iter()
+        .find(|path| exists(path))
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+/// Returns the default config file path using `$LORE_CONFIG`, `$XDG_CONFIG_HOME`, `$HOME`,
+/// and (on Windows) `%APPDATA%` / `%USERPROFILE%`.
+pub fn default_config_path() -> Option<PathBuf> {
+    let lore_config = std::env::var_os("LORE_CONFIG");
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let (appdata, userprofile) = (std::env::var_os("APPDATA"), std::env::var_os("USERPROFILE"));
+    #[cfg(not(windows))]
+    let (appdata, userprofile): (Option<std::ffi::OsString>, Option<std::ffi::OsString>) =
+        (None, None);
+
+    resolve_default_config_path_with_exists(
+        lore_config.as_deref(),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+        appdata.as_deref(),
+        userprofile.as_deref(),
+        cfg!(windows),
+        |p| p.is_file(),
+    )
 }
 
 fn validate_ssh_host(raw: &str) -> Result<String, ConfigError> {
@@ -686,11 +752,16 @@ mod tests {
         .unwrap();
         assert_eq!(from_env.source, TransportSource::HostEnv);
         assert_eq!(from_env.source.describe(), "LORE_HOST");
+        let expected_cmd = from_env.target.display_command();
+        assert!(expected_cmd.contains("-F"), "cmd={expected_cmd:?}");
+        assert!(
+            expected_cmd.contains(&ssh_cfg.display().to_string()),
+            "cmd={expected_cmd:?}"
+        );
         assert_eq!(
             from_env.describe_config_log(),
             format!(
-                "config: LORE_HOST + LORE_SSH_CONFIG ('{}') -> ssh -T -o BatchMode=yes -F {} alice@env lored",
-                ssh_cfg.display(),
+                "config: LORE_HOST + LORE_SSH_CONFIG ('{}') -> {expected_cmd}",
                 ssh_cfg.display()
             )
         );
@@ -708,6 +779,173 @@ mod tests {
         assert_eq!(
             from_local.describe_config_log(),
             "config: LORE_LOCAL_CMD -> lored --user dev"
+        );
+    }
+
+    #[test]
+    fn default_config_path_precedence_unix_and_windows() {
+        let explicit = OsStr::new("/custom/lore.toml");
+        let xdg = OsStr::new("/xdg");
+        let home = OsStr::new("/home/dev");
+        let appdata = OsStr::new("C:\\Users\\dev\\AppData\\Roaming");
+        let userprofile = OsStr::new("C:\\Users\\dev");
+
+        // Unix precedence: LORE_CONFIG > XDG_CONFIG_HOME > HOME (ignores APPDATA/USERPROFILE).
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                Some(explicit),
+                Some(xdg),
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                false,
+                |_| false,
+            ),
+            Some(PathBuf::from(explicit))
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                Some(OsStr::new("")),
+                Some(xdg),
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                false,
+                |_| false,
+            ),
+            Some(PathBuf::from(xdg).join("lore").join("config.toml"))
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                None,
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                false,
+                |_| false,
+            ),
+            Some(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("lore")
+                    .join("config.toml")
+            )
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                None,
+                None,
+                Some(appdata),
+                Some(userprofile),
+                false,
+                |_| true,
+            ),
+            None
+        );
+
+        // Windows precedence: LORE_CONFIG > XDG_CONFIG_HOME > first existing among APPDATA, HOME, USERPROFILE.
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                Some(explicit),
+                Some(xdg),
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                true,
+                |_| true,
+            ),
+            Some(PathBuf::from(explicit))
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                Some(xdg),
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                true,
+                |_| true,
+            ),
+            Some(PathBuf::from(xdg).join("lore").join("config.toml"))
+        );
+
+        let home_cfg = PathBuf::from(home)
+            .join(".config")
+            .join("lore")
+            .join("config.toml");
+        let up_cfg = PathBuf::from(userprofile)
+            .join(".config")
+            .join("lore")
+            .join("config.toml");
+        let appdata_cfg = PathBuf::from(appdata).join("lore").join("config.toml");
+
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                None,
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                true,
+                |p| p == home_cfg,
+            ),
+            Some(home_cfg.clone())
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                None,
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                true,
+                |p| p == up_cfg,
+            ),
+            Some(up_cfg.clone())
+        );
+
+        // When none exist yet: APPDATA > HOME > USERPROFILE.
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                None,
+                Some(home),
+                Some(appdata),
+                Some(userprofile),
+                true,
+                |_| false,
+            ),
+            Some(appdata_cfg)
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                None,
+                Some(home),
+                None,
+                Some(userprofile),
+                true,
+                |_| false,
+            ),
+            Some(home_cfg)
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(
+                None,
+                None,
+                None,
+                Some(OsStr::new("")),
+                Some(userprofile),
+                true,
+                |_| false,
+            ),
+            Some(up_cfg)
+        );
+        assert_eq!(
+            resolve_default_config_path_with_exists(None, None, None, None, None, true, |_| false),
+            None
         );
     }
 }

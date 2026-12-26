@@ -20,6 +20,8 @@ default-members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/steeric1/lore"
 
 [workspace.dependencies]
 lore-protocol = { path = "crates/protocol" }
@@ -42,3 +44,8 @@ regex = "1"
 assert_cmd = "2.2"
 predicates = "3.1"
 termlens = "0.11"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

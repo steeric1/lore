@@ -3,7 +3,6 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use lore_client::error::TransportError;
 use lore_client::transport::{CreateItemParams, SshClient};
 use lore_protocol::{ItemKind, ItemStatus, ListItemsFilter};
 use tempfile::TempDir;
@@ -93,27 +92,32 @@ fn ssh_client_handshake_crud_digest_and_errors() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("lore.db");
 
-    // Version mismatch error during handshake.
-    let mut mismatch_cmd = Command::new("sh");
-    mismatch_cmd.args([
-        "-c",
-        r#"read line; printf '{"req_id":1,"type":"error","code":"version_mismatch","message":"expected v99"}\n'"#,
-    ]);
-    match SshClient::connect_with_command(mismatch_cmd) {
-        Err(TransportError::VersionMismatch(msg)) => assert!(msg.contains("expected v99")),
-        Ok(_) => panic!("expected VersionMismatch error"),
-        Err(other) => panic!("expected VersionMismatch, got {other:?}"),
-    }
+    #[cfg(unix)]
+    {
+        use lore_client::error::TransportError;
 
-    // Immediate EOF captures stderr diagnostics.
-    let mut eof_cmd = Command::new("sh");
-    eof_cmd.args(["-c", "echo 'boom from remote' >&2; exit 255"]);
-    match SshClient::connect_with_command(eof_cmd) {
-        Err(TransportError::Disconnected { stderr }) => {
-            assert!(stderr.contains("boom from remote"), "stderr={stderr:?}");
+        // Version mismatch error during handshake.
+        let mut mismatch_cmd = Command::new("sh");
+        mismatch_cmd.args([
+            "-c",
+            r#"read line; printf '{"req_id":1,"type":"error","code":"version_mismatch","message":"expected v99"}\n'"#,
+        ]);
+        match SshClient::connect_with_command(mismatch_cmd) {
+            Err(TransportError::VersionMismatch(msg)) => assert!(msg.contains("expected v99")),
+            Ok(_) => panic!("expected VersionMismatch error"),
+            Err(other) => panic!("expected VersionMismatch, got {other:?}"),
         }
-        Ok(_) => panic!("expected Disconnected error"),
-        Err(other) => panic!("expected Disconnected, got {other:?}"),
+
+        // Immediate EOF captures stderr diagnostics.
+        let mut eof_cmd = Command::new("sh");
+        eof_cmd.args(["-c", "echo 'boom from remote' >&2; exit 255"]);
+        match SshClient::connect_with_command(eof_cmd) {
+            Err(TransportError::Disconnected { stderr }) => {
+                assert!(stderr.contains("boom from remote"), "stderr={stderr:?}");
+            }
+            Ok(_) => panic!("expected Disconnected error"),
+            Err(other) => panic!("expected Disconnected, got {other:?}"),
+        }
     }
 
     // Full CRUD + digest round-trip against local lored.
@@ -405,6 +409,7 @@ fn cli_new_ls_show_digest_and_bare_repo_fallback() {
     assert!(!ds.contains("*core*"));
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_new_editor_cleans_on_success_and_preserves_on_failure() {
     let dir = TempDir::new().expect("tempdir");
@@ -514,17 +519,18 @@ fn ssh_client_verbose_sink_captures_handshake_crud_latency_stderr_and_eof() {
     let db_path = dir.path().join("lore.db");
 
     // 1. Live child stderr + EOF disconnect capture.
-    let logs = Arc::new(Mutex::new(Vec::new()));
-    let logs_clone = Arc::clone(&logs);
-    let sink: VerboseSink = Arc::new(move |entry| {
-        logs_clone.lock().unwrap().push(entry);
-    });
-
-    let mut eof_cmd = Command::new("sh");
-    eof_cmd.args(["-c", "echo 'ssh auth notice' >&2; exit 255"]);
-    assert!(SshClient::connect_with_command_and_sink(eof_cmd, Some(sink)).is_err());
-
+    #[cfg(unix)]
     {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let logs_clone = Arc::clone(&logs);
+        let sink: VerboseSink = Arc::new(move |entry| {
+            logs_clone.lock().unwrap().push(entry);
+        });
+
+        let mut eof_cmd = Command::new("sh");
+        eof_cmd.args(["-c", "echo 'ssh auth notice' >&2; exit 255"]);
+        assert!(SshClient::connect_with_command_and_sink(eof_cmd, Some(sink)).is_err());
+
         let recorded = logs.lock().unwrap();
         assert!(
             recorded

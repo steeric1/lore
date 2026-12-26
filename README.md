@@ -15,6 +15,15 @@ Why it fits bare Git repos:
 
 ## 60-Second Quickstart
 
+### Prebuilt Release Binaries
+
+Static Linux (`x86_64` and `aarch64`, `musl`) binaries for `lore`, `lored`, `lore-hook`, and `lore-web`, plus Windows (`x86_64`) `lore.exe`, are published on [GitHub Releases](https://github.com/steeric1/lore/releases) with a `SHA256SUMS.txt` file:
+
+- `lore` client (Linux & Windows): [docs/user-guide.md](docs/user-guide.md#install-lore)
+- `lored` server (single-VPS & `lore-vps`): [docs/deployment.md](docs/deployment.md#step-1--install-lored)
+- `lore-hook` forwarder (split-VPS `git-vps`): [docs/split-vps.md](docs/split-vps.md#installing-lore-hook)
+- `lore-web` read-only web UI: [docs/operations.md](docs/operations.md#install)
+
 ### Try It Locally (No VPS Required)
 
 Requires Rust 1.85+ (Edition 2024) and `git`.
