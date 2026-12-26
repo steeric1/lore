@@ -94,11 +94,26 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
+    use clap::{CommandFactory, FromArgMatches};
+
     use super::*;
+
+    fn parse_without_env<I, T>(args: I) -> Result<Cli, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Cli::command()
+            .mut_args(|arg| arg.env(None::<&str>))
+            .try_get_matches_from(args)?;
+        Cli::from_arg_matches(&matches)
+    }
 
     #[test]
     fn parses_each_mode_with_defaults() {
-        let (mode, opts) = Cli::try_parse_from(["vps-sim", "--up"])
+        let (mode, opts) = parse_without_env(["vps-sim", "--up"])
             .unwrap()
             .into_mode_and_options();
         assert_eq!(mode, SimMode::Up);
@@ -113,12 +128,12 @@ mod tests {
             }
         );
 
-        let (mode, _) = Cli::try_parse_from(["vps-sim", "--test"])
+        let (mode, _) = parse_without_env(["vps-sim", "--test"])
             .unwrap()
             .into_mode_and_options();
         assert_eq!(mode, SimMode::Test);
 
-        let (mode, _) = Cli::try_parse_from(["vps-sim", "--down"])
+        let (mode, _) = parse_without_env(["vps-sim", "--down"])
             .unwrap()
             .into_mode_and_options();
         assert_eq!(mode, SimMode::Down);
@@ -126,7 +141,7 @@ mod tests {
 
     #[test]
     fn parses_all_options() {
-        let (mode, opts) = Cli::try_parse_from([
+        let (mode, opts) = parse_without_env([
             "vps-sim",
             "--test",
             "--reset",
@@ -153,26 +168,36 @@ mod tests {
 
     #[test]
     fn rejects_missing_and_conflicting_modes() {
-        assert!(Cli::try_parse_from(["vps-sim"]).is_err());
-        assert!(Cli::try_parse_from(["vps-sim", "--up", "--test"]).is_err());
-        assert!(Cli::try_parse_from(["vps-sim", "--up", "--down"]).is_err());
-        assert!(Cli::try_parse_from(["vps-sim", "--test", "--down"]).is_err());
+        assert!(parse_without_env(["vps-sim"]).is_err());
+        assert!(parse_without_env(["vps-sim", "--up", "--test"]).is_err());
+        assert!(parse_without_env(["vps-sim", "--up", "--down"]).is_err());
+        assert!(parse_without_env(["vps-sim", "--test", "--down"]).is_err());
     }
 
     #[test]
     fn validates_port_bounds() {
-        assert!(Cli::try_parse_from(["vps-sim", "--up", "--port", "0"]).is_err());
-        assert!(Cli::try_parse_from(["vps-sim", "--up", "--port", "65536"]).is_err());
-        assert!(Cli::try_parse_from(["vps-sim", "--up", "--port", "abc"]).is_err());
+        assert!(parse_without_env(["vps-sim", "--up", "--port", "0"]).is_err());
+        assert!(parse_without_env(["vps-sim", "--up", "--port", "65536"]).is_err());
+        assert!(parse_without_env(["vps-sim", "--up", "--port", "abc"]).is_err());
 
-        let (_, min_opts) = Cli::try_parse_from(["vps-sim", "--up", "--port", "1"])
+        let (_, min_opts) = parse_without_env(["vps-sim", "--up", "--port", "1"])
             .unwrap()
             .into_mode_and_options();
         assert_eq!(min_opts.port, 1);
 
-        let (_, max_opts) = Cli::try_parse_from(["vps-sim", "--up", "--port", "65535"])
+        let (_, max_opts) = parse_without_env(["vps-sim", "--up", "--port", "65535"])
             .unwrap()
             .into_mode_and_options();
         assert_eq!(max_opts.port, 65535);
+    }
+
+    #[test]
+    fn binds_expected_env_vars() {
+        let cmd = Cli::command();
+        let port_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == "port")
+            .expect("missing CLI arg 'port'");
+        assert_eq!(port_arg.get_env(), Some(OsStr::new("LORE_SIM_SSH_PORT")));
     }
 }

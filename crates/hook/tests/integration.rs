@@ -354,4 +354,36 @@ fn graceful_exit_zero_on_remote_failure_timeout_forbidden_and_missing_config() {
     assert!(uncfg_out.stdout.is_empty());
     let u_err = String::from_utf8_lossy(&uncfg_out.stderr).to_ascii_lowercase();
     assert!(u_err.contains("missing ssh target host"), "stderr={u_err}");
+
+    // 5. Honors LORE_HOOK_HOST and LORE_SSH_CONFIG from environment, validates path, and exits 0.
+    let missing_ssh_cfg = env.root_dir.join("missing_ssh_config");
+    let mut env_cmd = Command::new(env!("CARGO_BIN_EXE_lore-hook"));
+    env_cmd.current_dir(&env.bare_repo).env_clear();
+    for (k, v) in env.base_env() {
+        env_cmd.env(k, v);
+    }
+    env_cmd
+        .env("LORE_HOOK_HOST", "lore@lore-vps.example")
+        .env("LORE_SSH_CONFIG", &missing_ssh_cfg)
+        .args([
+            "--repo",
+            "billing",
+            "--git-dir",
+            env.bare_repo.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut env_child = env_cmd.spawn().expect("spawn lore-hook with env vars");
+    env_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(update_stdin.as_bytes())
+        .unwrap();
+    let env_out = env_child.wait_with_output().unwrap();
+    assert!(env_out.status.success());
+    assert!(env_out.stdout.is_empty());
+    let e_err = String::from_utf8_lossy(&env_out.stderr).to_ascii_lowercase();
+    assert!(e_err.contains("invalid ssh config file"), "stderr={e_err}");
 }
