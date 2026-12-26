@@ -19,7 +19,7 @@ use rusqlite::{
 use crate::error::ServerError;
 use crate::git_ref::ResolvedCodeRef;
 
-const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 fn is_sqlite_busy(err: &ServerError) -> bool {
