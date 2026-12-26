@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-26
+
+### Added
+
+- Configurable cross-platform `SshClient` connect and per-RPC timeout (`timeout_secs` in `config.toml` or `LORE_TIMEOUT_SECS`, range `1..=3600`, default `12s`; plus `LORE_LOCAL_TIMEOUT_MS`, `LORE_LOCAL_BACKOFF_MS`, and `LORE_LOCAL_SLOW_GRACE_MS` overrides scoped strictly to `LORE_LOCAL_CMD` testing). One-shot CLI commands fail fast on timeout while preserving `$EDITOR` drafts on disk.
+- Automatic TUI reconnect with exponential backoff (`2s → 4s → 8s → 16s → 30s`, up to 5 attempts before settling into manual-only mode; only `hello_ok` resets the budget), double-`R` confirmation to skip remaining cooldown without resetting backoff position, yellow `◌ waiting…` indicator after a `1.5s` grace period on slow reads, sticky-red disconnect indicator, and prompt child process cancellation (`<= 50ms`) on TUI shutdown.
+
+### Changed
+
+- Unified TUI operational refresh, timeout, and retry status into the bottom status bar (removing the separate inline `"refreshing…"` label in Thread View) and guaranteed timed-out write RPCs are never replayed automatically (`$EDITOR` drafts stay on disk and inline mutations warn the user to verify after reconnecting).
+
+### Documentation
+
+- Documented `timeout_secs` / `LORE_TIMEOUT_SECS`, TUI backoff and write-safety behavior, recommended OpenSSH keepalive/`ControlMaster` client settings, and `sshd_config` / `ufw limit` timeout troubleshooting across `docs/user-guide.md`, `docs/troubleshooting.md`, `docs/architecture.md`, and `docs/testing.md`.
+
 ## [0.2.1] - 2026-12-26
 
 ### Added
@@ -44,7 +59,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Initial release of `lore-web` (optional strictly read-only, mobile-first HTTP companion).
 - Automated release workflow publishing static Linux (`x86_64`, `aarch64`) and Windows (`x86_64` client) binaries with `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/steeric1/lore/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/steeric1/lore/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/steeric1/lore/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/steeric1/lore/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/steeric1/lore/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/steeric1/lore/releases/tag/v0.1.0

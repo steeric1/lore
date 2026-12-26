@@ -1297,7 +1297,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lore-client"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "lore-hook"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "clap",
  "lore-protocol",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "lore-protocol"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "lore-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "lore-web"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -2240,7 +2240,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seed-sandbox"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3059,7 +3059,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vps-sim"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",

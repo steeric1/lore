@@ -30,7 +30,7 @@ The built-in `lored key`, `lored hook`, and `lored doctor` helpers are designed 
 Static `musl` binaries for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/steeric1/lore/releases) and run on older Linux VPSes without `glibc` mismatches:
 
 ```bash
-VERSION="0.2.1"
+VERSION="0.2.2"
 ARCH="$(uname -m)" # x86_64 or aarch64
 ARCHIVE="lored-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz"
 BASE_URL="https://github.com/steeric1/lore/releases/download/v${VERSION}"

@@ -26,7 +26,7 @@ Prebuilt static Linux (`x86_64` / `aarch64`, `musl`) and Windows (`x86_64`) bina
 **Linux (`x86_64` / `aarch64`):**
 
 ```bash
-VERSION="0.2.1"
+VERSION="0.2.2"
 ARCH="$(uname -m)" # x86_64 or aarch64
 ARCHIVE="lore-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz"
 BASE_URL="https://github.com/steeric1/lore/releases/download/v${VERSION}"
@@ -43,7 +43,7 @@ lore --version
 **Windows (`x86_64`, PowerShell):**
 
 ```powershell
-$Version = "0.2.1"
+$Version = "0.2.2"
 $Archive = "lore-v$Version-x86_64-pc-windows-msvc.zip"
 $BaseUrl = "https://github.com/steeric1/lore/releases/download/v$Version"
 

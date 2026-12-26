@@ -52,7 +52,7 @@ First set up `lore-vps` by following **Steps 1–3 and 5** of [Server Deployment
 Static `musl` binaries for `x86_64` and `aarch64` are published on [GitHub Releases](https://github.com/steeric1/lore/releases) and avoid `glibc` mismatches on older or shared no-`sudo` `git-vps` hosts:
 
 ```bash
-VERSION="0.2.1"
+VERSION="0.2.2"
 ARCH="$(uname -m)" # x86_64 or aarch64
 ARCHIVE="lore-hook-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz"
 BASE_URL="https://github.com/steeric1/lore/releases/download/v${VERSION}"
