@@ -6,7 +6,7 @@ Back to [README.md](../README.md).
 
 ## Prerequisites
 
-- **Rust toolchain:** Edition `2024` (requires Rust `1.85+`; verified on `1.101.0`).
+- **Rust toolchain:** Edition `2024` (requires Rust `1.89+`; verified on `1.101.0`).
 - **Components:** `clippy` and `rustfmt`:
   ```bash
   rustup component add clippy rustfmt
@@ -39,7 +39,7 @@ Back to [README.md](../README.md).
 | `tools/vps-sim` | `vps-sim` | `vps-sim` | Internal Docker OpenSSH simulator (`single-vps` and split-host `dual-vps` topologies) & E2E runner using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies. |
 | `tools/seed-sandbox` | `seed-sandbox` | `seed-sandbox` | Internal visual stress-test sandbox seeder using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies (optional `curl` in online mode). |
 
-Dev-only dependencies stay strictly under `[dev-dependencies]` so release binaries stay clean (`assert_cmd`, `predicates`, `termlens` on `lore-client`; `tempfile`, `rusqlite`, `tower`, `http-body-util` on `lore-web`). `tokio` is used exclusively by `lore-web`—never by `lore` or `lored`.
+Dev-only dependencies stay strictly under `[dev-dependencies]` so release binaries stay clean (`assert_cmd`, `predicates`, `tempfile`, and Unix-only `termlens` on `lore-client`; `tempfile`, `rusqlite`, `tower`, `http-body-util` on `lore-web`; plus `tempfile` across server, hook, and sandbox tests). `tokio` is used exclusively by `lore-web`—never by `lore` or `lored`.
 
 ---
 
@@ -62,7 +62,7 @@ Also never run `ssh` against any real remote host in tests—use `LORE_LOCAL_CMD
 
 ## Local Iteration Without a VPS
 
-Build both binaries and point `LORE_LOCAL_CMD` at a scratch SQLite database:
+Build the workspace binaries and point `LORE_LOCAL_CMD` at a scratch SQLite database:
 
 ```bash
 cargo build --workspace
@@ -149,15 +149,16 @@ Releases are built and published automatically by [.github/workflows/release.yml
    cargo run -q -p lore-hook -- --version
    cargo run -q -p lore-web -- --version
    ```
-3. **Run the full local verification suite:**
+3. **Update release docs:** Bump `VERSION="X.Y.Z"` in the 4 prebuilt download guides ([user-guide.md](./user-guide.md#install-lore), [deployment.md](./deployment.md#step-1--install-lored), [split-vps.md](./split-vps.md#installing-lore-hook), [operations.md](./operations.md#install)) and add a release entry to [CHANGELOG.md](../CHANGELOG.md).
+4. **Run the full local verification suite:**
    ```bash
    cargo nextest run --profile agent --cargo-quiet --workspace
    cargo clippy -q --workspace --all-targets -- -D warnings
    cargo fmt --check
    cargo run -p vps-sim -- --test
    ```
-4. **Optional dry-run:** Trigger the `Release` workflow manually via `workflow_dispatch` on `main` to verify all runners, static `musl` smoke tests, and `SHA256SUMS.txt` without creating a GitHub Release.
-5. **Tag and push** (the workflow rejects any tag that does not match `Cargo.toml`):
+5. **Optional dry-run:** Trigger the `Release` workflow manually via `workflow_dispatch` on `main` to verify all runners, static `musl` smoke tests, and `SHA256SUMS.txt` without creating a GitHub Release.
+6. **Tag and push** (the workflow rejects any tag that does not match `Cargo.toml`):
    ```bash
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z

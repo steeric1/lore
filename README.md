@@ -27,7 +27,7 @@ Prebuilt static Linux (`x86_64`, `aarch64`) binaries and Windows (`x86_64`) `lor
 
 ### Try it locally (no VPS needed)
 
-Requires Rust 1.85+ and `git`:
+Requires Rust 1.89+ and `git`:
 
 ```bash
 cargo build --workspace
@@ -48,7 +48,7 @@ cargo run -p seed-sandbox -- --offline
 
 ### Connect to a server
 
-Once `lored` is installed on your VPS (see [docs/deployment.md](docs/deployment.md)), create `~/.config/lore/config.toml`:
+Install `lore` ([Linux & Windows prebuilt binaries](docs/user-guide.md#install-lore)) and set up `lored` on your VPS (see [docs/deployment.md](docs/deployment.md)), then create `~/.config/lore/config.toml`:
 
 ```toml
 host = "lore@vps.example.com"
@@ -64,12 +64,18 @@ lore
 
 ## Documentation
 
+### Using & Deploying
+
 - [User guide](docs/user-guide.md) — Installing `lore` ([Linux & Windows](docs/user-guide.md#install-lore)), CLI/TUI usage, `@ref` syntax, and commit linking
 - [Server deployment](docs/deployment.md) — Installing [`lored`](docs/deployment.md#step-1--install-lored), configuring single-VPS or split-VPS, SSH keys, and bare-repo hooks
 - [Split-VPS deployment](docs/split-vps.md) — Running [`lore-hook`](docs/split-vps.md#installing-lore-hook) on a separate Git host (including no-`sudo` and shared-home setups)
 - [Operations & add-ons](docs/operations.md) — Backups, Slack cron digests, upgrades, and installing [`lore-web`](docs/operations.md#install)
 - [Troubleshooting](docs/troubleshooting.md) — `doctor` diagnostics and fixes for common SSH, SQLite, and hook errors
+
+### Architecture & Contributing
+
 - [Architecture](docs/architecture.md) — Wire protocol, SQLite schema, and design boundaries
 - [Development](docs/development.md) — Workspace layout, local workflow, and cutting releases
 - [Testing](docs/testing.md) — Test suite, [visual sandbox](docs/testing.md#visual-stress-test-sandbox), and Docker VPS simulator
 - [Web design spec](DESIGN.md) — Layout and styling for `lore-web`
+- [Changelog](CHANGELOG.md) — Release history for `v0.1.0` and `v0.2.0`

@@ -71,7 +71,7 @@ Defined in [crates/protocol/src/wire.rs](../crates/protocol/src/wire.rs) and [cr
 - **Flushing:** Both client and server call `.flush()` immediately after writing every line.
 - **Stream separation:** `lored serve` writes only NDJSON responses to `stdout`; all logs and internal errors go to `stderr`.
 - **Correlation:** Every request envelope carries `req_id: u64` (client increments monotonically starting at `1`); the server echoes the same `req_id` on its response (or `0` when malformed JSON has no valid `req_id`).
-- **Mandatory handshake:** The first message on every connection must be `hello`. Sending any other request before handshake returns `invalid_request`. A mismatched `protocol_version` returns `version_mismatch`.
+- **Mandatory handshake:** The first message on every connection must be `hello`. Sending any other request before handshake returns `invalid_request`. A mismatched `protocol_version` returns `version_mismatch`. On success, `hello_ok` also advertises any configured server `allowed_origin_hosts` (from `lored.toml` or `--allowed-origin-hosts`).
 
 Example exchange:
 
@@ -111,7 +111,7 @@ Envelope shape: `{"req_id": <u64>, "type": "<snake_case>", ...}`.
 
 | `type` | Fields |
 | :--- | :--- |
-| `hello_ok` | `server_version: u32`, `user: String` |
+| `hello_ok` | `server_version: u32`, `user: String`, `allowed_origin_hosts?: Vec<String>` *(omitted when empty)* |
 | `repos` | `repos: Vec<String>` |
 | `items` | `items: Vec<ItemSummary>` |
 | `item_detail` | `detail: ThreadDetail` |
@@ -127,7 +127,7 @@ Envelope shape: `{"req_id": <u64>, "type": "<snake_case>", ...}`.
 | `version_mismatch` | Client `protocol_version` != server `PROTOCOL_VERSION` |
 | `invalid_request` | Malformed JSON, missing handshake, bad field/tag/repo/duration |
 | `not_found` | Requested item or comment ID does not exist |
-| `forbidden` | Non-author attempted to edit or delete an item/comment |
+| `forbidden` | Non-author attempted to edit/delete an item or comment, or `lored ingest-push --repo` rejected a disallowed repository |
 | `ref_too_large` | Code reference exceeds `MAX_CODE_REF_LINES` (`60`) |
 | `ref_resolution_failed` | Server fallback could not resolve repo, commit, UTF-8 file, or line range |
 | `internal_error` | Database, I/O, or unexpected internal failure (details logged to `stderr` only) |

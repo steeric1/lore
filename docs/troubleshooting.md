@@ -4,11 +4,26 @@ Common failures, root causes, and concrete fixes grounded in `lore`, `lored`, an
 
 Back to [README.md](../README.md).
 
+**On this page:**
+
+- [First-Line Diagnostics (`doctor` + `-v`)](#first-line-diagnostics-doctor---v)
+- [SSH `BatchMode=yes` / `ssh-agent` Failures](#ssh-batchmodeyes--ssh-agent-failures)
+- [`allowed_origin_hosts` Refusals & Unexpected `All Repos`](#allowed_origin_hosts-refusals--unexpected-all-repos)
+- [Remote Shell Profile or MOTD Breaking NDJSON `stdout`](#remote-shell-profile-or-motd-breaking-ndjson-stdout)
+- [`version_mismatch` Errors](#version_mismatch-errors)
+- [SQLite Lock or Permission Errors](#sqlite-lock-or-permission-errors)
+- [`post-receive` Hook Not Triggering or Not Closing Items](#post-receive-hook-not-triggering-or-not-closing-items)
+- [Split-VPS `lore-hook` & `lored ingest-push` Failures](#split-vps-lore-hook--lored-ingest-push-failures)
+- [Recovering Unsent `$EDITOR` Draft Files](#recovering-unsent-editor-draft-files)
+- [`@ref` Resolution Failures](#ref-resolution-failures)
+- [TUI & Clipboard Quirks](#tui--clipboard-quirks)
+- [`lore-web` Read-Only Web Companion Issues](#lore-web-read-only-web-companion-issues)
+
 ## First-Line Diagnostics (`doctor` + `-v`)
 
 Start here before digging into logs manually:
 
-- **On the VPS / `lore-vps`:** checks DB/WAL writability, `PRAGMA quick_check`, `git`, `--repos-dir` hooks, and `.ssh`/`authorized_keys` permissions & binaries (strictly read-only):
+- **On the VPS / `lore-vps`:** checks DB/WAL writability, `PRAGMA quick_check`, `git`, `--repos-dir` hooks, and `.ssh`/`authorized_keys` permissions & binaries (non-destructive; uses a temporary write-probe file in the DB directory):
   ```bash
   sudo -u lore lored doctor \
     --db /var/lib/lore/lore.db \
@@ -61,6 +76,28 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 - **Empty / whitespace-only:** unset `LORE_SSH_CONFIG` (`unset LORE_SSH_CONFIG`) to use OpenSSH's default config.
 - **File does not exist / is a directory / not readable:** verify the path points to a readable SSH config file (not a directory or broken symlink).
 - When `LORE_LOCAL_CMD` is set, `LORE_SSH_CONFIG` is ignored completely.
+
+---
+
+## `allowed_origin_hosts` Refusals & Unexpected `All Repos`
+
+**Symptoms:** `lore new` fails with:
+
+```text
+local Git repo '<repo>' (<origin>) is not in <server|client> allowed_origin_hosts; pass --repo <name> to target a repository explicitly
+```
+
+Or `lore ls` / the TUI unexpectedly opens in `All Repos` from inside a Git repository.
+
+**Diagnose first:** Run `lore -v ls` to inspect the exact `ignored local repo '...' (...)` line and see whether the `server` or `client` supplied the active policy.
+
+**Common causes & fixes:**
+
+1. **SSH alias in `origin` remote:** Ensure `~/.ssh/config` (or `LORE_SSH_CONFIG`) defines `HostName` for the alias so offline `ssh -G` resolves it to an allowed host.
+2. **Port or wildcard in `allowed_origin_hosts`:** Entries must be exact, bare hostnames or IPs (no `:port`, no `*.example.com`, no subdomain matching).
+3. **No `origin` remote or local/`file://` remote:** Repositories without a network `origin` host do not match an active policy.
+4. **Server policy overriding client `config.toml`:** Check `<db_dir>/lored.toml` and `--allowed-origin-hosts` / `LORE_ALLOWED_ORIGIN_HOSTS` on the server—a non-empty server list overrides client `config.toml`.
+5. **Intentional non-Git bucket (e.g., `ops`):** Pass `--repo ops` on the CLI or set `repo: ops` in `$EDITOR` frontmatter.
 
 ---
 
@@ -118,8 +155,8 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
    Ensure the right user(s) have read/write access:
    - **Single-VPS:** `chown lore:git /var/lib/lore && chmod 2770 /var/lib/lore` (or a `2770 lore:git` data subdirectory if OpenSSH `StrictModes yes` rejects a group-writable home directory).
    - **Split-VPS (`lore-vps`):** only `lore` accesses `/var/lib/lore` (`chown lore:lore /var/lib/lore && chmod 0750 /var/lib/lore`).
-2. Confirm `/var/lib/lore` is on a local filesystem (`df -T /var/lib/lore`).
-3. Verify no process holds an orphaned exclusive lock:
+3. Confirm `/var/lib/lore` is on a local filesystem (`df -T /var/lib/lore`).
+4. Verify no process holds an orphaned exclusive lock:
    ```bash
    lsof /var/lib/lore/lore.db
    ```
@@ -149,13 +186,14 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 | :--- | :--- |
 | `Permission denied (publickey)` or `Host key verification failed` | Verify the configured `--identity` private key is readable only by the pushing user (`0600`), its `.pub` line is in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps`, and `lore-vps`'s host key is appended to the pushing user's `known_hosts` (`ssh-keyscan ... >>`). |
 | `transport timed out after Ns` | Network latency or hung SSH session exceeded `--timeout` (default `15s`) or `--connect-timeout` (default `5s`). Test connectivity from `git-vps` with `ssh -T -o BatchMode=yes -o ConnectTimeout=5 -i <identity-key> lore@lore-vps.example.com` (add `-F /dev/null` or your `--ssh-config` path if set). |
-| `UNPROTECTED PRIVATE KEY FILE` or `invalid SSH identity file` | Private key permissions are wider than `0600` or the key belongs to another user. Run `chmod 0600 <key>`. In multi-user setups, give each Linux user their own `0600` key (e.g., `$HOME/.lore-hook/keys/$(id -un).ed25519`) and register each `.pub` key on `lore-vps`. |
+| `UNPROTECTED PRIVATE KEY FILE` (OpenSSH) | Private key permissions are wider than `0600`. Run `chmod 0600 <key>`. |
+| `invalid SSH identity file` (`lore-hook` pre-check) | `--identity` path is empty, missing, a directory, or unreadable by the pushing user (e.g., another user's `0600` key in a shared-home setup). Give each Linux user their own `0600` key (e.g., `$HOME/.lore-hook/keys/$(id -un).ed25519`) and register each `.pub` key on `lore-vps`. |
 | `Bad owner or permissions on ~/.ssh/config` | Common in multi-user shared-`$HOME` deployments where `$HOME/.ssh/config` is owned by another UID. Pass `--ssh-config /dev/null` in `hooks/post-receive`, remove the shared `~/.ssh/config`, or use per-user `0600` SSH config files keyed by `$(id -un)`. |
 | `fatal: detected dubious ownership in repository` (in `git log` / `git for-each-ref` warnings) | The bare repository is owned by another UID. Add the bare repo via `git config --global --add safe.directory /path/to/repo.git`. Directory wildcards (`/path/*`) require Git `>= 2.46`; on older Git (e.g., Debian 12's 2.39 or Ubuntu 24.04's 2.43), add each exact repo path or use `'*'` if all repos on the host are trusted. |
 | `lore-hook: not found` during `git push` | Non-interactive SSH push sessions often omit `$HOME/.local/bin` from `PATH`. Invoke `lore-hook` with an explicit `$HOME/...` or absolute path in `hooks/post-receive`. |
 | `GLIBC_2.xx not found` when running `lore-hook` on `git-vps` | Binary was dynamically linked against a newer `glibc` than `git-vps` provides. Cross-compile a static `musl` binary (`cargo build --release -p lore-hook --target x86_64-unknown-linux-musl`) or build on a matching Linux environment. |
 | `server rejected push (version_mismatch)` | `lore-hook` on `git-vps` and `lored` on `lore-vps` were compiled with different `HOOK_PROTOCOL_VERSION` values. Upgrade `lore-hook` alongside `lored`. |
-| `server rejected push (forbidden): push for repo '...' is not permitted` | The deploy key's forced `lored ingest-push --repo <NAME>` allow-list does not match the pushed repo name. Update `--repo` in `authorized_keys` or remove it to allow all valid repos. |
+| `server rejected push (forbidden): push for repo '...' is not permitted by this key` | The deploy key's forced `lored ingest-push --repo <NAME>` allow-list does not match the pushed repo name. Update `--repo` in `authorized_keys` or remove it to allow all valid repos. |
 | `missing SSH target host` | Pass `--host user@lore-vps` (or set `LORE_HOOK_HOST` / `LORE_HOOK_LOCAL_CMD`) in `hooks/post-receive`. |
 | No server `--repos-dir` fallback or `lore-web` staleness badges | Expected in V1 split-VPS deployments where bare repos do not live on `lore-vps`. Developers still resolve `@ref`s and view staleness locally inside their Git clones. |
 
@@ -180,7 +218,7 @@ Drafts are stored under `$TMPDIR` (default `/tmp`) as `lore-draft-<pid>-<nanos>-
 
 | Error | Cause & Fix |
 | :--- | :--- |
-| `NoLocalHead` / unborn repo | Repository has zero commits yet. Create an initial commit before using `@ref path:line`, or specify an explicit commit. |
+| `local repository has no HEAD commit` (unborn repo) | Repository has zero commits yet. Create an initial commit before using `@ref path:line`, or specify an explicit commit. |
 | `server --repos-dir is not configured` | You referenced a file outside the matching local repo (or with an unpushed/unknown commit), and `lored` lacks `--repos-dir`. Add `--repos-dir /srv/git` to `authorized_keys` (or `LORE_LOCAL_CMD`). |
 | `code ref has N lines, exceeding maximum of 60` | Narrow the range to 60 lines or fewer; `lore` strictly rejects oversized refs rather than truncating them. |
 | `uncommitted local changes` warning | Non-fatal: `lore` always snapshots from `HEAD` (not dirty working-tree lines). Commit changes first if you want the edited lines captured. |

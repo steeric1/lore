@@ -6,6 +6,20 @@ When bare Git repositories live on a separate **`git-vps`** host from the **`lor
 - Try this exact dual-host topology locally with Docker Compose: `cargo run -p vps-sim -- --up --topology dual` (see [testing.md](./testing.md#docker-vps-simulator--e2e-suite)).
 - Back to [README.md](../README.md).
 
+**On this page:**
+
+- [One-Way SSH Architecture & Least Privilege](#one-way-ssh-architecture--least-privilege)
+- [Choosing a `git-vps` Layout](#choosing-a-git-vps-layout)
+- [Installing `lore-hook`](#installing-lore-hook)
+- [Scenario 1: Single `git` User (with `sudo`)](#scenario-1-single-git-user-with-sudo)
+- [Scenario 2: Single User (No `sudo`)](#scenario-2-single-user-no-sudo)
+- [Scenario 3a: Multi-User, Shared `$HOME` (No `sudo`)](#scenario-3a-multi-user-shared-home-no-sudo)
+- [Scenario 3b: Multi-User, Separate `$HOME`s (No `sudo`)](#scenario-3b-multi-user-separate-homes-no-sudo)
+- [Surgical Rollback](#surgical-rollback)
+- [No-`sudo` Operational Notes](#no-sudo-operational-notes)
+- [`lore-hook` CLI & Environment Reference](#lore-hook-cli--environment-reference)
+- [Intentional V1 Trade-Offs (No `--repos-dir` on `lore-vps`)](#intentional-v1-trade-offs-no---repos-dir-on-lore-vps)
+
 ## One-Way SSH Architecture & Least Privilege
 
 - SSH trust flows strictly **one way**: `git-vps` → `lore-vps`.
@@ -77,14 +91,16 @@ All `lore-hook` setup and rollback commands support `--dry-run`, write atomicall
    ```
 
 2. **Bootstrap keypair & pin `lore-vps` host key (as `git`):**
+   Create `/etc/lore-hook` owned by `git` first (since `git` cannot create directories under `/etc`), then run `init`:
    ```bash
+   sudo install -d -o git -g git -m 0700 /etc/lore-hook
    sudo -u git lore-hook init --layout system --host lore@lore-vps.example.com --dry-run
    sudo -u git lore-hook init --layout system --host lore@lore-vps.example.com
    ```
    *(Pass `--repo <NAME>` to pin this key to one repo, or `--port <PORT>` if `lore-vps` uses a non-default SSH port.)*
 
 3. **Register the printed public key on `lore-vps` (as `lore`):**
-   Paste the exact `lored key add-hook` command printed by `lore-hook init`:
+   Run the `lored key add-hook` command printed by `lore-hook init` as the `lore` user (prefixing `lored` with `sudo -u lore`):
    ```bash
    printf '%s\n' 'ssh-ed25519 AAAA... lore:managed:v1 kind=hook-key layout=system user=git' \
      | sudo -u lore lored key add-hook --db /var/lib/lore/lore.db --label git-vps --pubkey-stdin

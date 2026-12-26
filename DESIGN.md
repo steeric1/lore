@@ -120,7 +120,7 @@ Define all colors via CSS custom properties in `:root`. Default to dark mode (ma
    - Title with `#ID` (`#42 Fix retry backoff`).
    - Metadata line: kind badge (`[ISS]`/`[DISC]`), status badge (`[open]`/`[closed]`), `repo: <name>`, `by <author>`, `branch: <branch> @<short_sha>` (if present), and timestamps following TUI rules:
      - Always display `created <relative>` (with full ISO timestamp in HTML `title` attribute).
-     - Display `· updated <relative>` **only** when `updated_at != created_at`.
+     - Display `· updated <relative>` **only** when `updated_at > created_at` and its relative label differs from `created`.
    - Tag chips row (each tag links to `/?tag=<tag>`).
 3. **Item Body:** Rendered, sanitized Markdown inside a clean surface container with generous padding (`14px–16px`). Style headings, lists, blockquotes (`border-left: 3px solid var(--accent)`), inline code, fenced code blocks, and Markdown tables cleanly.
 4. **`@ref` Code Cards:**

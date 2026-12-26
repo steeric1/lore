@@ -4,6 +4,17 @@ This guide covers installing and configuring `lore`, using the CLI and interacti
 
 Back to [README.md](../README.md).
 
+**On this page:**
+
+- [Installation & Configuration](#installation--configuration)
+- [Everyday Workflow](#everyday-workflow)
+- [CLI Reference](#cli-reference)
+- [Interactive TUI Walkthrough](#interactive-tui-walkthrough)
+- [`$EDITOR` Workflow & Draft Safety](#editor-workflow--draft-safety)
+- [`@ref` Code Snapshotting](#ref-code-snapshotting)
+- [Linking Commits from Git](#linking-commits-from-git)
+- [Read-Only Web Companion (`lore-web`)](#read-only-web-companion-lore-web)
+
 ## Installation & Configuration
 
 ### Install `lore`
@@ -83,16 +94,25 @@ allowed_origin_hosts = ["git-vps.example.com"] # optional; guards Git auto-detec
 
 - `host` must be non-empty, must not start with `-`, and must not contain whitespace or control characters.
 - `remote_cmd` is ignored by the server when your SSH key uses a forced `command="..."` entry in `authorized_keys` (see [deployment.md](./deployment.md)).
-- `allowed_origin_hosts` (optional) limits **local Git auto-detection** to repositories whose `origin` remote host matches (preventing accidental filings from unrelated clones like open-source checkouts).
-  - If the `lored` server advertises `allowed_origin_hosts` (via `lored.toml` or `--allowed-origin-hosts`), the server list **overrides** this client setting during the `hello_ok` handshake.
-  - For SSH/SCP remotes whose raw host is a personal `~/.ssh/config` alias (e.g., `mygit:billing.git`), `lore` runs offline `ssh -G` to match the resolved `HostName`.
-  - Non-matching repos fall back to `All Repos` in `lore ls` and the TUI; `lore new` refuses without an explicit `--repo <name>`.
-  - To deliberately file into a non-Git bucket (e.g., `ops`), pass `--repo ops` on the CLI (`lore new --repo ops "..."`) or set `repo: ops` in `$EDITOR` frontmatter. *(This is an accident guardrail, not a server-side security boundary.)*
 - `lore` always invokes OpenSSH as:
   ```bash
   ssh -T -o BatchMode=yes [-F <path>] <host> <remote_cmd>
   ```
   (`-F <path>` is included only when `LORE_SSH_CONFIG` is set.)
+
+#### Guarding Git Auto-Detection (`allowed_origin_hosts`)
+
+`allowed_origin_hosts` (optional) limits **local Git auto-detection** to repositories whose `origin` remote host matches, preventing accidental filings from unrelated clones (such as open-source checkouts). *(It is an accident guardrail, not a server-side security boundary.)*
+
+- **Matching rules:** Entries must be **exact, case-insensitive bare hostnames or IPs**. Wildcards (e.g., `*.example.com`) and subdomain matching are not supported, and ports must be omitted (ports are stripped from remote URLs automatically).
+- **SSH aliases:** For SSH/SCP remotes whose raw host is a personal `~/.ssh/config` alias (e.g., `mygit:billing.git`), `lore` runs offline `ssh -G` to check the resolved `HostName`.
+- **Origin-less & local remotes:** Repositories with no `origin` remote, or whose `origin` is a `file://` URL or local filesystem path, do **not** match an active policy.
+- **Server override precedence:** If the `lored` server advertises a **non-empty** `allowed_origin_hosts` list (via `lored.toml` or `--allowed-origin-hosts`), it overrides this client setting during the `hello_ok` handshake. If the server advertises none, the client list remains active.
+- **Effect across commands when a repo does not match:**
+  - `lore ls` and the TUI fall back to `All Repos` (local branch/commit metadata, local `@ref` resolution, staleness badges, and `o` jump-to-editor are disabled for that repo).
+  - `lore new` refuses unless `--repo <name>` is passed; `lore new --repo <name>` succeeds without attaching the unrelated repo's branch or commit.
+  - `lore <id>` still opens `#<id>` directly (or prints Markdown when piped).
+  - To deliberately file into a non-Git bucket (e.g., `ops`), pass `--repo ops` on the CLI or set `repo: ops` in `$EDITOR` frontmatter.
 
 #### Custom SSH Ports & Options
 
@@ -122,13 +142,13 @@ allowed_origin_hosts = ["git-vps.example.com"] # optional; guards Git auto-detec
 
 Resolved in strict order:
 
-1. `LORE_LOCAL_CMD` — bypasses SSH and spawns a local server command (supports POSIX single/double quotes and backslash escapes). When set, `LORE_SSH_CONFIG` is ignored.
-2. `LORE_HOST` — overrides `host` from `config.toml`.
+1. `LORE_LOCAL_CMD` — bypasses SSH, `host`, and `remote_cmd` and spawns a local server command (supports POSIX single/double quotes and backslash escapes). When set, `LORE_SSH_CONFIG` is ignored, though `allowed_origin_hosts` from `config.toml` is still loaded if present.
+2. `LORE_HOST` — overrides `host` from `config.toml` only (`remote_cmd` and `allowed_origin_hosts` from `config.toml` still apply).
 3. Config file path:
    1. `$LORE_CONFIG`
    2. `$XDG_CONFIG_HOME/lore/config.toml`
    3. On Unix: `$HOME/.config/lore/config.toml`.
-      On Windows: the first existing file among `%APPDATA%\lore\config.toml`, `$HOME/.config/lore/config.toml`, and `%USERPROFILE%\.config\lore\config.toml` (defaulting to `%APPDATA%\lore\config.toml` when none exist yet).
+      On Windows: the first existing file among `%APPDATA%\lore\config.toml`, `$HOME/.config/lore/config.toml`, and `%USERPROFILE%\.config\lore\config.toml` (defaulting to the first set variable among `%APPDATA%`, `$HOME`, and `%USERPROFILE%` when none exist yet).
 
 Optional SSH modifier:
 
@@ -140,9 +160,22 @@ Editor selection (`n`, `r`, `e`, `o`, and `lore new -e`) resolves in order: `$VI
 
 When run inside a Git working tree, `lore` detects:
 
-- **Repository name:** final path segment of `git remote get-url origin` with trailing `.git` stripped (handles `ssh://`, `https://`, `git@host:org/repo.git`, and local paths). Falls back to the top-level directory name if no `origin` remote exists. Outside any Git repo, defaults to `All Repos`.
+- **Repository name:** final path segment of `git remote get-url origin` with trailing `.git` stripped (handles `ssh://`, `https://`, `git@host:org/repo.git`, and local paths). Falls back to the top-level directory name if no `origin` remote exists (this fallback is suppressed when an `allowed_origin_hosts` policy is active). Outside any Git repo, defaults to `All Repos`.
 - **Branch:** `git rev-parse --abbrev-ref HEAD` (falls back to `git symbolic-ref --short HEAD` on unborn repos; `None` on detached `HEAD`).
 - **Commit:** 12-character short SHA (`git rev-parse --short=12 HEAD`).
+
+---
+
+## Everyday Workflow
+
+From inside a Git repository, a typical loop takes seconds:
+
+```bash
+lore new --ref src/sync.rs:112-128 -t bug "Retry loop drops backoff"   # creates #42
+lore                               # browse, search, reply (r), or copy Refs #42 (y)
+git commit -m "Keep exponential backoff on retry. Fixes #42"
+git push                           # post-receive hook links the commit & closes #42
+```
 
 ---
 
@@ -237,9 +270,9 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 ### Views & Layout
 
 - **List View (default):** Header shows active scope (`repo: <name>` or `ALL REPOS`), filters (`open`/`closed`/`all status`, `all kinds`/`issues`/`discussions`, optional `tag:<tag>`, optional `/<query>`), item count, and connection indicator (`● <user>`, `◌ connecting…`, or `✕ disconnected`). Pinned items are prefixed with `*`.
-- **Responsive split pane:** On terminals `>= 120` columns wide, List View splits into the list (`40%`) on the left and a live Thread Preview (`60%`) on the right. The first `2` rapid selection changes within `250ms` fetch immediately; subsequent rapid changes engage a `100ms` debounce (and superseded preview fetches are skipped by the worker). Narrower terminals render a single pane.
-- **Thread View:** Header bar displays a breadcrumb (`repo: <name> > #<id>`) above the metadata block (`#ID`, title, kind/status badges, pinned marker, repo, author, branch, short SHA, tags). Timestamps always show `created <relative>`, adding `· updated <relative>` only when `updated_at > created_at` and the relative label differs from `created` (placed inline on wide, on its own line on medium, or stacked on narrow viewports; never search-highlighted). The scrollable feed renders the body and replies inside rounded bordered cards (`╭ ... ╮`, `╭ N replies ───╮`) with full-width comment dividers, `syntect`-highlighted fenced Markdown code blocks (```` ```lang ```` / `~~~lang`) alongside bordered `@ref` snippet cards, comments, and commit-link events.
-- **Dynamic footer & transient status notices:** Footer key hints adapt dynamically to context (`p:pin`/`p:unpin`, `x:close`/`x:reopen`, `[/]:refs` and `o:open ref` only when `@ref`s exist, `n/N:match` when search is active, and `L:logs` under `--verbose`). Transient status notices auto-expire (`3s` for info, `5s` for errors); in-flight notices like `Refreshing…` persist until completion or error.
+- **Responsive split pane:** On terminals `>= 120` columns wide, List View splits into the list (`40%`) on the left and a live Thread Preview (`60%`) on the right. Rapid selection changes debounce preview fetches so scrolling stays responsive. Narrower terminals render a single pane.
+- **Thread View:** Header bar displays a breadcrumb (`repo: <name> > #<id>`) above the metadata block (`#ID`, title, kind/status badges, pinned marker, repo, author, branch, short SHA, tags). Timestamps always show `created <relative>`, adding `· updated <relative>` only when `updated_at > created_at` and the relative label differs from `created` (adapting layout to viewport width; never search-highlighted). The scrollable feed renders the body and replies inside rounded bordered cards (`╭ ... ╮`, `╭ N replies ───╮`) with full-width comment dividers, `syntect`-highlighted fenced Markdown code blocks (```` ```lang ```` / `~~~lang`) alongside bordered `@ref` snippet cards, comments, and commit-link events.
+- **Dynamic footer & status notices:** Footer key hints adapt to context (`p:pin`/`p:unpin`, `x:close`/`x:reopen`, `[/]:refs` and `o:open ref` only when `@ref`s exist, `n/N:match` when search is active, and `L:logs` under `--verbose`). Info and error notices auto-clear after a few seconds; in-flight notices like `Refreshing…` stay visible until the action completes or fails.
 - **Disconnected banner:** If SSH drops, UI state is preserved and a red banner displays `Disconnected — press R to reconnect`.
 
 ### Keybindings
@@ -248,7 +281,8 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 
 | Key | Action |
 | :--- | :--- |
-| `q` / `Esc` | Close active overlay/input, clear active search (List View or local thread find), return to List View from Thread View, or quit from List View |
+| `q` | Close active modal overlay, clear active search (List View or local thread find), return to List View from Thread View, or quit from List View (types literal `q` inside inline `/` or `t` prompts) |
+| `Esc` | Same as `q`, plus cancels inline prompts (`/` or `t`) |
 | `Ctrl+c` | Quit immediately from any view or modal |
 | `?` | Toggle help overlay |
 | `R` | Refresh current view from server, or reconnect when disconnected |
@@ -299,9 +333,9 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 Mouse capture is enabled in the TUI so scrolling the wheel acts on the hovered pane:
 
 - **List View:** scrolling over the list moves selection up/down; scrolling over the wide Preview pane scrolls the preview feed.
-- **Thread View:** scrolling over the thread feed scrolls line groups (`3` lines per notch).
+- **Thread View:** scrolling over the thread feed scrolls `3` lines per notch.
 - **Verbose Log modal:** scrolling inside the modal scrolls logs (`3` lines per notch; scrolling down to the bottom re-enables auto-follow, scrolling up pauses it).
-- Rapid same-pane, same-direction wheel bursts within `25ms` are coalesced so terminals with scroll multipliers (e.g., Zed or Alacritty) feel consistent.
+- Rapid wheel bursts are coalesced so scroll-multiplier terminals (e.g., Zed or Alacritty) feel consistent.
 
 > **Note:** Deleting items or comments (`delete_item`/`delete_comment`) exists on the server and wire protocol (restricted to the original author), but V1 does not expose a delete CLI command or TUI keybinding.
 
@@ -329,6 +363,7 @@ commit: 9f4a21c01234
 - HTML comments (`<!-- ... -->`) are stripped before submission.
 - **Edit item template (`e`)** includes only `title`, `kind`, and `tags` (it rejects `repo`, `branch`, or `commit`).
 - **Reply / edit comment templates** use plain Markdown with an HTML comment header (no frontmatter).
+- **`lore new -e` template** also uses plain Markdown without YAML frontmatter (unlike TUI `n`), pre-populating any `--ref` flags as `@ref` lines.
 
 ### Aborting & Draft Preservation
 
@@ -337,6 +372,7 @@ Draft files are created as `lore-draft-<pid>-<nanos>-<attempt>.md` inside `$TMPD
 - **New item with empty title AND empty body:** cleanly aborted; temp file is deleted.
 - **New item with empty title AND non-empty body:** aborted submission, but temp file is **preserved** so you do not lose notes.
 - **Reply with empty body / edit with no changes:** cleanly aborted; temp file is deleted.
+- **Clearing `title` in Edit Item or clearing the body in Edit Comment:** treated as a validation error and **preserved** so nothing is lost.
 - **Any parse error, `@ref` failure, non-zero editor exit, or server/disconnect error:** temp file is **never deleted**.
   - In the TUI, the **Draft Preserved** modal displays the error and file path; press `Enter`/`e` to re-open with a `<!-- LORE ERROR: ... -->` banner prepended, or `Esc`/`q` to dismiss and keep the file on disk.
   - In `lore new -e`, the preserved draft path is printed to `stderr`.

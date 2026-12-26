@@ -8,7 +8,7 @@ Day-2 administration guides for `lore`: routine health checks, WAL-safe SQLite b
 
 ## Routine Health Checks
 
-Both `doctor` subcommands are strictly read-only and never modify files, permissions, or database rows:
+Both `doctor` subcommands are non-destructive and never modify `lore.db`, permissions, or config files (`lored doctor` only creates and immediately removes a temporary write-probe file in the DB directory to verify WAL writability):
 
 ```bash
 # On the VPS (or lore-vps):
@@ -79,6 +79,8 @@ curl -fsS -X POST \
   --data "$(printf '%s' "$MSG" | jq -Rs '{text: .}')" \
   "$SLACK_WEBHOOK_URL"
 ```
+
+*(Pass `--repo <NAME>` to `lored digest` to scope a digest to a single repository.)*
 
 Example crontab entry (weekdays at 09:00 UTC):
 
@@ -173,5 +175,5 @@ Upgrade steps:
    - Run `sudo -u lore lored doctor --db /var/lib/lore/lore.db --authorized-keys /var/lib/lore/.ssh/authorized_keys` (add `--repos-dir /srv/git` on single-VPS).
    - Run `lore ls --all-repos` from a developer machine.
    - Confirm `lored digest --db /var/lib/lore/lore.db --since 1h` exits `0`.
-   - If using `lore-hook`, run `lore-hook doctor --check-connectivity` on `git-vps`.
+   - If using `lore-hook`, run `lore-hook doctor --layout <LAYOUT> --host lore@lore-vps.example.com --check-connectivity /path/to/repo.git` on `git-vps`.
    - If using `lore-web`, confirm `GET /healthz` returns `200 ok`.

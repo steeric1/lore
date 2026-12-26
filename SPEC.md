@@ -1,5 +1,8 @@
 # `lore` — Lightweight Issue & Discussion Tracker for Bare Git Repos
 
+> [!NOTE]
+> This document is the **original V1 design specification** written before implementation. For up-to-date, living documentation covering `lore-hook`, `lore-web`, setup helpers, and `allowed_origin_hosts`, see [docs/architecture.md](docs/architecture.md), [docs/user-guide.md](docs/user-guide.md), and [DESIGN.md](DESIGN.md).
+
 ## 1. Overview
 
 `lore` is a fast, terminal-native issue and discussion tracker designed for a small engineering team using bare Git repositories hosted on a VPS. It adds searchable, persistent code context (bugs, ideas, architectural decisions, and inline code references) without migrating to GitHub or running a web server.

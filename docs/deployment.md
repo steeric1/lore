@@ -210,7 +210,7 @@ exec /usr/local/bin/lored ingest-hook \
 
 ## Step 5 — Verify with `lored doctor`
 
-`lored doctor` is strictly read-only—it checks database directory writability (`-wal`/`-shm`), SQLite `journal_mode=wal` and `PRAGMA quick_check`, `git`, `--repos-dir` bare-repo hooks, and `.ssh`/`authorized_keys` permissions and forced-command binaries:
+`lored doctor` is non-destructive (it never creates or modifies `lore.db`, permissions, or config files; it only creates and immediately removes a temporary write-probe file in the DB directory to verify WAL writability). It checks SQLite `journal_mode=wal` and `PRAGMA quick_check`, `git`, `--repos-dir` bare-repo hooks, and `.ssh`/`authorized_keys` permissions and forced-command binaries:
 
 **Server admin (on the `lored` VPS):** Omit `--repos-dir /srv/git` on **Split-VPS**.
 
@@ -227,7 +227,7 @@ sudo -u lore lored doctor \
 lore ls --all-repos
 ```
 
-*(Note: on a brand-new server before the first `lore` command runs, `lored doctor` reports `[WARN] db` because `lore.db` is created on first run—it will not create the database itself.)*
+*(Note: on a brand-new server before the first `lore` command runs, `lored doctor` reports `[WARN] db` because `lore.db` is created on first run—it will not create the database itself. If you want to restrict Git auto-detection server-wide, see [Optional Server Config (`/var/lib/lore/lored.toml`)](#optional-server-config-varlibloreloredtoml) below.)*
 
 ---
 
@@ -256,18 +256,26 @@ Existing issues, comments, and commit links authored by a removed user remain in
 
 ## `lored` CLI & Environment Reference
 
-| Flag / Subcommand | Env Var | Default | Purpose |
-| :--- | :--- | :--- | :--- |
-| `--db <PATH>` | `LORE_DB` | `lore.db` | Global SQLite database path |
-| `--repos-dir <DIR>` | `LORE_REPOS_DIR` | none | Global bare-repo directory (`<repo>.git`) for `@ref` fallback & `hook --all` |
-| `--config <PATH>` | `LORE_SERVER_CONFIG` | `<db_dir>/lored.toml` | Optional server TOML config (currently supports `allowed_origin_hosts`) |
-| `--allowed-origin-hosts <HOST>` | `LORE_ALLOWED_ORIGIN_HOSTS` | from `lored.toml` | Repeatable or comma-separated hosts advertised in `hello_ok` (overrides `lored.toml` and client `config.toml`) |
-| `--user <USER>` | `USER` | — | Authenticated identity for `serve` (default subcommand) |
-| `--authorized-keys <PATH>` | `LORE_AUTHORIZED_KEYS` | `$HOME/.ssh/authorized_keys` | Override target file for `key` and `doctor` |
-| `key add-dev` / `add-hook` / `remove` / `list` | — | — | Manage forced-command `authorized_keys` entries |
-| `hook install` / `uninstall` | — | — | Install or remove checksummed `hooks/post-receive` scripts |
-| `doctor` | — | — | Read-only environment and SSH sanity diagnostics |
-| `ingest-hook` / `ingest-push` / `digest` | — | — | Local hook, split-VPS remote hook receiver, and activity digest |
+### Flags & Environment Variables
+
+| Flag | Env Var | Scope | Default | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `--db <PATH>` | `LORE_DB` | Global | `lore.db` | SQLite database path (`key add-dev`/`add-hook` and `hook install` require an **absolute path**) |
+| `--repos-dir <DIR>` | `LORE_REPOS_DIR` | Global | none | Bare-repo directory (`<repo>.git`) for `@ref` fallback & `hook --all` (must be an **absolute path** for `key add-dev` and `hook install`) |
+| `--config <PATH>` | `LORE_SERVER_CONFIG` | Global | `<db_dir>/lored.toml` | Optional server TOML config (currently supports `allowed_origin_hosts`) |
+| `--allowed-origin-hosts <HOST>` | `LORE_ALLOWED_ORIGIN_HOSTS` | Global | from `lored.toml` | Repeatable or comma-separated hosts advertised in `hello_ok` (overrides `lored.toml` and client `config.toml`) |
+| `--user <USER>` | `USER` | `serve` only | — | Authenticated identity for `serve` (default subcommand) |
+| `--authorized-keys <PATH>` | `LORE_AUTHORIZED_KEYS` | `key` & `doctor` | `$HOME/.ssh/authorized_keys` (`key`); skipped if unset (`doctor`) | Target `authorized_keys` file (must be passed *after* the subcommand) |
+
+### Subcommands
+
+| Subcommand | Purpose |
+| :--- | :--- |
+| `serve` *(default)* | NDJSON server over `stdin`/`stdout` |
+| `key add-dev` / `add-hook` / `remove` / `list` | Manage forced-command `authorized_keys` entries (`--lored-bin <PATH>` overrides auto-detected binary path; `--legacy-ssh-options` works on both `add-dev` and `add-hook`) |
+| `hook install` / `uninstall` | Install or remove checksummed `hooks/post-receive` scripts (`--lored-bin <PATH>` overrides auto-detected binary path on `install`) |
+| `doctor` | Non-destructive environment and SSH sanity diagnostics |
+| `ingest-hook` / `ingest-push` / `digest` | Local hook, split-VPS remote hook receiver, and activity digest |
 
 ### Optional Server Config (`/var/lib/lore/lored.toml`)
 
@@ -278,6 +286,12 @@ allowed_origin_hosts = ["git-vps.example.com"]
 ```
 
 When set, `lored` advertises this list during the `hello_ok` handshake and clients use it instead of their local `allowed_origin_hosts` (explicit `--repo <name>` / frontmatter `repo:` buckets like `ops` continue to work). *(Note: this is an accident guardrail, not a server-side security boundary.)*
+
+Operational notes:
+
+- A missing default `<db_dir>/lored.toml` is ignored (no server policy), whereas a missing explicit `--config` / `LORE_SERVER_CONFIG` or invalid TOML in `lored.toml` fails `lored serve` on startup **even when `--allowed-origin-hosts` is also passed**.
+- Setting `allowed_origin_hosts = []` disables the server policy (clients fall back to their local `config.toml`).
+- `lored doctor` does not currently validate `lored.toml`.
 
 ---
 
