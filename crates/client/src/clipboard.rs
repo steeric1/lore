@@ -113,7 +113,7 @@ fn copy_native_clipboard_with_trace(text: &str) -> (bool, String) {
         if run_clipboard_command("pbcopy", &[], text) {
             return (true, "pbcopy ok".to_string());
         }
-        return (false, "pbcopy unavailable/failed".to_string());
+        (false, "pbcopy unavailable/failed".to_string())
     }
 
     #[cfg(target_os = "windows")]
@@ -121,7 +121,7 @@ fn copy_native_clipboard_with_trace(text: &str) -> (bool, String) {
         if run_clipboard_command("clip", &[], text) {
             return (true, "clip ok".to_string());
         }
-        return (false, "clip unavailable/failed".to_string());
+        (false, "clip unavailable/failed".to_string())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
