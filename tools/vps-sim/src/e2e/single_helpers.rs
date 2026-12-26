@@ -462,6 +462,7 @@ pub fn check_lored_hook_and_doctor_helpers(
         "db",
         "git",
         "repos-dir",
+        "config",
         "ssh-dir",
         "authorized-keys",
     ] {
@@ -473,7 +474,7 @@ pub fn check_lored_hook_and_doctor_helpers(
     }
     assert_contains(
         &doctor_res.stdout,
-        "Summary: 6 passed, 0 warnings, 0 failed",
+        "Summary: 7 passed, 0 warnings, 0 failed",
         "lored doctor clean summary",
     )?;
 

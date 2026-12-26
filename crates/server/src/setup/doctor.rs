@@ -2,7 +2,8 @@
 //!
 //! Never creates missing databases or modifies permissions. Reports actionable
 //! `[PASS]`, `[WARN]`, and `[FAIL]` checks covering SQLite WAL storage, `git`,
-//! optional `--repos-dir`, and optional `authorized_keys` / `.ssh` sanity.
+//! optional `--repos-dir`, `lored.toml` (`--config`), and optional
+//! `authorized_keys` / `.ssh` sanity.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -91,6 +92,7 @@ pub struct DoctorOptions {
     pub db: PathBuf,
     pub repos_dir: Option<PathBuf>,
     pub authorized_keys: Option<PathBuf>,
+    pub config: Option<PathBuf>,
 }
 
 /// Runs all read-only Lore VPS diagnostic checks.
@@ -100,6 +102,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         check_db(&opts.db),
         check_git(opts.repos_dir.is_some()),
         check_repos_dir(opts.repos_dir.as_deref()),
+        check_server_config(&opts.db, opts.config.as_deref()),
     ];
 
     if let Some(ref ak_path) = opts.authorized_keys {
@@ -115,6 +118,69 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     }
 
     DoctorReport { checks }
+}
+
+fn check_server_config(db_path: &Path, explicit_config: Option<&Path>) -> CheckResult {
+    let loaded = match crate::server::load_server_file_config(db_path, explicit_config) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return CheckResult {
+                name: "config".to_string(),
+                status: CheckStatus::Fail,
+                detail: err.to_string(),
+            };
+        }
+    };
+
+    if !loaded.exists {
+        return CheckResult {
+            name: "config".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "not configured (optional; '{}' not present)",
+                loaded.path.display()
+            ),
+        };
+    }
+
+    let hosts = crate::server::normalize_allowed_origin_hosts(loaded.config.allowed_origin_hosts);
+    let mut warnings = Vec::new();
+    for host in &hosts {
+        if let Some(reason) = crate::server::validate_origin_host_sanity(host) {
+            warnings.push(format!("'{host}': {reason}"));
+        }
+    }
+
+    if !warnings.is_empty() {
+        CheckResult {
+            name: "config".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "'{}' — suspicious allowed_origin_hosts entry: {}",
+                loaded.path.display(),
+                warnings.join("; ")
+            ),
+        }
+    } else if hosts.is_empty() {
+        CheckResult {
+            name: "config".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "'{}' (allowed_origin_hosts: empty — no server policy)",
+                loaded.path.display()
+            ),
+        }
+    } else {
+        CheckResult {
+            name: "config".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "'{}' (allowed_origin_hosts: {})",
+                loaded.path.display(),
+                hosts.join(", ")
+            ),
+        }
+    }
 }
 
 fn check_db_dir(db_path: &Path) -> CheckResult {
@@ -639,6 +705,7 @@ mod tests {
             db: db.clone(),
             repos_dir: None,
             authorized_keys: None,
+            config: None,
         });
         assert!(!db.exists());
         assert!(!report.has_failures());
@@ -651,6 +718,9 @@ mod tests {
             .unwrap();
         assert_eq!(repos_check.status, CheckStatus::Pass);
         assert!(repos_check.detail.contains("split-VPS"));
+        let config_check = report.checks.iter().find(|c| c.name == "config").unwrap();
+        assert_eq!(config_check.status, CheckStatus::Pass);
+        assert!(config_check.detail.contains("not configured"));
     }
 
     #[test]
@@ -678,6 +748,7 @@ mod tests {
             db: db.clone(),
             repos_dir: None,
             authorized_keys: Some(ak.clone()),
+            config: None,
         });
         assert!(!healthy.has_failures(), "{}", healthy.format_report());
         assert_eq!(healthy.count(CheckStatus::Warn), 0);
@@ -689,6 +760,7 @@ mod tests {
             db: db.clone(),
             repos_dir: None,
             authorized_keys: Some(ak.clone()),
+            config: None,
         });
         assert!(bad_perms.has_failures());
         assert_eq!(
@@ -707,6 +779,52 @@ mod tests {
                 .find(|c| c.name == "authorized-keys")
                 .unwrap()
                 .status,
+            CheckStatus::Fail
+        );
+    }
+
+    #[test]
+    fn doctor_validates_server_config_and_warns_on_suspicious_hosts() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("lore.db");
+        let cfg = tmp.path().join("lored.toml");
+
+        // Valid config including IPv6 literal passes cleanly.
+        fs::write(
+            &cfg,
+            "allowed_origin_hosts = [\"git.example.com\", \"::1\"]\n",
+        )
+        .unwrap();
+        let ok = check_server_config(&db, None);
+        assert_eq!(ok.status, CheckStatus::Pass, "{ok:?}");
+        assert!(ok.detail.contains("git.example.com, ::1"), "{ok:?}");
+
+        // Malformed host entries warn.
+        for bad in [
+            "https://git.example.com",
+            "git.example.com/org",
+            "*.example.com",
+            "git.example.com:2222",
+            "[::1]",
+        ] {
+            fs::write(&cfg, format!("allowed_origin_hosts = [\"{bad}\"]\n")).unwrap();
+            let warn = check_server_config(&db, None);
+            assert_eq!(warn.status, CheckStatus::Warn, "host={bad}: {warn:?}");
+        }
+
+        // Invalid TOML and unknown keys fail.
+        fs::write(&cfg, "allowed_origin_hosts = [broken").unwrap();
+        assert_eq!(check_server_config(&db, None).status, CheckStatus::Fail);
+
+        fs::write(&cfg, "allowed_origin_host = [\"git.example.com\"]\n").unwrap();
+        let unknown = check_server_config(&db, None);
+        assert_eq!(unknown.status, CheckStatus::Fail, "{unknown:?}");
+        assert!(unknown.detail.contains("unknown field"), "{unknown:?}");
+
+        // Missing explicit config fails.
+        let missing = tmp.path().join("nope.toml");
+        assert_eq!(
+            check_server_config(&db, Some(&missing)).status,
             CheckStatus::Fail
         );
     }

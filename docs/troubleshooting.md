@@ -23,7 +23,7 @@ Back to [README.md](../README.md).
 
 Start here before digging into logs manually:
 
-- **On the VPS / `lore-vps`:** checks DB/WAL writability, `PRAGMA quick_check`, `git`, `--repos-dir` hooks, and `.ssh`/`authorized_keys` permissions & binaries (non-destructive; uses a temporary write-probe file in the DB directory):
+- **On the VPS / `lore-vps`:** checks DB/WAL writability, `PRAGMA quick_check`, `git`, `--repos-dir` hooks, `lored.toml` (`--config`), and `.ssh`/`authorized_keys` permissions & binaries (non-destructive; uses a temporary write-probe file in the DB directory):
   ```bash
   sudo -u lore lored doctor \
     --db /var/lib/lore/lore.db \
@@ -96,7 +96,7 @@ Or `lore ls` / the TUI unexpectedly opens in `All Repos` from inside a Git repos
 1. **SSH alias in `origin` remote:** Ensure `~/.ssh/config` (or `LORE_SSH_CONFIG`) defines `HostName` for the alias so offline `ssh -G` resolves it to an allowed host.
 2. **Port or wildcard in `allowed_origin_hosts`:** Entries must be exact, bare hostnames or IPs (no `:port`, no `*.example.com`, no subdomain matching).
 3. **No `origin` remote or local/`file://` remote:** Repositories without a network `origin` host do not match an active policy.
-4. **Server policy overriding client `config.toml`:** Check `<db_dir>/lored.toml` and `--allowed-origin-hosts` / `LORE_ALLOWED_ORIGIN_HOSTS` on the server—a non-empty server list overrides client `config.toml`.
+4. **Server policy overriding client `config.toml`:** Check `<db_dir>/lored.toml` and `--allowed-origin-hosts` / `LORE_ALLOWED_ORIGIN_HOSTS` on the server (a non-empty server list overrides client `config.toml`). Run `lored doctor` on the server to validate `lored.toml` and catch malformed host entries.
 5. **Intentional non-Git bucket (e.g., `ops`):** Pass `--repo ops` on the CLI or set `repo: ops` in `$EDITOR` frontmatter.
 
 ---

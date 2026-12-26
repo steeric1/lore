@@ -838,7 +838,46 @@ fn setup_doctor_pass_warn_fail_matrix() {
         &[],
     );
     assert!(healthy.status.success(), "{}", stdout_str(&healthy));
+    assert!(stdout_str(&healthy).contains("[PASS] config"));
     assert!(stdout_str(&healthy).contains("0 warnings, 0 failed"));
+
+    // Valid lored.toml passes cleanly; malformed host warns; bad TOML / unknown key / missing explicit fail.
+    let cfg_path = tmp.path().join("lored.toml");
+    fs::write(&cfg_path, "allowed_origin_hosts = [\"git.example.com\"]\n").unwrap();
+    let cfg_ok = run_lored(&["--db", db.to_str().unwrap(), "doctor"], None, &[]);
+    assert!(cfg_ok.status.success(), "{}", stdout_str(&cfg_ok));
+    assert!(stdout_str(&cfg_ok).contains("[PASS] config"));
+    assert!(stdout_str(&cfg_ok).contains("git.example.com"));
+
+    fs::write(
+        &cfg_path,
+        "allowed_origin_hosts = [\"https://git.example.com\"]\n",
+    )
+    .unwrap();
+    let cfg_warn = run_lored(&["--db", db.to_str().unwrap(), "doctor"], None, &[]);
+    assert!(cfg_warn.status.success(), "{}", stdout_str(&cfg_warn));
+    assert!(stdout_str(&cfg_warn).contains("[WARN] config"));
+
+    fs::write(&cfg_path, "allowed_origin_host = [\"git.example.com\"]\n").unwrap();
+    let cfg_unknown = run_lored(&["--db", db.to_str().unwrap(), "doctor"], None, &[]);
+    assert!(!cfg_unknown.status.success());
+    assert!(stdout_str(&cfg_unknown).contains("[FAIL] config"));
+
+    let missing_explicit = tmp.path().join("missing-explicit.toml");
+    let cfg_missing = run_lored(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "doctor",
+            "--config",
+            missing_explicit.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert!(!cfg_missing.status.success());
+    assert!(stdout_str(&cfg_missing).contains("[FAIL] config"));
+    fs::remove_file(&cfg_path).unwrap();
 
     // Missing --repos-dir fails cleanly.
     let bad_repos = run_lored(

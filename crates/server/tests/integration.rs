@@ -1838,7 +1838,7 @@ fn hello_ok_allowed_origin_hosts_config_and_overrides() {
         .expect("run missing config");
     assert!(!bad_explicit.status.success());
 
-    // 6. Invalid TOML in default `<db_dir>/lored.toml` fails non-zero.
+    // 6. Invalid TOML in default `<db_dir>/lored.toml` fails non-zero when read.
     std::fs::write(&cfg_path, "allowed_origin_hosts = [broken").unwrap();
     let bad_toml = Command::new(env!("CARGO_BIN_EXE_lored"))
         .arg("--db")
@@ -1847,4 +1847,167 @@ fn hello_ok_allowed_origin_hosts_config_and_overrides() {
         .output()
         .expect("run bad toml");
     assert!(!bad_toml.status.success());
+
+    // 7. Unknown key in `<db_dir>/lored.toml` fails non-zero (strict schema).
+    std::fs::write(&cfg_path, "allowed_origin_host = [\"typo.example\"]\n").unwrap();
+    let bad_key = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .args(["--user", "alice"])
+        .output()
+        .expect("run unknown key");
+    assert!(!bad_key.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_key.stderr).contains("unknown field"),
+        "{}",
+        String::from_utf8_lossy(&bad_key.stderr)
+    );
+
+    // 8. CLI `--allowed-origin-hosts` short-circuits broken implicit `<db_dir>/lored.toml`.
+    std::fs::write(&cfg_path, "allowed_origin_hosts = [broken").unwrap();
+    let mut override_child = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .args(["--allowed-origin-hosts", "cli.corp", "--user", "alice"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn override lored");
+    {
+        let mut stdin = override_child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"req_id":1,"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let override_out = override_child
+        .wait_with_output()
+        .expect("wait override lored");
+    assert!(override_out.status.success());
+    let override_env: ResponseEnvelope =
+        decode_ndjson_line(String::from_utf8_lossy(&override_out.stdout).trim()).unwrap();
+    assert_eq!(
+        override_env.payload,
+        Response::HelloOk {
+            server_version: PROTOCOL_VERSION,
+            user: "alice".to_string(),
+            allowed_origin_hosts: vec!["cli.corp".to_string()],
+        }
+    );
+
+    // 9. CLI `--allowed-origin-hosts ""` and env `LORE_ALLOWED_ORIGIN_HOSTS=""` clear `lored.toml`.
+    std::fs::write(&cfg_path, "allowed_origin_hosts = [\"file.corp\"]\n").unwrap();
+    for (extra_args, extra_env) in [
+        (vec!["--allowed-origin-hosts", ""], None),
+        (vec![], Some(("LORE_ALLOWED_ORIGIN_HOSTS", ""))),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lored"));
+        cmd.arg("--db")
+            .arg(&db_path)
+            .args(&extra_args)
+            .args(["--user", "alice"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn clear lored");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                r#"{{"req_id":1,"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+        }
+        let clear_out = child.wait_with_output().expect("wait clear lored");
+        assert!(clear_out.status.success());
+        let clear_stdout = String::from_utf8(clear_out.stdout).unwrap();
+        assert!(
+            !clear_stdout.contains("allowed_origin_hosts"),
+            "{clear_stdout}"
+        );
+    }
+
+    // 10. Explicit missing/invalid `--config` still fails even when `--allowed-origin-hosts` is passed.
+    let explicit_missing_with_override = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--config")
+        .arg(&missing_cfg)
+        .args(["--allowed-origin-hosts", "cli.corp", "--user", "alice"])
+        .output()
+        .expect("run missing explicit config with override");
+    assert!(!explicit_missing_with_override.status.success());
+
+    // 11. Valid explicit `--config` + `--allowed-origin-hosts` uses CLI override.
+    let explicit_valid = dir.path().join("explicit.toml");
+    std::fs::write(&explicit_valid, "allowed_origin_hosts = [\"exp.corp\"]\n").unwrap();
+    let mut exp_child = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--config")
+        .arg(&explicit_valid)
+        .args(["--allowed-origin-hosts", "cli.corp", "--user", "alice"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn explicit override lored");
+    {
+        let mut stdin = exp_child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"req_id":1,"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let exp_out = exp_child.wait_with_output().expect("wait explicit lored");
+    assert!(exp_out.status.success());
+    let exp_env: ResponseEnvelope =
+        decode_ndjson_line(String::from_utf8_lossy(&exp_out.stdout).trim()).unwrap();
+    assert_eq!(
+        exp_env.payload,
+        Response::HelloOk {
+            server_version: PROTOCOL_VERSION,
+            user: "alice".to_string(),
+            allowed_origin_hosts: vec!["cli.corp".to_string()],
+        }
+    );
+
+    // 12. Serve-only flags are rejected on `digest`, while exported env vars do not break it.
+    let bad_digest_cfg = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--config")
+        .arg(&explicit_valid)
+        .arg("digest")
+        .output()
+        .expect("run digest with --config");
+    assert!(!bad_digest_cfg.status.success());
+
+    let bad_digest_hosts = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .args(["--allowed-origin-hosts", "x.corp", "digest"])
+        .output()
+        .expect("run digest with --allowed-origin-hosts");
+    assert!(!bad_digest_hosts.status.success());
+
+    let digest_with_env = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("digest")
+        .env("LORE_SERVER_CONFIG", &missing_cfg)
+        .env("LORE_ALLOWED_ORIGIN_HOSTS", "x.corp")
+        .output()
+        .expect("run digest with env vars");
+    assert!(
+        digest_with_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&digest_with_env.stderr)
+    );
 }

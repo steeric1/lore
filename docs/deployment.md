@@ -210,7 +210,7 @@ exec /usr/local/bin/lored ingest-hook \
 
 ## Step 5 — Verify with `lored doctor`
 
-`lored doctor` is non-destructive (it never creates or modifies `lore.db`, permissions, or config files; it only creates and immediately removes a temporary write-probe file in the DB directory to verify WAL writability). It checks SQLite `journal_mode=wal` and `PRAGMA quick_check`, `git`, `--repos-dir` bare-repo hooks, and `.ssh`/`authorized_keys` permissions and forced-command binaries:
+`lored doctor` is non-destructive (it never creates or modifies `lore.db`, permissions, or config files; it only creates and immediately removes a temporary write-probe file in the DB directory to verify WAL writability). It checks SQLite `journal_mode=wal` and `PRAGMA quick_check`, `git`, `--repos-dir` bare-repo hooks, `lored.toml` (`--config`), and `.ssh`/`authorized_keys` permissions and forced-command binaries:
 
 **Server admin (on the `lored` VPS):** Omit `--repos-dir /srv/git` on **Split-VPS**.
 
@@ -262,8 +262,8 @@ Existing issues, comments, and commit links authored by a removed user remain in
 | :--- | :--- | :--- | :--- | :--- |
 | `--db <PATH>` | `LORE_DB` | Global | `lore.db` | SQLite database path (`key add-dev`/`add-hook` and `hook install` require an **absolute path**) |
 | `--repos-dir <DIR>` | `LORE_REPOS_DIR` | Global | none | Bare-repo directory (`<repo>.git`) for `@ref` fallback & `hook --all` (must be an **absolute path** for `key add-dev` and `hook install`) |
-| `--config <PATH>` | `LORE_SERVER_CONFIG` | Global | `<db_dir>/lored.toml` | Optional server TOML config (currently supports `allowed_origin_hosts`) |
-| `--allowed-origin-hosts <HOST>` | `LORE_ALLOWED_ORIGIN_HOSTS` | Global | from `lored.toml` | Repeatable or comma-separated hosts advertised in `hello_ok` (overrides `lored.toml` and client `config.toml`) |
+| `--config <PATH>` | `LORE_SERVER_CONFIG` | `serve` & `doctor` | `<db_dir>/lored.toml` | Optional server TOML config (currently supports `allowed_origin_hosts`) |
+| `--allowed-origin-hosts <HOST>` | `LORE_ALLOWED_ORIGIN_HOSTS` | `serve` only | from `lored.toml` | Repeatable or comma-separated hosts advertised in `hello_ok` (pass `""` to clear `lored.toml`; overrides `lored.toml` and client `config.toml`) |
 | `--user <USER>` | `USER` | `serve` only | — | Authenticated identity for `serve` (default subcommand) |
 | `--authorized-keys <PATH>` | `LORE_AUTHORIZED_KEYS` | `key` & `doctor` | `$HOME/.ssh/authorized_keys` (`key`); skipped if unset (`doctor`) | Target `authorized_keys` file (must be passed *after* the subcommand) |
 
@@ -289,9 +289,10 @@ When set, `lored` advertises this list during the `hello_ok` handshake and clien
 
 Operational notes:
 
-- A missing default `<db_dir>/lored.toml` is ignored (no server policy), whereas a missing explicit `--config` / `LORE_SERVER_CONFIG` or invalid TOML in `lored.toml` fails `lored serve` on startup **even when `--allowed-origin-hosts` is also passed**.
-- Setting `allowed_origin_hosts = []` disables the server policy (clients fall back to their local `config.toml`).
-- `lored doctor` does not currently validate `lored.toml`.
+- **Precedence:** `--allowed-origin-hosts` / `LORE_ALLOWED_ORIGIN_HOSTS` overrides `<db_dir>/lored.toml` directly without reading it (pass `""` to disable the server policy). An explicit `--config` / `LORE_SERVER_CONFIG` is always read and validated even if `--allowed-origin-hosts` is also passed.
+- **Strict validation:** Unknown keys (such as a typo like `allowed_origin_host`) and invalid TOML fail fast on startup. A missing default `<db_dir>/lored.toml` is ignored (no server policy); a missing explicit `--config` fails.
+- **Empty list:** Setting `allowed_origin_hosts = []` disables the server policy (clients fall back to their local `config.toml`).
+- **Diagnostics:** `lored doctor` validates `<db_dir>/lored.toml` (or `--config`), failing on invalid TOML/unknown keys and warning on malformed host entries (such as URL schemes, paths, wildcards, brackets, or `:port`).
 
 ---
 

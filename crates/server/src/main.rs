@@ -33,19 +33,13 @@ struct Cli {
     #[arg(long, env = "LORE_REPOS_DIR", global = true)]
     repos_dir: Option<PathBuf>,
 
-    /// Optional path to `lored.toml` (defaults to `<db_dir>/lored.toml` if present).
-    #[arg(long, env = "LORE_SERVER_CONFIG", global = true)]
+    /// Optional path to `lored.toml` for `serve` or `doctor` (defaults to `<db_dir>/lored.toml` if present; also reads LORE_SERVER_CONFIG).
+    #[arg(long)]
     config: Option<PathBuf>,
 
-    /// Allowed Git origin hosts advertised to clients in `hello_ok` (repeatable or comma-separated).
-    #[arg(
-        long,
-        env = "LORE_ALLOWED_ORIGIN_HOSTS",
-        value_delimiter = ',',
-        action = clap::ArgAction::Append,
-        global = true
-    )]
-    allowed_origin_hosts: Vec<String>,
+    /// Allowed Git origin hosts advertised to clients in `hello_ok` for `serve` (repeatable or comma-separated; pass "" to clear `lored.toml`; also reads LORE_ALLOWED_ORIGIN_HOSTS).
+    #[arg(long, value_delimiter = ',', action = clap::ArgAction::Append)]
+    allowed_origin_hosts: Option<Vec<String>>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -58,6 +52,12 @@ enum Command {
         /// Authenticated user identity (defaults to $USER).
         #[arg(long)]
         user: Option<String>,
+        /// Optional path to `lored.toml` (defaults to `<db_dir>/lored.toml` if present; also reads LORE_SERVER_CONFIG).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Allowed Git origin hosts advertised to clients in `hello_ok` (repeatable or comma-separated; pass "" to clear `lored.toml`; also reads LORE_ALLOWED_ORIGIN_HOSTS).
+        #[arg(long, value_delimiter = ',', action = clap::ArgAction::Append)]
+        allowed_origin_hosts: Option<Vec<String>>,
     },
     /// Print an activity digest directly from the SQLite database.
     Digest {
@@ -245,6 +245,21 @@ struct DoctorArgs {
     /// Optional authorized_keys file to inspect for permissions and entry sanity.
     #[arg(long, env = "LORE_AUTHORIZED_KEYS")]
     authorized_keys: Option<PathBuf>,
+    /// Optional path to `lored.toml` to validate (defaults to `<db_dir>/lored.toml` if present; also reads LORE_SERVER_CONFIG).
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+fn env_server_config() -> Option<PathBuf> {
+    std::env::var_os("LORE_SERVER_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn env_allowed_origin_hosts() -> Option<Vec<String>> {
+    std::env::var("LORE_ALLOWED_ORIGIN_HOSTS")
+        .ok()
+        .map(|raw| raw.split(',').map(str::to_string).collect())
 }
 
 fn execute_ingest_hook(db_path: &Path, repo: &str, git_dir: &Path) -> Result<HookReport> {
@@ -263,15 +278,29 @@ fn write_stdout_text(text: &str) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let command = cli.command.unwrap_or(Command::Serve { user: None });
+    let command = cli.command.unwrap_or(Command::Serve {
+        user: None,
+        config: None,
+        allowed_origin_hosts: None,
+    });
     if cli.user.is_some() && !matches!(command, Command::Serve { .. }) {
         bail!(
             "--user before a subcommand only applies to 'serve'; pass --user after 'key add-dev'"
         );
     }
+    if cli.allowed_origin_hosts.is_some() && !matches!(command, Command::Serve { .. }) {
+        bail!("--allowed-origin-hosts only applies to 'serve'");
+    }
+    if cli.config.is_some() && !matches!(command, Command::Serve { .. } | Command::Doctor(_)) {
+        bail!("--config only applies to 'serve' and 'doctor'");
+    }
 
     match command {
-        Command::Serve { user: serve_user } => {
+        Command::Serve {
+            user: serve_user,
+            config: serve_config,
+            allowed_origin_hosts: serve_hosts,
+        } => {
             let user = serve_user
                 .or(cli.user)
                 .or_else(|| std::env::var("USER").ok())
@@ -281,10 +310,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 bail!("user identity must be provided via --user or $USER");
             };
 
+            let explicit_config = serve_config.or(cli.config).or_else(env_server_config);
+            let cli_hosts = serve_hosts
+                .or(cli.allowed_origin_hosts)
+                .or_else(env_allowed_origin_hosts);
             let allowed_origin_hosts = load_allowed_origin_hosts(
                 &cli.db,
-                cli.config.as_deref(),
-                &cli.allowed_origin_hosts,
+                explicit_config.as_deref(),
+                cli_hosts.as_deref(),
             )?;
             let mut store = Store::open(&cli.db)
                 .with_context(|| format!("failed to open database at '{}'", cli.db.display()))?;
@@ -485,10 +518,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             write_stdout_text(&output)?;
         }
         Command::Doctor(doctor_args) => {
+            let explicit_config = doctor_args.config.or(cli.config).or_else(env_server_config);
             let report = run_doctor(&DoctorOptions {
                 db: cli.db,
                 repos_dir: cli.repos_dir,
                 authorized_keys: doctor_args.authorized_keys,
+                config: explicit_config,
             });
             write_stdout_text(&report.format_report())?;
             if report.has_failures() {
@@ -508,5 +543,90 @@ fn main() -> ExitCode {
             eprintln!("lored: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_empty_allowed_origin_hosts_distinct_from_omitted() {
+        let omitted = Cli::try_parse_from(["lored", "--user", "alice"]).unwrap();
+        assert_eq!(omitted.allowed_origin_hosts, None);
+
+        let cleared =
+            Cli::try_parse_from(["lored", "--user", "alice", "--allowed-origin-hosts", ""])
+                .unwrap();
+        assert_eq!(cleared.allowed_origin_hosts, Some(vec![String::new()]));
+
+        let explicit_serve = Cli::try_parse_from([
+            "lored",
+            "serve",
+            "--config",
+            "/tmp/lored.toml",
+            "--allowed-origin-hosts",
+            "a.example,b.example",
+            "--allowed-origin-hosts",
+            "c.example",
+        ])
+        .unwrap();
+        match explicit_serve.command {
+            Some(Command::Serve {
+                config,
+                allowed_origin_hosts,
+                ..
+            }) => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/lored.toml")));
+                assert_eq!(
+                    allowed_origin_hosts,
+                    Some(vec![
+                        "a.example".to_string(),
+                        "b.example".to_string(),
+                        "c.example".to_string(),
+                    ])
+                );
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_accepts_config_on_doctor_before_or_after_subcommand() {
+        let after = Cli::try_parse_from(["lored", "doctor", "--config", "/tmp/a.toml"]).unwrap();
+        match after.command {
+            Some(Command::Doctor(args)) => {
+                assert_eq!(args.config, Some(PathBuf::from("/tmp/a.toml")))
+            }
+            other => panic!("expected Doctor, got {other:?}"),
+        }
+
+        let before = Cli::try_parse_from(["lored", "--config", "/tmp/b.toml", "doctor"]).unwrap();
+        assert_eq!(before.config, Some(PathBuf::from("/tmp/b.toml")));
+        assert!(matches!(before.command, Some(Command::Doctor(_))));
+    }
+
+    #[test]
+    fn run_rejects_serve_only_flags_on_other_subcommands() {
+        let bad_cfg = Cli::try_parse_from(["lored", "--config", "/tmp/x.toml", "digest"]).unwrap();
+        let err = run(bad_cfg).unwrap_err().to_string();
+        assert!(
+            err.contains("--config only applies to 'serve' and 'doctor'"),
+            "{err}"
+        );
+
+        let bad_hosts = Cli::try_parse_from([
+            "lored",
+            "--allowed-origin-hosts",
+            "a.example",
+            "key",
+            "list",
+        ])
+        .unwrap();
+        let err = run(bad_hosts).unwrap_err().to_string();
+        assert!(
+            err.contains("--allowed-origin-hosts only applies to 'serve'"),
+            "{err}"
+        );
     }
 }
