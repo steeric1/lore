@@ -7,7 +7,7 @@ use crate::config::{
 };
 use crate::setup::init::DEFAULT_LORE_DB;
 
-/// Deployment layout matching the four `git-vps` scenarios documented in `docs/deployment.md`.
+/// Deployment layout matching the four `git-vps` scenarios documented in `docs/split-vps.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Layout {
     /// Scenario 1: single `git` user with `sudo` (`/usr/local/bin/lore-hook`, `/etc/lore-hook/id_ed25519`).
@@ -124,7 +124,7 @@ impl Command {
 /// Arguments for `lore-hook init`.
 #[derive(Debug, Clone, Args)]
 pub struct InitArgs {
-    /// Deployment layout matching `docs/deployment.md` Scenarios 1, 2, 3a, and 3b.
+    /// Deployment layout matching `docs/split-vps.md` Scenarios 1, 2, 3a, and 3b.
     #[arg(long, value_enum, default_value_t = Layout::User)]
     pub layout: Layout,
 
@@ -188,7 +188,7 @@ pub struct InitArgs {
 /// Arguments for `lore-hook uninstall`.
 #[derive(Debug, Clone, Args)]
 pub struct UninstallArgs {
-    /// Deployment layout matching `docs/deployment.md` Scenarios 1, 2, 3a, and 3b.
+    /// Deployment layout matching `docs/split-vps.md` Scenarios 1, 2, 3a, and 3b.
     #[arg(long, value_enum, default_value_t = Layout::User)]
     pub layout: Layout,
 
@@ -252,7 +252,7 @@ pub struct InstallHookArgs {
     #[arg(long, requires = "all")]
     pub repos_dir: Option<PathBuf>,
 
-    /// Deployment layout matching `docs/deployment.md` Scenarios 1, 2, 3a, and 3b.
+    /// Deployment layout matching `docs/split-vps.md` Scenarios 1, 2, 3a, and 3b.
     #[arg(long, value_enum, default_value_t = Layout::User)]
     pub layout: Layout,
 
@@ -343,7 +343,7 @@ pub struct DoctorArgs {
     #[arg(long)]
     pub repos_dir: Option<PathBuf>,
 
-    /// Deployment layout matching `docs/deployment.md` Scenarios 1, 2, 3a, and 3b.
+    /// Deployment layout matching `docs/split-vps.md` Scenarios 1, 2, 3a, and 3b.
     #[arg(long, value_enum, default_value_t = Layout::User)]
     pub layout: Layout,
 

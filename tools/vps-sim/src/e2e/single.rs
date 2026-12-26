@@ -1,4 +1,4 @@
-//! Fail-fast 7-step E2E suite for the `single-vps` topology.
+//! Fail-fast 9-step E2E suite for the `single-vps` topology.
 
 use std::fs;
 use std::time::Instant;
@@ -12,6 +12,7 @@ use crate::e2e::common::{
     assert_contains, assert_true, check_batch_mode_fail_fast, check_developer_ssh_identity,
     check_digest_and_wal_backup, check_multi_user_permissions,
 };
+use crate::e2e::single_helpers::{check_lored_hook_and_doctor_helpers, check_lored_key_helpers};
 use crate::paths::{COMPOSE_PROFILE_SINGLE, SERVICE_SINGLE, SimContext};
 
 pub fn run_suite(ctx: &SimContext, opts: &SimOptions) -> Result<()> {
@@ -20,7 +21,7 @@ pub fn run_suite(ctx: &SimContext, opts: &SimOptions) -> Result<()> {
 
     let mut step = |name: &str, f: &mut dyn FnMut() -> Result<()>| -> Result<()> {
         let t0 = Instant::now();
-        println!("\n[{}/7] {name}", passed + 1);
+        println!("\n[{}/9] {name}", passed + 1);
         f()?;
         passed += 1;
         println!("  PASS ({}ms)", t0.elapsed().as_millis());
@@ -418,6 +419,18 @@ pub fn run_suite(ctx: &SimContext, opts: &SimOptions) -> Result<()> {
     step(
         "BatchMode=yes fail-fast (missing LORE_SSH_CONFIG & bad host key)",
         &mut || check_batch_mode_fail_fast(ctx, opts, &lore_bin_str),
+    )?;
+
+    // 8. lored key helpers: --dry-run, add-dev, idempotency, list, real SSH auth, surgical remove.
+    step(
+        "lored key helpers (dry-run, add-dev, idempotency, SSH auth, surgical remove)",
+        &mut || check_lored_key_helpers(ctx, opts, &lore_bin_str),
+    )?;
+
+    // 9. lored hook & doctor helpers: --dry-run, install, doctor, push, custom-hook refusal, uninstall.
+    step(
+        "lored hook & doctor helpers (dry-run, install, doctor, push, refusal, uninstall)",
+        &mut || check_lored_hook_and_doctor_helpers(ctx, opts, &lore_bin_str, &ssh_config_str),
     )?;
 
     println!(

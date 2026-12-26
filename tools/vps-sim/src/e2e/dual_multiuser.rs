@@ -1,4 +1,5 @@
-//! Step 8 E2E check for Scenario 3a (multi-user shared-`$HOME`, no-`sudo` `git-vps` layout).
+//! Step 8 E2E check for Scenario 3a (multi-user shared-`$HOME`, no-`sudo` `git-vps` layout)
+//! driven through `lore-hook` and `lored` setup, diagnostic, and rollback helpers.
 
 use std::ffi::OsString;
 use std::fs;
@@ -18,6 +19,7 @@ use crate::ssh_config::{render_multiuser_git_ssh_config, render_shared_home_post
 const SHARED_HOME: &str = "/srv/shared-home";
 const SHARED_REPOS_DIR: &str = "/srv/shared-home/repos";
 const SHARED_TEAM_BARE: &str = "/srv/shared-home/repos/team.git";
+const SHARED_KNOWN_HOSTS_SENTINEL: &str = "unrelated-shared.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl sentinel";
 
 pub fn check_shared_home_multiuser(
     ctx: &SimContext,
@@ -111,18 +113,18 @@ pub fn check_shared_home_multiuser(
     )
     .context("provision devs group and dev1/dev2 users on git-vps")?;
 
-    // 3. One-time shared setup as non-root `dev1` (matching Scenario 3a docs).
+    // 3. One-time shared setup as non-root `dev1` using `lore-hook init --shared-only`.
     compose_exec(
         ctx,
         opts,
         git_target,
         &[
-            "mkdir -p \"$HOME/.local/bin\" \"$HOME/.lore-hook/keys\" \"$HOME/.ssh\"",
+            "mkdir -p \"$HOME/.local/bin\" \"$HOME/.ssh\"",
             "install -m 0755 /usr/local/bin/lore-hook \"$HOME/.local/bin/lore-hook\"",
-            "chmod 1775 \"$HOME/.lore-hook/keys\"",
             "chmod 0755 \"$HOME/.ssh\"",
-            "ssh-keyscan -p 22 -t ed25519 lore-vps >> \"$HOME/.ssh/known_hosts\"",
-            "chmod 0644 \"$HOME/.ssh/known_hosts\"",
+            &format!(
+                "printf '%s\\n' '{SHARED_KNOWN_HOSTS_SENTINEL}' > \"$HOME/.ssh/known_hosts\" && chmod 0644 \"$HOME/.ssh/known_hosts\""
+            ),
             "printf 'Host *\\n  BatchMode yes\\n' > \"$HOME/.ssh/config\"",
             "chmod 0644 \"$HOME/.ssh/config\"",
             "cat > \"$HOME/.ssh/authorized_keys\"",
@@ -135,19 +137,108 @@ pub fn check_shared_home_multiuser(
             check: true,
         },
     )
-    .context("run Scenario 3a one-time shared setup as dev1")?;
+    .context("prepare shared bin, sentinel known_hosts, config, and authorized_keys as dev1")?;
 
-    // 4. Per-user 0600 hook keys keyed by $(id -un), run as each user.
+    let dry_shared = compose_exec(
+        ctx,
+        opts,
+        git_target,
+        "\"$HOME/.local/bin/lore-hook\" init --layout shared-home --shared-only --host lore@lore-vps --dry-run",
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )?;
+    assert_contains(
+        &dry_shared.stdout,
+        "DRY RUN",
+        "shared-home --shared-only dry-run header",
+    )?;
+    compose_exec(
+        ctx,
+        opts,
+        git_target,
+        "test ! -e \"$HOME/.lore-hook/keys\"",
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("shared-home --shared-only --dry-run must not create keys dir")?;
+
+    compose_exec(
+        ctx,
+        opts,
+        git_target,
+        "\"$HOME/.local/bin/lore-hook\" init --layout shared-home --shared-only --host lore@lore-vps",
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("run Scenario 3a shared-only init as dev1")?;
+
+    let shared_state = compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &[
+            "test \"$(stat -c '%a' \"$HOME/.lore-hook/keys\")\" = \"1775\"",
+            "test \"$(stat -c '%a' \"$HOME/.ssh\")\" = \"755\"",
+            "test \"$(stat -c '%a' \"$HOME/.ssh/known_hosts\")\" = \"644\"",
+            "cat \"$HOME/.ssh/known_hosts\"",
+        ]
+        .join("\n"),
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )?
+    .stdout;
+    assert_contains(
+        &shared_state,
+        SHARED_KNOWN_HOSTS_SENTINEL,
+        "unrelated sentinel preserved in shared known_hosts",
+    )?;
+    assert_contains(
+        &shared_state,
+        "lore:managed:v1 kind=known-hosts host=lore-vps",
+        "Lore-managed lore-vps entry pinned in shared known_hosts",
+    )?;
+
+    // 4. Per-user 0600 hook keys via `lore-hook init --layout shared-home --user-only`.
     let mut hook_pubs = Vec::new();
     for user in ["dev1", "dev2"] {
-        let res = compose_exec(
+        let init_res = compose_exec(
+            ctx,
+            opts,
+            git_target,
+            "\"$HOME/.local/bin/lore-hook\" init --layout shared-home --user-only --host lore@lore-vps",
+            ExecOptions {
+                user: Some(user),
+                stdin_text: None,
+                check: true,
+            },
+        )
+        .with_context(|| format!("run lore-hook init --user-only as {user}"))?;
+        assert_contains(
+            &init_res.stdout,
+            &format!("lored key add-hook --db {REMOTE_DB} --label git-vps-{user} --pubkey-stdin"),
+            &format!("printed lored key add-hook command for {user}"),
+        )?;
+
+        let pub_res = compose_exec(
             ctx,
             opts,
             git_target,
             &[
                 "USER_NAME=\"$(id -un)\"",
-                "ssh-keygen -q -t ed25519 -N '' -C \"lore-hook-${USER_NAME}@git-vps\" -f \"$HOME/.lore-hook/keys/${USER_NAME}.ed25519\"",
-                "chmod 0600 \"$HOME/.lore-hook/keys/${USER_NAME}.ed25519\"",
+                "test \"$(stat -c '%a' \"$HOME/.lore-hook/keys/${USER_NAME}.ed25519\")\" = \"600\"",
+                "test \"$(stat -c '%a' \"$HOME/.lore-hook/keys/${USER_NAME}.ed25519.pub\")\" = \"644\"",
                 "cat \"$HOME/.lore-hook/keys/${USER_NAME}.ed25519.pub\"",
             ]
             .join("\n"),
@@ -157,8 +248,8 @@ pub fn check_shared_home_multiuser(
                 check: true,
             },
         )
-        .with_context(|| format!("generate per-user lore-hook key as {user}"))?;
-        hook_pubs.push(res.stdout.trim().to_string());
+        .with_context(|| format!("verify per-user key modes and read pubkey as {user}"))?;
+        hook_pubs.push(pub_res.stdout.trim().to_string());
     }
 
     // 5. Verify sticky-bit 1775 directory + 0600 key isolation as dev2.
@@ -202,44 +293,105 @@ pub fn check_shared_home_multiuser(
         ),
     )?;
 
-    // 7. Register both dev1 and dev2 hook .pub keys in lore-vps authorized_keys (preserving 0600).
-    let append_lines = format!(
-        "restrict,command=\"/usr/local/bin/lored ingest-push --db {REMOTE_DB}\" {}\n\
-         restrict,command=\"/usr/local/bin/lored ingest-push --db {REMOTE_DB}\" {}\n",
-        hook_pubs[0], hook_pubs[1]
-    );
-    compose_exec(
-        ctx,
-        opts,
-        lore_target,
-        "cat >> /var/lib/lore/.ssh/authorized_keys && chown lore:lore /var/lib/lore/.ssh/authorized_keys && chmod 0600 /var/lib/lore/.ssh/authorized_keys",
-        ExecOptions {
-            user: None,
-            stdin_text: Some(&append_lines),
-            check: true,
-        },
-    )
-    .context("append dev1 and dev2 hook keys to lore-vps authorized_keys")?;
+    // 7. Register both dev1 and dev2 hook .pub keys on lore-vps via `lored key add-hook` (as lore).
+    for (user, pub_key) in ["dev1", "dev2"].iter().zip(hook_pubs.iter()) {
+        let pub_stdin = format!("{pub_key}\n");
+        compose_exec(
+            ctx,
+            opts,
+            lore_target,
+            &format!("lored key add-hook --db {REMOTE_DB} --label git-vps-{user} --pubkey-stdin"),
+            ExecOptions {
+                user: Some("lore"),
+                stdin_text: Some(&pub_stdin),
+                check: true,
+            },
+        )
+        .with_context(|| format!("register {user} hook key via lored key add-hook"))?;
+    }
 
-    // 8. Initialize shared bare repo team.git as dev1 with Scenario 3a hook (--ssh-config /dev/null).
-    let hook_with_dev_null = render_shared_home_post_receive_hook(true);
+    // 8. Initialize shared bare repo team.git as dev1 and install hook via `lore-hook install-hook`.
     compose_exec(
         ctx,
         opts,
         git_target,
-        &[
-            format!("git init --bare --shared=group --initial-branch=main {SHARED_TEAM_BARE}"),
-            format!("cat > {SHARED_TEAM_BARE}/hooks/post-receive"),
-            format!("chmod 0755 {SHARED_TEAM_BARE}/hooks/post-receive"),
-        ]
-        .join("\n"),
+        &format!("git init --bare --shared=group --initial-branch=main {SHARED_TEAM_BARE}"),
         ExecOptions {
             user: Some("dev1"),
-            stdin_text: Some(&hook_with_dev_null),
+            stdin_text: None,
             check: true,
         },
     )
     .context("init shared bare repo team.git as dev1")?;
+
+    let dry_hook = compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &format!(
+            "\"$HOME/.local/bin/lore-hook\" install-hook --layout shared-home --host lore@lore-vps {SHARED_TEAM_BARE} --dry-run"
+        ),
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )?;
+    assert_contains(
+        &dry_hook.stdout,
+        "DRY RUN",
+        "shared-home install-hook dry-run header",
+    )?;
+    compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &format!("test ! -e {SHARED_TEAM_BARE}/hooks/post-receive"),
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("shared-home install-hook --dry-run must not create hook")?;
+
+    compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &format!(
+            "\"$HOME/.local/bin/lore-hook\" install-hook --layout shared-home --host lore@lore-vps {SHARED_TEAM_BARE}"
+        ),
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("install shared-home post-receive hook via lore-hook install-hook")?;
+
+    let installed_hook = compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &format!("cat {SHARED_TEAM_BARE}/hooks/post-receive"),
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )?
+    .stdout;
+    assert_contains(
+        &installed_hook,
+        "layout=shared-home",
+        "shared-home hook marker layout",
+    )?;
+    assert_contains(
+        &installed_hook,
+        "--ssh-config /dev/null",
+        "shared-home hook emits --ssh-config /dev/null",
+    )?;
 
     // 9. Clone as dev1, push initial commit, add dev2 remote, and create #3 in team.
     let team_work_dir = ctx.paths.work_dir.join("team");
@@ -386,6 +538,35 @@ pub fn check_shared_home_multiuser(
         "dubious ownership error before safe.directory",
     )?;
 
+    // Also verify `lore-hook doctor` as dev2 (without --ssh-config /dev/null) flags both traps.
+    let bad_doctor = compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &format!(
+            "\"$HOME/.local/bin/lore-hook\" doctor --layout shared-home --host lore@lore-vps {SHARED_TEAM_BARE}"
+        ),
+        ExecOptions {
+            user: Some("dev2"),
+            stdin_text: None,
+            check: false,
+        },
+    )?;
+    assert_true(
+        bad_doctor.exit_code != 0,
+        "expected lore-hook doctor as dev2 to fail before safe.directory and without --ssh-config /dev/null",
+    )?;
+    assert_contains(
+        &bad_doctor.stdout,
+        "is not in Git safe.directory",
+        "doctor flags missing safe.directory",
+    )?;
+    assert_contains(
+        &bad_doctor.stdout,
+        "Bad owner or permissions on /srv/shared-home/.ssh/config",
+        "doctor flags foreign-owned ~/.ssh/config",
+    )?;
+
     compose_exec(
         ctx,
         opts,
@@ -451,23 +632,53 @@ pub fn check_shared_home_multiuser(
         format!("commit {no_safe_sha} should not be linked when hook hit bad ~/.ssh/config"),
     )?;
 
-    // 12. Restore --ssh-config /dev/null and verify clean pushes from both dev1 and dev2.
+    // 12. Restore helper-managed hook (--ssh-config /dev/null), run doctor, and push as dev1/dev2.
     compose_exec(
         ctx,
         opts,
         git_target,
-        &[
-            format!("cat > {SHARED_TEAM_BARE}/hooks/post-receive"),
-            format!("chmod 0755 {SHARED_TEAM_BARE}/hooks/post-receive"),
-        ]
-        .join("\n"),
+        &format!(
+            "\"$HOME/.local/bin/lore-hook\" install-hook --layout shared-home --force --host lore@lore-vps {SHARED_TEAM_BARE}"
+        ),
         ExecOptions {
             user: Some("dev1"),
-            stdin_text: Some(&hook_with_dev_null),
+            stdin_text: None,
             check: true,
         },
     )
-    .context("restore hook with --ssh-config /dev/null")?;
+    .context("restore helper-managed shared-home hook with --force")?;
+
+    for user in ["dev1", "dev2"] {
+        let doc = compose_exec(
+            ctx,
+            opts,
+            git_target,
+            &format!(
+                "\"$HOME/.local/bin/lore-hook\" doctor --layout shared-home --host lore@lore-vps --ssh-config /dev/null --check-connectivity {SHARED_TEAM_BARE}"
+            ),
+            ExecOptions {
+                user: Some(user),
+                stdin_text: None,
+                check: true,
+            },
+        )
+        .with_context(|| format!("run lore-hook doctor --check-connectivity as {user}"))?;
+        assert_contains(
+            &doc.stdout,
+            "0 failed",
+            &format!("doctor 0 failed for {user}"),
+        )?;
+        assert_contains(
+            &doc.stdout,
+            "[PASS] connectivity",
+            &format!("doctor connectivity pass for {user}"),
+        )?;
+        assert_contains(
+            &doc.stdout,
+            "0 writes",
+            &format!("doctor connectivity 0 writes for {user}"),
+        )?;
+    }
 
     fs::write(
         team_work_dir.join("README.md"),
@@ -618,6 +829,121 @@ pub fn check_shared_home_multiuser(
         &show3_after_dev2.stdout,
         &format!("commit `{dev2_sha}`"),
         "dev2 linked commit SHA",
+    )?;
+
+    // 13. Clean surgical rollback across both hosts.
+    compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &format!(
+            "\"$HOME/.local/bin/lore-hook\" uninstall-hook {SHARED_TEAM_BARE} && test ! -e {SHARED_TEAM_BARE}/hooks/post-receive"
+        ),
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("uninstall shared-home hook as dev1")?;
+
+    compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &[
+            "\"$HOME/.local/bin/lore-hook\" uninstall --layout shared-home --user-only",
+            "test ! -e \"$HOME/.lore-hook/keys/dev2.ed25519\"",
+            "test ! -e \"$HOME/.lore-hook/keys/dev2.ed25519.pub\"",
+            "test -f \"$HOME/.lore-hook/keys/dev1.ed25519\"",
+            "test -f \"$HOME/.ssh/known_hosts\"",
+        ]
+        .join("\n"),
+        ExecOptions {
+            user: Some("dev2"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("uninstall dev2 keypair with --user-only leaving dev1 and known_hosts intact")?;
+
+    compose_exec(
+        ctx,
+        opts,
+        git_target,
+        &[
+            "\"$HOME/.local/bin/lore-hook\" uninstall --layout shared-home --host lore@lore-vps",
+            "test ! -e \"$HOME/.lore-hook/keys/dev1.ed25519\"",
+            "test ! -e \"$HOME/.lore-hook/keys/dev1.ed25519.pub\"",
+        ]
+        .join("\n"),
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("uninstall dev1 keypair and Lore-managed shared known_hosts entry")?;
+
+    let kh_after_rb = compose_exec(
+        ctx,
+        opts,
+        git_target,
+        "cat \"$HOME/.ssh/known_hosts\"",
+        ExecOptions {
+            user: Some("dev1"),
+            stdin_text: None,
+            check: true,
+        },
+    )
+    .context("read shared known_hosts after rollback")?
+    .stdout;
+    assert_true(
+        !kh_after_rb.contains("lore:managed:v1 kind=known-hosts host=lore-vps"),
+        "Lore-managed lore-vps entry must be removed from shared known_hosts",
+    )?;
+    assert_contains(
+        &kh_after_rb,
+        SHARED_KNOWN_HOSTS_SENTINEL,
+        "unrelated sentinel survived shared-home rollback",
+    )?;
+
+    for user in ["dev1", "dev2"] {
+        compose_exec(
+            ctx,
+            opts,
+            lore_target,
+            &format!("lored key remove --hook git-vps-{user}"),
+            ExecOptions {
+                user: Some("lore"),
+                stdin_text: None,
+                check: true,
+            },
+        )
+        .with_context(|| format!("remove git-vps-{user} hook key from lore-vps"))?;
+    }
+    let ak_after_rb = compose_exec(
+        ctx,
+        opts,
+        lore_target,
+        "MODE=\"$(stat -c '%a' /var/lib/lore/.ssh/authorized_keys)\" && test \"$MODE\" = \"600\" && cat /var/lib/lore/.ssh/authorized_keys",
+        ExecOptions {
+            user: Some("lore"),
+            stdin_text: None,
+            check: true,
+        },
+    )?
+    .stdout;
+    assert_true(
+        !ak_after_rb.contains("git-vps-dev1") && !ak_after_rb.contains("git-vps-dev2"),
+        "removed shared-home hook keys must not remain in authorized_keys",
+    )?;
+    assert_contains(&ak_after_rb, "--user alice", "alice survived 3a rollback")?;
+    assert_contains(&ak_after_rb, "--user bob", "bob survived 3a rollback")?;
+    assert_contains(
+        &ak_after_rb,
+        "lored ingest-push",
+        "fixture hook key survived 3a rollback",
     )?;
 
     Ok(())

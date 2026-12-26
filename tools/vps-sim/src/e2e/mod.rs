@@ -2,8 +2,10 @@
 
 mod common;
 mod dual;
+mod dual_helpers;
 mod dual_multiuser;
 mod single;
+mod single_helpers;
 
 use anyhow::Result;
 

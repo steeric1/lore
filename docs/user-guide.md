@@ -302,7 +302,7 @@ Press `y` in Thread View to copy `Refs #<id>` to your clipboard. `lore` emits an
 - **Windows:** `clip`
 - **Linux/Unix:** `wl-copy` (when `WAYLAND_DISPLAY` is set), then `xclip -selection clipboard` or `xsel --clipboard --input` (when `DISPLAY` is set)
 
-When pushed to a bare repo configured with `lored ingest-hook` (see [deployment.md](./deployment.md)), commit messages are matched case-insensitively with word boundaries:
+When pushed to a bare repo configured with `lored ingest-hook` (single-VPS; see [deployment.md](./deployment.md)) or `lore-hook` (split-VPS; see [split-vps.md](./split-vps.md)), commit messages are matched case-insensitively with word boundaries:
 
 | Action | Keywords | Effect |
 | :--- | :--- | :--- |
@@ -315,7 +315,7 @@ If the same commit references the same `#ID` with both `refs` and `fixes`, `fixe
 
 ## Read-Only Web Companion (`lore-web`)
 
-`lore-web` is an optional, strictly read-only, mobile-first web UI backed by the same SQLite database (zero JavaScript, zero external assets, automatic dark/light theme via `prefers-color-scheme`). See [DESIGN.md](../DESIGN.md) for the visual specification and [deployment.md](./deployment.md#optional-read-only-web-companion-lore-web) for hosting behind a reverse proxy.
+`lore-web` is an optional, strictly read-only, mobile-first web UI backed by the same SQLite database (zero JavaScript, zero external assets, automatic dark/light theme via `prefers-color-scheme`). See [DESIGN.md](../DESIGN.md) for the visual specification and [operations.md](./operations.md#optional-read-only-web-companion-lore-web) for hosting behind a reverse proxy.
 
 - **List View (`/`):** Supports plain `GET` query filters and full-text search: `repo`, `status` (`open`, `closed`, `all`), `kind` (`all`, `issue`, `discussion`), `tag`, `q` (FTS5), and `page` (`25` items per page). Active filters are preserved across pagination and thread links.
 - **Thread View (`/items/{id}`):** Preserves the originating list filters in `← Back to list` (`?back=...`), renders sanitized Markdown with `syntect`-highlighted fenced code blocks and bordered `@ref` cards (plus optional staleness badges when `--repos-dir` is configured), commit links, comments, and `created`/conditional `updated` timestamps matching TUI rules.

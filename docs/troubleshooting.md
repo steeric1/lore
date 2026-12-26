@@ -4,16 +4,33 @@ Common failures, root causes, and concrete fixes grounded in `lore`, `lored`, an
 
 Back to [README.md](../README.md).
 
-## Using `-v` / `--verbose` for Diagnostics
+## First-Line Diagnostics (`doctor` + `-v`)
 
-Start here whenever diagnosing config, SSH, protocol, clipboard, `@ref`, or staleness issues:
+Start here before digging into logs manually:
 
-```bash
-lore -v ls --all-repos
-lore -v                  # press L in the TUI to open the Verbose Log modal
-```
+- **On the VPS / `lore-vps`:** checks DB/WAL writability, `PRAGMA quick_check`, `git`, `--repos-dir` hooks, and `.ssh`/`authorized_keys` permissions & binaries (strictly read-only):
+  ```bash
+  sudo -u lore lored doctor \
+    --db /var/lib/lore/lore.db \
+    --repos-dir /srv/git \
+    --authorized-keys /var/lib/lore/.ssh/authorized_keys
+  # (Omit --repos-dir on split-VPS lore-vps.)
+  ```
+- **On `git-vps` (split-VPS):** checks `git`, `ssh`, key/dir permissions, UID ownership, `known_hosts`, `~/.ssh/config` ownership hazards, `safe.directory`, hook integrity, and optionally probes `lored ingest-push` with zero writes:
+  ```bash
+  sudo -u git lore-hook doctor \
+    --layout system \
+    --host lore@lore-vps.example.com \
+    --check-connectivity \
+    /srv/git/billing.git
+  ```
+- **On developer workstations:** trace config source, `ssh` argv, NDJSON wire traffic, latency, remote `stderr`, editor, clipboard, and `@ref` resolution:
+  ```bash
+  lore -v ls --all-repos
+  lore -v                  # press L in the TUI to open the Verbose Log modal
+  ```
 
-Verbose output logs the winning config source (`LORE_LOCAL_CMD`, `LORE_HOST`, or `config.toml`, plus `LORE_SSH_CONFIG` when set), exact `ssh` argv (including `-F <path>`), detected Git context, raw NDJSON requests/responses with round-trip latency, remote `stderr`, editor invocations, clipboard attempts, `@ref` resolution, and staleness timings. In CLI mode, logs go strictly to `stderr` so `stdout` stays clean.
+Verbose output logs strictly to `stderr` in CLI mode so `stdout` stays clean.
 
 ---
 
@@ -82,7 +99,7 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
    lore --version
    ssh -T -o BatchMode=yes lore@vps.example.com --version  # if no forced command
    ```
-2. Upgrade the mismatched binary following the atomic upgrade procedure in [deployment.md](./deployment.md#safe-upgrade-procedure-protocol_version-changes).
+2. Upgrade the mismatched binary following the atomic upgrade procedure in [operations.md](./operations.md#safe-upgrade-procedure).
 
 ---
 
@@ -93,7 +110,8 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 **Cause:** SQLite WAL mode requires write permission on the **directory** containing `lore.db` (to create/update `lore.db-wal` and `lore.db-shm`), not just the `.db` file. NFS/network filesystems also break WAL shared-memory locking.
 
 **Fix:**
-1. Check ownership and permissions on `/var/lib/lore` and its files:
+1. Run `sudo -u lore lored doctor --db /var/lib/lore/lore.db --authorized-keys /var/lib/lore/.ssh/authorized_keys` (add `--repos-dir /srv/git` on single-VPS) to pinpoint directory/file permission errors immediately.
+2. Check ownership and permissions on `/var/lib/lore` and its files:
    ```bash
    ls -la /var/lib/lore
    ```
@@ -111,6 +129,7 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 **Symptoms:** Pushing a commit with `Fixes #42` succeeds, but `#42` stays open and has no commit link.
 
 **Checks:**
+0. Run `sudo -u lore lored doctor --db /var/lib/lore/lore.db --repos-dir /srv/git` and verify `repos-dir` counts your hook as Lore-managed (or re-install via `lored hook install`).
 1. **Executable bit:** `ls -l /srv/git/<repo>.git/hooks/post-receive` must show `-rwxr-xr-x`. Fix with `chmod 0755`.
 2. **Matching `--db` path:** Verify the hook points to the exact same `--db` file as `authorized_keys`.
 3. **Matching repo name:** `basename "$(pwd)" .git` must match `items.repo`. If a bare repo directory is named differently, hardcode `--repo <name>` in that hook.
@@ -122,7 +141,7 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 
 ## Split-VPS `lore-hook` & `lored ingest-push` Failures
 
-`lore-hook` always exits `0` so it never blocks `git push`, surfacing diagnostics on `stderr` (`remote: lore-hook: warning: ...`). See [deployment.md](./deployment.md#split-vps-deployment-git-vps--lore-vps) for single-user, no-`sudo`, and multi-user setup layouts.
+`lore-hook` always exits `0` so it never blocks `git push`, surfacing diagnostics on `stderr` (`remote: lore-hook: warning: ...`). Run `lore-hook doctor --check-connectivity` on `git-vps` first to diagnose key/directory permissions, UID ownership, `known_hosts`, `~/.ssh/config` hazards, `safe.directory`, hook integrity, and SSH auth in one shot. See [split-vps.md](./split-vps.md) for single-user, no-`sudo`, and multi-user setup layouts.
 
 | Symptom | Cause & Fix |
 | :--- | :--- |
