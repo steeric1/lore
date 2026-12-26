@@ -86,6 +86,7 @@ impl LoredProcess {
             Response::HelloOk {
                 server_version,
                 user,
+                ..
             } => {
                 assert_eq!(server_version, PROTOCOL_VERSION);
                 user
@@ -1686,4 +1687,164 @@ fn ingest_push_over_ndjson_stdio_and_repo_restriction() {
     assert_eq!(d2.item.updated_at, reopened_updated_at);
     assert_eq!(d2.commit_links.len(), 1);
     assert!(proc.finish().success());
+}
+
+#[test]
+fn hello_ok_allowed_origin_hosts_config_and_overrides() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+
+    // 1. Default: no lored.toml, no flag -> empty list omitted from wire JSON.
+    let mut default_proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    let default_raw = default_proc.send_raw_line(&format!(
+        r#"{{"req_id":1,"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#
+    ));
+    assert_eq!(
+        default_raw.payload,
+        Response::HelloOk {
+            server_version: PROTOCOL_VERSION,
+            user: "alice".to_string(),
+            allowed_origin_hosts: vec![],
+        }
+    );
+    assert!(default_proc.finish().success());
+
+    // Confirm raw stdout omits the field when empty.
+    let mut raw_check = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .args(["--user", "alice"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn raw lored");
+    {
+        let mut stdin = raw_check.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"req_id":1,"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = raw_check.wait_with_output().expect("wait raw lored");
+    assert!(out.status.success());
+    let stdout_str = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout_str.contains("allowed_origin_hosts"), "{stdout_str}");
+
+    // 2. `<db_dir>/lored.toml` advertises normalized hosts.
+    let cfg_path = dir.path().join("lored.toml");
+    std::fs::write(
+        &cfg_path,
+        "allowed_origin_hosts = [\" Git-VPS.Example.com \", \"\", \"git-vps.example.com\", \"code.corp\"]\n",
+    )
+    .unwrap();
+    let mut cfg_proc = LoredProcess::spawn(&db_path, "alice", None, false);
+    let cfg_resp = cfg_proc.call(Request::Hello {
+        protocol_version: PROTOCOL_VERSION,
+    });
+    assert_eq!(
+        cfg_resp.payload,
+        Response::HelloOk {
+            server_version: PROTOCOL_VERSION,
+            user: "alice".to_string(),
+            allowed_origin_hosts: vec!["git-vps.example.com".to_string(), "code.corp".to_string()],
+        }
+    );
+    assert!(cfg_proc.finish().success());
+
+    // 3. CLI `--allowed-origin-hosts` overrides `lored.toml`.
+    let mut cli_child = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .args([
+            "--allowed-origin-hosts",
+            "Cli.Example.com,alt.example.com",
+            "--allowed-origin-hosts",
+            "cli.example.com",
+            "--user",
+            "alice",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn cli lored");
+    {
+        let mut stdin = cli_child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"req_id":1,"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let cli_out = cli_child.wait_with_output().expect("wait cli lored");
+    assert!(cli_out.status.success());
+    let cli_env: ResponseEnvelope =
+        decode_ndjson_line(String::from_utf8_lossy(&cli_out.stdout).trim()).unwrap();
+    assert_eq!(
+        cli_env.payload,
+        Response::HelloOk {
+            server_version: PROTOCOL_VERSION,
+            user: "alice".to_string(),
+            allowed_origin_hosts: vec![
+                "cli.example.com".to_string(),
+                "alt.example.com".to_string(),
+            ],
+        }
+    );
+
+    // 4. Env `LORE_ALLOWED_ORIGIN_HOSTS` overrides `lored.toml`.
+    let mut env_child = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .env("LORE_ALLOWED_ORIGIN_HOSTS", "Env.Corp, second.corp")
+        .args(["--user", "alice"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn env lored");
+    {
+        let mut stdin = env_child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"req_id":1,"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let env_out = env_child.wait_with_output().expect("wait env lored");
+    assert!(env_out.status.success());
+    let env_env: ResponseEnvelope =
+        decode_ndjson_line(String::from_utf8_lossy(&env_out.stdout).trim()).unwrap();
+    assert_eq!(
+        env_env.payload,
+        Response::HelloOk {
+            server_version: PROTOCOL_VERSION,
+            user: "alice".to_string(),
+            allowed_origin_hosts: vec!["env.corp".to_string(), "second.corp".to_string()],
+        }
+    );
+
+    // 5. Missing explicit `--config` fails non-zero.
+    let missing_cfg = dir.path().join("does-not-exist.toml");
+    let bad_explicit = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--config")
+        .arg(&missing_cfg)
+        .args(["--user", "alice"])
+        .output()
+        .expect("run missing config");
+    assert!(!bad_explicit.status.success());
+
+    // 6. Invalid TOML in default `<db_dir>/lored.toml` fails non-zero.
+    std::fs::write(&cfg_path, "allowed_origin_hosts = [broken").unwrap();
+    let bad_toml = Command::new(env!("CARGO_BIN_EXE_lored"))
+        .arg("--db")
+        .arg(&db_path)
+        .args(["--user", "alice"])
+        .output()
+        .expect("run bad toml");
+    assert!(!bad_toml.status.success());
 }

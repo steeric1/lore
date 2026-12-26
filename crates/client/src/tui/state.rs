@@ -16,8 +16,9 @@ use lore_protocol::{
 use ratatui::layout::{Position, Rect};
 
 use crate::clipboard::CopyMethod;
+use crate::config::effective_allowed_origin_hosts;
 use crate::editor::DraftFile;
-use crate::git::GitContext;
+use crate::git::{GitContext, IgnoredGitRepo, origin_matches_allowed_hosts};
 use crate::transport::CreateItemParams;
 use crate::tui::highlight::collect_ordered_code_refs;
 use crate::tui::search::{has_any_match, parse_search_terms};
@@ -662,6 +663,11 @@ pub struct App {
     pending_refresh: Option<PendingRefresh>,
     pending_reconnect: bool,
     pending_verbose_mirror: Vec<VerboseLogEntry>,
+    unfiltered_git_ctx: Option<GitContext>,
+    origin_host: Option<String>,
+    canonical_origin_host: Option<String>,
+    client_allowed_origin_hosts: Vec<String>,
+    server_allowed_origin_hosts: Vec<String>,
     last_preview_burst: Option<(u8, Instant)>,
     last_mouse_scroll: Option<(MouseScrollTarget, MouseScrollDir, Instant)>,
     next_seq: u64,
@@ -686,6 +692,7 @@ impl App {
             None => (View::List, None),
         };
 
+        let unfiltered_git_ctx = git_ctx.clone();
         Self {
             git_ctx,
             local_repo,
@@ -719,6 +726,11 @@ impl App {
             pending_refresh: None,
             pending_reconnect: false,
             pending_verbose_mirror: Vec::new(),
+            unfiltered_git_ctx,
+            origin_host: None,
+            canonical_origin_host: None,
+            client_allowed_origin_hosts: Vec::new(),
+            server_allowed_origin_hosts: Vec::new(),
             last_preview_burst: None,
             last_mouse_scroll: None,
             next_seq: 1,
@@ -734,6 +746,61 @@ impl App {
     pub fn with_verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
+    }
+
+    /// Configures client-side `allowed_origin_hosts` and the detected repo's origin metadata.
+    pub fn with_origin_policy(
+        mut self,
+        origin_host: Option<String>,
+        canonical_origin_host: Option<String>,
+        client_allowed_origin_hosts: Vec<String>,
+    ) -> Self {
+        self.origin_host = origin_host;
+        self.canonical_origin_host = canonical_origin_host;
+        self.client_allowed_origin_hosts = client_allowed_origin_hosts;
+        self.apply_origin_policy(false);
+        self
+    }
+
+    fn apply_origin_policy(&mut self, log_change: bool) {
+        let Some(unfiltered) = self.unfiltered_git_ctx.clone() else {
+            return;
+        };
+        let (effective_hosts, source) = effective_allowed_origin_hosts(
+            &self.server_allowed_origin_hosts,
+            &self.client_allowed_origin_hosts,
+        );
+        let allowed = origin_matches_allowed_hosts(
+            self.origin_host.as_deref(),
+            self.canonical_origin_host.as_deref(),
+            effective_hosts,
+        );
+
+        if allowed {
+            if self.git_ctx.is_none() && !self.items_loaded {
+                let repo_name = unfiltered.repo_name.clone();
+                self.git_ctx = Some(unfiltered);
+                self.local_repo = Some(repo_name.clone());
+                self.filter.scope = RepoScope::CurrentRepo(repo_name);
+            }
+        } else {
+            let was_active = self.git_ctx.is_some();
+            self.git_ctx = None;
+            self.local_repo = None;
+            self.filter.scope = RepoScope::AllRepos;
+            if log_change && was_active {
+                let ignored = IgnoredGitRepo {
+                    repo_name: unfiltered.repo_name,
+                    origin_host: self.origin_host.clone(),
+                    canonical_host: self.canonical_origin_host.clone(),
+                    source,
+                };
+                self.log_verbose(
+                    LogKind::Info,
+                    format!("git: {}", ignored.format_ignored_log()),
+                );
+            }
+        }
     }
 
     /// Seeds pre-collected startup log entries into the modal without queuing them for mirroring.
@@ -2218,6 +2285,11 @@ impl App {
                 if self.verbose {
                     self.verbose_log.push_entry(entry);
                 }
+                Vec::new()
+            }
+            WorkerEvent::ServerAllowedOriginHosts(hosts) => {
+                self.server_allowed_origin_hosts = hosts;
+                self.apply_origin_policy(true);
                 Vec::new()
             }
             WorkerEvent::Connected {
@@ -4879,5 +4951,67 @@ mod tests {
         let r3 = app.handle_mouse(e3, ts3);
         assert!(r3.is_empty());
         assert_eq!(app.preview.pending_fetch, Some((4, ts3 + PREVIEW_DEBOUNCE)));
+    }
+
+    #[test]
+    fn origin_policy_client_filter_and_server_override() {
+        // 1. Client policy filters out non-matching repo -> All Repos + blank draft repo.
+        let mut app = App::new(Some(sample_git_ctx("ripgrep")), None).with_origin_policy(
+            Some("github.com".to_string()),
+            None,
+            vec!["git-vps.example.com".to_string()],
+        );
+        assert!(app.git_ctx.is_none());
+        assert_eq!(app.local_repo, None);
+        assert_eq!(app.filter.scope, RepoScope::AllRepos);
+        let _ = app.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".to_string(),
+            server_version: 1,
+        });
+        let _ = app.handle_key(key(KeyCode::Char('n')));
+        assert!(matches!(
+            app.take_ui_action(),
+            Some(UiAction::OpenEditor {
+                kind: DraftKind::NewItem { default_repo, branch, commit_sha }
+            }) if default_repo.is_empty() && branch.is_none() && commit_sha.is_none()
+        ));
+
+        // 2. Server policy overrides empty client list before Connected fetches list.
+        let mut srv_blocks = App::new(Some(sample_git_ctx("ripgrep")), None)
+            .with_verbose(true)
+            .with_origin_policy(Some("github.com".to_string()), None, vec![]);
+        assert_eq!(
+            srv_blocks.filter.scope,
+            RepoScope::CurrentRepo("ripgrep".to_string())
+        );
+        let _ = srv_blocks.handle_worker_event(WorkerEvent::ServerAllowedOriginHosts(vec![
+            "git-vps.example.com".to_string(),
+        ]));
+        assert!(srv_blocks.git_ctx.is_none());
+        assert_eq!(srv_blocks.filter.scope, RepoScope::AllRepos);
+        let reqs = srv_blocks.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".to_string(),
+            server_version: 1,
+        });
+        assert!(matches!(
+            reqs.as_slice(),
+            [WorkerRequest::ListItems { filter, .. }] if filter.repo.is_none()
+        ));
+
+        // 3. Server policy overrides stricter client list and restores repo scope.
+        let mut srv_allows = App::new(Some(sample_git_ctx("billing")), None).with_origin_policy(
+            Some("mygit".to_string()),
+            Some("git-vps.example.com".to_string()),
+            vec!["other.example.com".to_string()],
+        );
+        assert_eq!(srv_allows.filter.scope, RepoScope::AllRepos);
+        let _ = srv_allows.handle_worker_event(WorkerEvent::ServerAllowedOriginHosts(vec![
+            "git-vps.example.com".to_string(),
+        ]));
+        assert_eq!(srv_allows.local_repo.as_deref(), Some("billing"));
+        assert_eq!(
+            srv_allows.filter.scope,
+            RepoScope::CurrentRepo("billing".to_string())
+        );
     }
 }

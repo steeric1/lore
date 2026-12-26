@@ -128,6 +128,7 @@ pub enum WorkerRequest {
 /// Events emitted by the background worker back to the UI thread.
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
+    ServerAllowedOriginHosts(Vec<String>),
     Connected {
         user: String,
         server_version: u32,
@@ -262,9 +263,15 @@ fn connect_into(
     target: &TransportTarget,
     emitter: &EventEmitter,
     sink: Option<VerboseSink>,
+    had_server_hosts: &mut bool,
 ) -> Option<SshClient> {
     match SshClient::connect_with_sink(target, sink) {
         Ok(client) => {
+            let server_hosts = client.allowed_origin_hosts().to_vec();
+            if !server_hosts.is_empty() || *had_server_hosts {
+                *had_server_hosts = !server_hosts.is_empty();
+                emitter.send(WorkerEvent::ServerAllowedOriginHosts(server_hosts));
+            }
             emitter.send(WorkerEvent::Connected {
                 user: client.user().to_string(),
                 server_version: client.server_version(),
@@ -318,7 +325,8 @@ fn worker_loop(
         }) as VerboseSink
     });
 
-    let mut client = connect_into(&target, &emitter, sink.clone());
+    let mut had_server_hosts = false;
+    let mut client = connect_into(&target, &emitter, sink.clone(), &mut had_server_hosts);
     let mut backlog: VecDeque<WorkerRequest> = VecDeque::new();
 
     loop {
@@ -367,7 +375,7 @@ fn worker_loop(
                 emit_log(sink.as_ref(), LogKind::Info, || {
                     "transport: reconnecting".to_string()
                 });
-                client = connect_into(&target, &emitter, sink.clone());
+                client = connect_into(&target, &emitter, sink.clone(), &mut had_server_hosts);
             }
             WorkerRequest::CheckStaleness {
                 seq,

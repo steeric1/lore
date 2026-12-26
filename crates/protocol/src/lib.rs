@@ -234,6 +234,7 @@ mod tests {
                 Response::HelloOk {
                     server_version: PROTOCOL_VERSION,
                     user: "alice".to_string(),
+                    allowed_origin_hosts: vec![],
                 },
             ),
             (
@@ -779,5 +780,43 @@ mod tests {
             ),
             Err(ProtocolError::RefTooLarge { count: 61, max: 60 })
         );
+    }
+
+    #[test]
+    fn hello_ok_allowed_origin_hosts_backwards_compat() {
+        // Empty list is omitted on the wire.
+        let empty = ResponseEnvelope::new(
+            1,
+            Response::HelloOk {
+                server_version: PROTOCOL_VERSION,
+                user: "alice".to_string(),
+                allowed_origin_hosts: vec![],
+            },
+        );
+        let encoded_empty = encode_ndjson_line(&empty).expect("encode empty");
+        assert!(!encoded_empty.contains("allowed_origin_hosts"));
+        let decoded_empty: ResponseEnvelope =
+            decode_ndjson_line(&encoded_empty).expect("decode empty");
+        assert_eq!(decoded_empty, empty);
+
+        // Legacy HelloOk JSON without the field defaults to empty Vec.
+        let legacy = r#"{"req_id":1,"type":"hello_ok","server_version":1,"user":"alice"}"#;
+        let decoded_legacy: ResponseEnvelope = decode_ndjson_line(legacy).expect("decode legacy");
+        assert_eq!(decoded_legacy, empty);
+
+        // Non-empty list round-trips cleanly.
+        let populated = ResponseEnvelope::new(
+            2,
+            Response::HelloOk {
+                server_version: PROTOCOL_VERSION,
+                user: "bob".to_string(),
+                allowed_origin_hosts: vec!["git.example.com".to_string()],
+            },
+        );
+        let encoded_pop = encode_ndjson_line(&populated).expect("encode populated");
+        assert!(encoded_pop.contains("\"allowed_origin_hosts\":[\"git.example.com\"]"));
+        let decoded_pop: ResponseEnvelope =
+            decode_ndjson_line(&encoded_pop).expect("decode populated");
+        assert_eq!(decoded_pop, populated);
     }
 }

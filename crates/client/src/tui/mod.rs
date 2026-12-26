@@ -535,6 +535,14 @@ fn flush_app_mirror(app: &mut App, mirror_sink: Option<&VerboseSink>) {
     }
 }
 
+/// Client-side origin metadata and allow-list passed to the TUI for auto-detection filtering.
+#[derive(Debug, Clone, Default)]
+pub struct TuiOriginPolicy {
+    pub origin_host: Option<String>,
+    pub canonical_origin_host: Option<String>,
+    pub client_allowed_origin_hosts: Vec<String>,
+}
+
 /// Launches the interactive TUI loop, connecting to `lored` on a background worker thread.
 pub fn run_tui(
     target: TransportTarget,
@@ -542,6 +550,7 @@ pub fn run_tui(
     initial_item_id: Option<i64>,
     verbose: bool,
     initial_logs: Vec<VerboseLogEntry>,
+    origin_policy: TuiOriginPolicy,
 ) -> Result<()> {
     let tty_buf: Option<Arc<Mutex<Vec<VerboseLogEntry>>>>;
     let mirror_sink: Option<VerboseSink>;
@@ -582,7 +591,13 @@ pub fn run_tui(
         mirror_sink.clone(),
         Some(Arc::clone(&wake)),
     );
-    let mut app = App::new(git_ctx, initial_item_id).with_verbose(verbose);
+    let mut app = App::new(git_ctx, initial_item_id)
+        .with_verbose(verbose)
+        .with_origin_policy(
+            origin_policy.origin_host,
+            origin_policy.canonical_origin_host,
+            origin_policy.client_allowed_origin_hosts,
+        );
     app.seed_verbose_logs(initial_logs);
     let mut cache = ThreadRenderCache::with_background_highlighter_and_wake(Some(wake));
 

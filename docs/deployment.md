@@ -260,12 +260,24 @@ Existing issues, comments, and commit links authored by a removed user remain in
 | :--- | :--- | :--- | :--- |
 | `--db <PATH>` | `LORE_DB` | `lore.db` | Global SQLite database path |
 | `--repos-dir <DIR>` | `LORE_REPOS_DIR` | none | Global bare-repo directory (`<repo>.git`) for `@ref` fallback & `hook --all` |
+| `--config <PATH>` | `LORE_SERVER_CONFIG` | `<db_dir>/lored.toml` | Optional server TOML config (currently supports `allowed_origin_hosts`) |
+| `--allowed-origin-hosts <HOST>` | `LORE_ALLOWED_ORIGIN_HOSTS` | from `lored.toml` | Repeatable or comma-separated hosts advertised in `hello_ok` (overrides `lored.toml` and client `config.toml`) |
 | `--user <USER>` | `USER` | — | Authenticated identity for `serve` (default subcommand) |
 | `--authorized-keys <PATH>` | `LORE_AUTHORIZED_KEYS` | `$HOME/.ssh/authorized_keys` | Override target file for `key` and `doctor` |
 | `key add-dev` / `add-hook` / `remove` / `list` | — | — | Manage forced-command `authorized_keys` entries |
 | `hook install` / `uninstall` | — | — | Install or remove checksummed `hooks/post-receive` scripts |
 | `doctor` | — | — | Read-only environment and SSH sanity diagnostics |
 | `ingest-hook` / `ingest-push` / `digest` | — | — | Local hook, split-VPS remote hook receiver, and activity digest |
+
+### Optional Server Config (`/var/lib/lore/lored.toml`)
+
+To steer all clients away from accidentally filing issues from unrelated Git clones without adding flags to every line in `authorized_keys`, place a `lored.toml` file next to `lore.db` (e.g., `/var/lib/lore/lored.toml`):
+
+```toml
+allowed_origin_hosts = ["git-vps.example.com"]
+```
+
+When set, `lored` advertises this list during the `hello_ok` handshake and clients use it instead of their local `allowed_origin_hosts` (explicit `--repo <name>` / frontmatter `repo:` buckets like `ops` continue to work). *(Note: this is an accident guardrail, not a server-side security boundary.)*
 
 ---
 

@@ -715,3 +715,164 @@ fn cli_validates_lore_ssh_config_and_local_cmd_bypasses_it() {
         "{bypass_err}"
     );
 }
+
+#[test]
+fn cli_allowed_origin_hosts_client_and_server_override() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let config_path = dir.path().join("client.toml");
+
+    // Two local repos: one on github.com ("ripgrep") and one on company host ("billing").
+    let (ripgrep_dir, _rg_sha) = init_local_repo_with_sample(dir.path(), "ripgrep");
+    run_git(
+        &ripgrep_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/BurntSushi/ripgrep.git",
+        ],
+    );
+    let (billing_dir, _billing_sha) = init_local_repo_with_sample(dir.path(), "billing");
+    run_git(
+        &billing_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@git-vps.example.com:team/billing.git",
+        ],
+    );
+
+    let local_cmd = local_cmd_str(&db_path, "alice", None);
+
+    // 1. Client config.toml allow-list blocks auto-detect inside ripgrep, allows explicit --repo ops,
+    //    allows matching billing repo, and falls back to All Repos for `lore ls`.
+    std::fs::write(
+        &config_path,
+        "allowed_origin_hosts = [\"git-vps.example.com\"]\n",
+    )
+    .unwrap();
+
+    let blocked = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&ripgrep_dir)
+        .env("LORE_CONFIG", &config_path)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["new", "Accidental issue"])
+        .output()
+        .expect("run blocked lore new");
+    assert!(!blocked.status.success());
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(blocked_err.contains("ripgrep"), "{blocked_err}");
+    assert!(blocked_err.contains("github.com"), "{blocked_err}");
+    assert!(blocked_err.contains("client"), "{blocked_err}");
+    assert!(blocked_err.contains("--repo"), "{blocked_err}");
+
+    let ops_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&ripgrep_dir)
+        .env("LORE_CONFIG", &config_path)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["new", "--repo", "ops", "Rotate TLS certs"])
+        .output()
+        .expect("run explicit --repo ops");
+    assert!(
+        ops_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ops_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ops_out.stdout).contains("Created issue #1 in ops"));
+
+    // Verify ripgrep's branch/commit were NOT attached to the explicit ops item.
+    let show_ops = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&ripgrep_dir)
+        .env("LORE_CONFIG", &config_path)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["1"])
+        .output()
+        .expect("show ops #1");
+    assert!(show_ops.status.success());
+    let ops_md = String::from_utf8_lossy(&show_ops.stdout);
+    assert!(!ops_md.contains("branch:"), "{ops_md}");
+    assert!(!ops_md.contains("commit:"), "{ops_md}");
+
+    let billing_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&billing_dir)
+        .env("LORE_CONFIG", &config_path)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["new", "Valid billing issue"])
+        .output()
+        .expect("run allowed billing lore new");
+    assert!(
+        billing_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&billing_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&billing_out.stdout).contains("Created issue #2 in billing"));
+
+    // `lore ls` inside ripgrep falls back to All Repos (shows REPO column and both #1 and #2).
+    let ls_rg = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&ripgrep_dir)
+        .env("LORE_CONFIG", &config_path)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["-v", "ls"])
+        .output()
+        .expect("run lore ls inside ripgrep");
+    assert!(ls_rg.status.success());
+    let ls_rg_out = String::from_utf8_lossy(&ls_rg.stdout);
+    assert!(ls_rg_out.contains("REPO"), "{ls_rg_out}");
+    assert!(ls_rg_out.contains("#1"), "{ls_rg_out}");
+    assert!(ls_rg_out.contains("#2"), "{ls_rg_out}");
+    assert!(
+        String::from_utf8_lossy(&ls_rg.stderr).contains("ignored local repo 'ripgrep'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&ls_rg.stderr)
+    );
+
+    // 2. Server-advertised `<db_dir>/lored.toml` overrides client config (both empty and different).
+    std::fs::write(&config_path, "allowed_origin_hosts = [\"github.com\"]\n").unwrap();
+    let server_cfg = dir.path().join("lored.toml");
+    std::fs::write(
+        &server_cfg,
+        "allowed_origin_hosts = [\"git-vps.example.com\"]\n",
+    )
+    .unwrap();
+
+    let srv_blocked = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&ripgrep_dir)
+        .env("LORE_CONFIG", &config_path)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["new", "Server blocks github.com"])
+        .output()
+        .expect("run server-blocked lore new");
+    assert!(!srv_blocked.status.success());
+    let srv_err = String::from_utf8_lossy(&srv_blocked.stderr);
+    assert!(srv_err.contains("server allowed_origin_hosts"), "{srv_err}");
+
+    let srv_allowed = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&billing_dir)
+        .env("LORE_CONFIG", &config_path)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["new", "Server allows git-vps.example.com"])
+        .output()
+        .expect("run server-allowed lore new");
+    assert!(
+        srv_allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&srv_allowed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&srv_allowed.stdout).contains("Created issue #3 in billing"));
+}

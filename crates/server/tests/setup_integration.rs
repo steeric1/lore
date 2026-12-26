@@ -937,6 +937,7 @@ fn serve_user_flag_backward_compatibility_and_strict_ndjson() {
             Response::HelloOk {
                 server_version: PROTOCOL_VERSION,
                 user: expected_user.to_string(),
+                allowed_origin_hosts: vec![],
             }
         );
 

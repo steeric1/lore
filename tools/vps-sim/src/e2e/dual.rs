@@ -1,4 +1,4 @@
-//! Fail-fast 9-step E2E suite for the split-host `dual-vps` (`git-vps` + `lore-vps`) topology.
+//! Fail-fast 10-step E2E suite for the split-host `dual-vps` (`git-vps` + `lore-vps`) topology.
 
 use std::fs;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use crate::e2e::common::{
 };
 use crate::e2e::dual_helpers::check_dual_helpers;
 use crate::e2e::dual_multiuser::check_shared_home_multiuser;
+use crate::e2e::origin_policy::check_allowed_origin_hosts;
 use crate::paths::{
     COMPOSE_PROFILE_DUAL, REMOTE_DB, REMOTE_HOOK_KEY_PATH, REMOTE_HOOK_SSH_CONFIG_PATH,
     REMOTE_LORE_HOST, SERVICE_GIT_VPS, SERVICE_LORE_VPS, SimContext,
@@ -33,7 +34,7 @@ pub fn run_suite(ctx: &SimContext, opts: &SimOptions) -> Result<()> {
 
     let mut step = |name: &str, f: &mut dyn FnMut() -> Result<()>| -> Result<()> {
         let t0 = Instant::now();
-        println!("\n[{}/9] {name}", passed + 1);
+        println!("\n[{}/10] {name}", passed + 1);
         f()?;
         passed += 1;
         println!("  PASS ({}ms)", t0.elapsed().as_millis());
@@ -798,6 +799,24 @@ pub fn run_suite(ctx: &SimContext, opts: &SimOptions) -> Result<()> {
     step(
         "Single-user dual-vps helpers (init, add-hook, doctor 0 writes, push, rollback)",
         &mut || check_dual_helpers(ctx, opts, &lore_bin_str, &ssh_config_str),
+    )?;
+
+    // 10. allowed_origin_hosts (client config.toml, server lored.toml, server flag, ssh -G, --repo ops).
+    step(
+        "allowed_origin_hosts (client config, lored.toml, server flag, ssh -G, --repo ops)",
+        &mut || {
+            check_allowed_origin_hosts(
+                ctx,
+                opts,
+                ServiceTarget {
+                    profile: COMPOSE_PROFILE_DUAL,
+                    service: SERVICE_LORE_VPS,
+                },
+                false,
+                &lore_bin_str,
+                &ssh_config_str,
+            )
+        },
     )?;
 
     println!(

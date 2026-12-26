@@ -23,6 +23,7 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
+use crate::git::{OriginPolicySource, normalize_origin_hosts};
 use crate::verbose::format_command_display;
 
 /// Precedence source that supplied the resolved transport target.
@@ -48,6 +49,7 @@ impl TransportSource {
 pub struct ResolvedTransport {
     pub target: TransportTarget,
     pub source: TransportSource,
+    pub allowed_origin_hosts: Vec<String>,
 }
 
 impl ResolvedTransport {
@@ -80,6 +82,22 @@ pub const DEFAULT_REMOTE_CMD: &str = "lored";
 pub struct FileConfig {
     pub host: Option<String>,
     pub remote_cmd: Option<String>,
+    #[serde(default)]
+    pub allowed_origin_hosts: Vec<String>,
+}
+
+/// Returns the active `allowed_origin_hosts` policy and its source.
+///
+/// Server-advertised hosts (from `hello_ok`) override client `config.toml` when non-empty.
+pub fn effective_allowed_origin_hosts<'a>(
+    server_hosts: &'a [String],
+    client_hosts: &'a [String],
+) -> (&'a [String], OriginPolicySource) {
+    if !server_hosts.is_empty() {
+        (server_hosts, OriginPolicySource::Server)
+    } else {
+        (client_hosts, OriginPolicySource::Client)
+    }
 }
 
 /// Resolved destination used to spawn a `lored` NDJSON session.
@@ -130,6 +148,14 @@ impl TransportTarget {
     /// Formats the command line that will be spawned for this target.
     pub fn display_command(&self) -> String {
         format_command_display(&self.to_command())
+    }
+
+    /// Returns the explicit `LORE_SSH_CONFIG` path when configured on an SSH target.
+    pub fn ssh_config_path(&self) -> Option<&Path> {
+        match self {
+            Self::Ssh { ssh_config, .. } => ssh_config.as_deref(),
+            Self::LocalCommand { .. } => None,
+        }
     }
 }
 
@@ -392,12 +418,17 @@ pub fn resolve_transport_target_with_source(
                 reason: "command cannot be empty",
             });
         };
+        let allowed_origin_hosts = config_path
+            .and_then(|path| read_file_config(path).ok())
+            .map(|cfg| normalize_origin_hosts(cfg.allowed_origin_hosts))
+            .unwrap_or_default();
         return Ok(ResolvedTransport {
             target: TransportTarget::LocalCommand {
                 program: program.clone(),
                 args: args.to_vec(),
             },
             source: TransportSource::LocalCommandEnv,
+            allowed_origin_hosts,
         });
     }
 
@@ -431,6 +462,7 @@ pub fn resolve_transport_target_with_source(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let ssh_config = env_ssh_config.map(validate_ssh_config_path).transpose()?;
+    let allowed_origin_hosts = normalize_origin_hosts(file_cfg.allowed_origin_hosts);
 
     Ok(ResolvedTransport {
         target: TransportTarget::Ssh {
@@ -439,6 +471,7 @@ pub fn resolve_transport_target_with_source(
             ssh_config,
         },
         source,
+        allowed_origin_hosts,
     })
 }
 
@@ -946,6 +979,45 @@ mod tests {
         assert_eq!(
             resolve_default_config_path_with_exists(None, None, None, None, None, true, |_| false),
             None
+        );
+    }
+
+    #[test]
+    fn allowed_origin_hosts_parsing_and_effective_precedence() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "host = \"lore@cfg.example\"\nallowed_origin_hosts = [\" Git-VPS.Example.com \", \"\", \"git-vps.example.com\"]\n",
+        )
+        .unwrap();
+
+        let resolved =
+            resolve_transport_target_with_source(Some(&cfg_path), None, None, None).unwrap();
+        assert_eq!(resolved.allowed_origin_hosts, vec!["git-vps.example.com"]);
+
+        // Also picked up when LORE_LOCAL_CMD is set (for local testing/dev).
+        let local_resolved = resolve_transport_target_with_source(
+            Some(&cfg_path),
+            Some("lored --user dev"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            local_resolved.allowed_origin_hosts,
+            vec!["git-vps.example.com"]
+        );
+
+        let server = vec!["server.corp".to_string()];
+        let client = vec!["client.corp".to_string()];
+        assert_eq!(
+            effective_allowed_origin_hosts(&server, &client),
+            (server.as_slice(), OriginPolicySource::Server)
+        );
+        assert_eq!(
+            effective_allowed_origin_hosts(&[], &client),
+            (client.as_slice(), OriginPolicySource::Client)
         );
     }
 }

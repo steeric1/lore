@@ -26,6 +26,7 @@ use lore_protocol::{
 
 use crate::config::TransportTarget;
 use crate::error::TransportError;
+use crate::git::normalize_origin_hosts;
 use crate::verbose::{LogKind, VerboseSink, emit_log, format_command_display};
 
 const MAX_STDERR_BYTES: usize = 8192;
@@ -55,6 +56,7 @@ pub struct SshClient {
     next_req_id: u64,
     server_version: u32,
     user: String,
+    allowed_origin_hosts: Vec<String>,
     disconnected: bool,
     verbose_sink: Option<VerboseSink>,
 }
@@ -133,6 +135,7 @@ impl SshClient {
             next_req_id: 1,
             server_version: 0,
             user: String::new(),
+            allowed_origin_hosts: Vec::new(),
             disconnected: false,
             verbose_sink: sink,
         };
@@ -152,19 +155,34 @@ impl SshClient {
             Response::HelloOk {
                 server_version,
                 user,
+                allowed_origin_hosts,
             } => {
                 client.server_version = server_version;
                 client.user = user;
+                client.allowed_origin_hosts = normalize_origin_hosts(allowed_origin_hosts);
                 emit_log(client.verbose_sink.as_ref(), LogKind::Info, || {
                     format!(
                         "transport: connected as {} (protocol v{server_version})",
                         client.user
                     )
                 });
+                if !client.allowed_origin_hosts.is_empty() {
+                    emit_log(client.verbose_sink.as_ref(), LogKind::Info, || {
+                        format!(
+                            "transport: server advertised allowed_origin_hosts: {}",
+                            client.allowed_origin_hosts.join(", ")
+                        )
+                    });
+                }
                 Ok(client)
             }
             _ => Err(TransportError::UnexpectedResponse),
         }
+    }
+
+    /// Server-advertised allowed Git origin hosts reported by `hello_ok`.
+    pub fn allowed_origin_hosts(&self) -> &[String] {
+        &self.allowed_origin_hosts
     }
 
     /// Server-authenticated user identity reported by `hello_ok`.

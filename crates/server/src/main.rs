@@ -7,7 +7,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 use lore_protocol::{DigestFormat, format_digest, parse_duration_secs, validate_repo_name};
 use lore_server::db::{Store, compute_since_utc};
 use lore_server::hook::{HookReport, IngestPushConfig, run_ingest_hook, run_ingest_push_session};
-use lore_server::server::{ServerConfig, run_session};
+use lore_server::server::{ServerConfig, load_allowed_origin_hosts, run_session};
 use lore_server::setup::authorized_keys::{
     AddDevKeyOptions, AddHookKeyOptions, KeyRemoveSelector, RemoveKeyOptions, SshOptionsMode,
     add_dev_key, add_hook_key, list_keys, read_pubkey_input, remove_keys,
@@ -32,6 +32,20 @@ struct Cli {
     /// Directory containing bare Git repositories (`<repo>.git`) for fallback @ref resolution.
     #[arg(long, env = "LORE_REPOS_DIR", global = true)]
     repos_dir: Option<PathBuf>,
+
+    /// Optional path to `lored.toml` (defaults to `<db_dir>/lored.toml` if present).
+    #[arg(long, env = "LORE_SERVER_CONFIG", global = true)]
+    config: Option<PathBuf>,
+
+    /// Allowed Git origin hosts advertised to clients in `hello_ok` (repeatable or comma-separated).
+    #[arg(
+        long,
+        env = "LORE_ALLOWED_ORIGIN_HOSTS",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append,
+        global = true
+    )]
+    allowed_origin_hosts: Vec<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -267,11 +281,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 bail!("user identity must be provided via --user or $USER");
             };
 
+            let allowed_origin_hosts = load_allowed_origin_hosts(
+                &cli.db,
+                cli.config.as_deref(),
+                &cli.allowed_origin_hosts,
+            )?;
             let mut store = Store::open(&cli.db)
                 .with_context(|| format!("failed to open database at '{}'", cli.db.display()))?;
             let config = ServerConfig {
                 user,
                 repos_dir: cli.repos_dir,
+                allowed_origin_hosts,
             };
             let stdin = std::io::stdin().lock();
             let stdout = BufWriter::new(std::io::stdout().lock());

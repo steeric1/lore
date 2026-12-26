@@ -1,19 +1,95 @@
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lore_protocol::{
     ErrorCode, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope,
     decode_ndjson_line, encode_ndjson_line, validate_repo_name,
 };
+use serde::Deserialize;
 
 use crate::db::{Store, compute_since_utc};
 use crate::error::ServerError;
 use crate::git_ref::resolve_code_refs;
 
+/// Optional on-disk server configuration (`<db_dir>/lored.toml`).
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct ServerFileConfig {
+    #[serde(default)]
+    pub allowed_origin_hosts: Vec<String>,
+}
+
+/// Normalizes configured origin hosts: trims whitespace, lowercases, drops empty entries,
+/// and deduplicates while preserving first-seen order.
+pub fn normalize_allowed_origin_hosts<I, S>(hosts: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for raw in hosts {
+        let host = raw.as_ref().trim().to_ascii_lowercase();
+        if !host.is_empty() && !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    out
+}
+
+/// Returns the default `lored.toml` path alongside `db_path`.
+pub fn default_server_config_path(db_path: &Path) -> PathBuf {
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join("lored.toml")
+}
+
+/// Loads `allowed_origin_hosts` from CLI/env overrides or optional `lored.toml`.
+///
+/// Precedence:
+/// 1. Non-empty `cli_hosts` (`--allowed-origin-hosts` / `LORE_ALLOWED_ORIGIN_HOSTS`).
+/// 2. Explicit `explicit_config` (`--config` / `LORE_SERVER_CONFIG`) or `<db_dir>/lored.toml`.
+///
+/// Missing default `<db_dir>/lored.toml` is treated as empty config; missing explicit `--config`
+/// or invalid TOML in either file returns an error.
+pub fn load_allowed_origin_hosts(
+    db_path: &Path,
+    explicit_config: Option<&Path>,
+    cli_hosts: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let file_path = match explicit_config {
+        Some(path) => path.to_path_buf(),
+        None => default_server_config_path(db_path),
+    };
+
+    let file_cfg = match std::fs::read_to_string(&file_path) {
+        Ok(contents) => toml::from_str::<ServerFileConfig>(&contents)
+            .map_err(|err| anyhow::anyhow!("invalid TOML in '{}': {err}", file_path.display()))?,
+        Err(err) if explicit_config.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
+            ServerFileConfig::default()
+        }
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "failed to read server config '{}': {err}",
+                file_path.display()
+            ));
+        }
+    };
+
+    let normalized_cli = normalize_allowed_origin_hosts(cli_hosts);
+    if !normalized_cli.is_empty() {
+        return Ok(normalized_cli);
+    }
+    Ok(normalize_allowed_origin_hosts(
+        file_cfg.allowed_origin_hosts,
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub user: String,
     pub repos_dir: Option<PathBuf>,
+    pub allowed_origin_hosts: Vec<String>,
 }
 
 /// Runs the NDJSON request/response loop until EOF on `reader`.
@@ -105,6 +181,7 @@ fn dispatch(
             Response::HelloOk {
                 server_version: PROTOCOL_VERSION,
                 user: config.user.clone(),
+                allowed_origin_hosts: config.allowed_origin_hosts.clone(),
             },
         );
     }

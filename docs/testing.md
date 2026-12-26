@@ -205,7 +205,7 @@ cargo run -p vps-sim -- --down
 
 ### Automated E2E Checks (`--test`)
 
-#### `single-vps` (9 checks)
+#### `single-vps` (10 checks)
 
 1. **SSH handshake & forced-command identity:** Verifies `LORE_SSH_CONFIG` + `-F <path>` appear in `-v` logs, client `remote_cmd` is ignored by OpenSSH forced commands, and `lore-sim-alice` / `lore-sim-bob` authenticate as `alice` / `bob`.
 2. **CLI CRUD round-trip over SSH:** `lore new --ref`, `lore ls`, `lore ls --all-repos`, and piped `lore 1` Markdown output.
@@ -216,8 +216,9 @@ cargo run -p vps-sim -- --down
 7. **`BatchMode=yes` fail-fast checks:** Confirms missing `LORE_SSH_CONFIG` fails pre-spawn and a mismatched host key fails fast with `Host key verification failed`.
 8. **`lored key` helpers lifecycle:** Exercises `--dry-run`, `lored key add-dev --label laptop --pubkey-stdin`, idempotency, `lored key list`, real OpenSSH authentication as `carol`, and surgical `lored key remove --dev carol --label laptop` (confirming sentinel/`alice`/`bob` lines survive with `0600` and `carol` is subsequently rejected).
 9. **`lored hook` & `lored doctor` helpers lifecycle:** Exercises `lored hook install` (`--dry-run`, apply, idempotency) on `helper-demo.git`, verifies `lored doctor` passes `6 passed, 0 warnings, 0 failed`, pushes `Fixes #3` over real SSH to close `#3`, verifies custom-hook refusal without `--force` on `custom-demo.git`, and runs surgical `lored hook uninstall` (`--dry-run` then apply).
+10. **`allowed_origin_hosts` & `ssh -G` alias resolution:** Tests client `config.toml` (`["127.0.0.1"]`) allowing `demo` via offline `ssh -G` (`git-sim` → `127.0.0.1`), blocking a stray `github.com` repo (`ripgrep`), allowing explicit `--repo ops` without attaching stray branch/commit, falling back to `All Repos` on `lore ls`, server `/var/lib/lore/lored.toml` overriding conflicting client config (`["github.com"]`), and server `--allowed-origin-hosts` CLI flag overriding `lored.toml` in both blocking and allowing directions.
 
-#### `dual-vps` (9 checks)
+#### `dual-vps` (10 checks)
 
 1. **Host isolation & developer SSH identity on `lore-vps`:** Verifies `git-vps` lacks `lored` and `/var/lib/lore` (and has executable `lore-hook`), `lore-vps` lacks `/srv/git`, `lore-hook`, and outbound SSH keys, and forced-command identity distinguishes `alice` vs. `bob`.
 2. **CLI CRUD, author-only permissions & split-VPS `@ref` behavior:** `alice` creates `#1` with local `--ref` and `#2`; `bob` comments/closes/reopens `#1` while `update_item`/`delete_item` return `forbidden`; unresolved `--ref` from outside a Git clone fails cleanly with `server --repos-dir is not configured`.
@@ -228,6 +229,7 @@ cargo run -p vps-sim -- --down
 7. **`BatchMode=yes` fail-fast checks on `lore-vps`:** Confirms missing `LORE_SSH_CONFIG` fails pre-spawn and a mismatched host key fails fast with `Host key verification failed`.
 8. **Multi-user shared-`$HOME` no-`sudo` layout (Scenario 3a) via helpers:** Provisions unprivileged `dev1`/`dev2` in group `devs` sharing `/srv/shared-home` on `git-vps`, runs `lore-hook init --layout shared-home --shared-only` (`dev1`, `--dry-run` → apply) and `--user-only` (`dev1`/`dev2`), registers both keys via `lored key add-hook`, installs `team.git`'s hook via `lore-hook install-hook --layout shared-home` (`--ssh-config /dev/null`), asserts `dev2` cannot read or delete `dev1.ed25519` and that non-interactive SSH `PATH` omits `$HOME/.local/bin`, verifies `dev2`'s `lore-hook doctor` and push catch missing `safe.directory` and foreign-owned `~/.ssh/config` (`Bad owner or permissions`), restores the managed hook, asserts `lore-hook doctor --check-connectivity` passes with `0 writes` for both users, pushes `Refs #3` (`dev1`) and `Fixes #3` (`dev2`), and executes surgical rollback (`uninstall-hook`, `uninstall --user-only`, `uninstall`, and `lored key remove --hook`) preserving unrelated `known_hosts` and `authorized_keys` entries.
 9. **Single-user (`--layout user`) `lore-hook` + `lored` helpers lifecycle:** Exercises `lore-hook init --layout user --repo helper-dual` (`--dry-run`, apply, idempotency) with real `ssh-keyscan`, registers the repo-pinned key via `lored key add-hook --repo helper-dual`, verifies `lored doctor` passes cleanly, installs hook on `helper-dual.git` (and refuses custom hook on `custom-dual.git`), confirms `lore-hook doctor --check-connectivity` passes with `0 writes` and rejects `--repo wrong-repo`, pushes `Fixes #4` over real SSH to close `#4`, and runs surgical rollback on both hosts preserving sentinel/unrelated `known_hosts` and `authorized_keys` lines.
+10. **`allowed_origin_hosts` & `ssh -G` alias resolution on `lore-vps`:** Runs the same client `config.toml`, explicit `--repo ops`, `lore ls` fallback, server `/var/lib/lore/lored.toml`, server `--allowed-origin-hosts` CLI flag override, and offline `ssh -G` (`git-sim` → `127.0.0.1`) checks against `lore-vps`.
 
 ---
 

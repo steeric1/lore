@@ -4,12 +4,18 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use lore_client::cli::{Cli, Command, DigestArgs, LsArgs, NewArgs};
-use lore_client::config::{ResolvedTransport, load_transport_target_with_source};
+use lore_client::config::{
+    ResolvedTransport, effective_allowed_origin_hosts, load_transport_target_with_source,
+};
 use lore_client::editor::{edit_body_in_editor, resolve_editor_with_source};
 use lore_client::format::{format_items_table, format_thread_markdown};
-use lore_client::git::{DetectedGitContext, detect_git_context_verbose};
+use lore_client::git::{
+    DetectedGitContext, detect_git_context_verbose, filter_detected_git_context,
+    resolve_candidate_origin_hosts,
+};
 use lore_client::refs::{append_cli_refs, resolve_refs_for_body_with_log};
 use lore_client::transport::{CreateItemParams, SshClient};
+use lore_client::tui::TuiOriginPolicy;
 use lore_client::verbose::{LogKind, VerboseLogEntry, VerboseSink, emit_log, stderr_sink};
 use lore_protocol::{
     ItemKind, ItemStatus, ListItemsFilter, format_digest, normalize_tag, normalize_tags,
@@ -59,15 +65,16 @@ fn cmd_new(args: NewArgs, verbose: bool) -> Result<()> {
 
     let cwd = std::env::current_dir().context("failed to determine current working directory")?;
     let detected_git = detect_git_context_verbose(&cwd);
-    let git_ctx = detected_git.as_ref().map(|d| &d.context);
+    let explicit_repo = args
+        .repo
+        .as_deref()
+        .map(validate_repo_name)
+        .transpose()
+        .context("invalid --repo value")?;
 
-    let repo = match &args.repo {
-        Some(explicit) => validate_repo_name(explicit).context("invalid --repo value")?,
-        None => match git_ctx {
-            Some(ctx) => ctx.repo_name.clone(),
-            None => bail!("not inside a Git repository; specify --repo <name>"),
-        },
-    };
+    if explicit_repo.is_none() && detected_git.is_none() {
+        bail!("not inside a Git repository; specify --repo <name>");
+    }
 
     let tags = normalize_tags(&args.tags).context("invalid tag")?;
     for raw_ref in &args.refs {
@@ -78,12 +85,6 @@ fn cmd_new(args: NewArgs, verbose: bool) -> Result<()> {
         ItemKind::Discussion
     } else {
         ItemKind::Issue
-    };
-
-    // Only attach local branch/commit metadata when targeting the matching local repo.
-    let (branch, commit_sha) = match git_ctx {
-        Some(ctx) if ctx.repo_name == repo => (ctx.branch.clone(), ctx.short_sha.clone()),
-        _ => (None, None),
     };
 
     let (body, draft) = if args.edit {
@@ -110,6 +111,45 @@ fn cmd_new(args: NewArgs, verbose: bool) -> Result<()> {
 
     let draft_path = draft.as_ref().map(|d| d.path().to_path_buf());
     let result: Result<_> = (|| {
+        let resolved =
+            load_transport_target_with_source().context("failed to load lore configuration")?;
+        emit_startup_logs(sink.as_ref(), &resolved, detected_git.as_ref());
+        let mut client = connect_with_resolved(&resolved, sink.clone())?;
+
+        let (effective_hosts, policy_source) = effective_allowed_origin_hosts(
+            client.allowed_origin_hosts(),
+            &resolved.allowed_origin_hosts,
+        );
+        let (filtered_git, ignored_repo) = filter_detected_git_context(
+            detected_git,
+            effective_hosts,
+            policy_source,
+            resolved.target.ssh_config_path(),
+        );
+        if let Some(ignored) = &ignored_repo {
+            emit_log(sink.as_ref(), LogKind::Info, || {
+                format!("git: {}", ignored.format_ignored_log())
+            });
+        }
+        let git_ctx = filtered_git.as_ref().map(|d| &d.context);
+
+        let repo = match explicit_repo {
+            Some(explicit) => explicit,
+            None => match git_ctx {
+                Some(ctx) => ctx.repo_name.clone(),
+                None => match ignored_repo {
+                    Some(ignored) => bail!("{}", ignored.format_new_error()),
+                    None => bail!("not inside a Git repository; specify --repo <name>"),
+                },
+            },
+        };
+
+        // Only attach local branch/commit metadata when targeting the matching allowed local repo.
+        let (branch, commit_sha) = match git_ctx {
+            Some(ctx) if ctx.repo_name == repo => (ctx.branch.clone(), ctx.short_sha.clone()),
+            _ => (None, None),
+        };
+
         let full_body = append_cli_refs(&body, &args.refs)?;
         let resolved_refs =
             resolve_refs_for_body_with_log(&full_body, &repo, git_ctx, sink.as_ref())?;
@@ -117,10 +157,6 @@ fn cmd_new(args: NewArgs, verbose: bool) -> Result<()> {
             eprintln!("{warning}");
         }
 
-        let resolved =
-            load_transport_target_with_source().context("failed to load lore configuration")?;
-        emit_startup_logs(sink.as_ref(), &resolved, detected_git.as_ref());
-        let mut client = connect_with_resolved(&resolved, sink.clone())?;
         let detail = client.create_item(CreateItemParams {
             repo: repo.clone(),
             kind,
@@ -169,12 +205,9 @@ fn cmd_ls(args: LsArgs, verbose: bool) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to determine current working directory")?;
     let detected_git = detect_git_context_verbose(&cwd);
 
-    let repo = if args.all_repos {
-        None
-    } else if let Some(explicit) = args.repo {
-        Some(validate_repo_name(&explicit).context("invalid --repo value")?)
-    } else {
-        detected_git.as_ref().map(|d| d.context.repo_name.clone())
+    let explicit_repo = match args.repo {
+        Some(explicit) => Some(validate_repo_name(&explicit).context("invalid --repo value")?),
+        None => None,
     };
 
     let status = if args.all_status {
@@ -190,6 +223,34 @@ fn cmd_ls(args: LsArgs, verbose: bool) -> Result<()> {
         None => None,
     };
 
+    let resolved =
+        load_transport_target_with_source().context("failed to load lore configuration")?;
+    emit_startup_logs(sink.as_ref(), &resolved, detected_git.as_ref());
+    let mut client = connect_with_resolved(&resolved, sink.clone())?;
+
+    let repo = if args.all_repos {
+        None
+    } else if let Some(explicit) = explicit_repo {
+        Some(explicit)
+    } else {
+        let (effective_hosts, policy_source) = effective_allowed_origin_hosts(
+            client.allowed_origin_hosts(),
+            &resolved.allowed_origin_hosts,
+        );
+        let (filtered_git, ignored_repo) = filter_detected_git_context(
+            detected_git,
+            effective_hosts,
+            policy_source,
+            resolved.target.ssh_config_path(),
+        );
+        if let Some(ignored) = &ignored_repo {
+            emit_log(sink.as_ref(), LogKind::Info, || {
+                format!("git: {}", ignored.format_ignored_log())
+            });
+        }
+        filtered_git.map(|d| d.context.repo_name)
+    };
+
     let show_repo = repo.is_none();
     let filter = ListItemsFilter {
         repo,
@@ -200,10 +261,6 @@ fn cmd_ls(args: LsArgs, verbose: bool) -> Result<()> {
         limit: None,
     };
 
-    let resolved =
-        load_transport_target_with_source().context("failed to load lore configuration")?;
-    emit_startup_logs(sink.as_ref(), &resolved, detected_git.as_ref());
-    let mut client = connect_with_resolved(&resolved, sink)?;
     let items = client.list_items(filter)?;
     let table = format_items_table(&items, show_repo, Utc::now());
     print!("{table}");
@@ -261,8 +318,27 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 Vec::new()
             };
+            let (origin_host, canonical_origin_host) = match &detected_git {
+                Some(det) => resolve_candidate_origin_hosts(
+                    det.origin_url.as_deref(),
+                    resolved.target.ssh_config_path(),
+                ),
+                None => (None, None),
+            };
+            let origin_policy = TuiOriginPolicy {
+                origin_host,
+                canonical_origin_host,
+                client_allowed_origin_hosts: resolved.allowed_origin_hosts,
+            };
             let git_ctx = detected_git.map(|d| d.context);
-            lore_client::tui::run_tui(resolved.target, git_ctx, None, verbose, initial_logs)
+            lore_client::tui::run_tui(
+                resolved.target,
+                git_ctx,
+                None,
+                verbose,
+                initial_logs,
+                origin_policy,
+            )
         }
         (Some(id), None) => {
             let resolved =
@@ -276,6 +352,18 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     Vec::new()
                 };
+                let (origin_host, canonical_origin_host) = match &detected_git {
+                    Some(det) => resolve_candidate_origin_hosts(
+                        det.origin_url.as_deref(),
+                        resolved.target.ssh_config_path(),
+                    ),
+                    None => (None, None),
+                };
+                let origin_policy = TuiOriginPolicy {
+                    origin_host,
+                    canonical_origin_host,
+                    client_allowed_origin_hosts: resolved.allowed_origin_hosts,
+                };
                 let git_ctx = detected_git.map(|d| d.context);
                 return lore_client::tui::run_tui(
                     resolved.target,
@@ -283,6 +371,7 @@ fn run(cli: Cli) -> Result<()> {
                     Some(id),
                     verbose,
                     initial_logs,
+                    origin_policy,
                 );
             }
             let sink = verbose.then(stderr_sink);

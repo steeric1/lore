@@ -121,14 +121,34 @@ pub enum Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
-    HelloOk { server_version: u32, user: String },
-    Repos { repos: Vec<String> },
-    Items { items: Vec<ItemSummary> },
-    ItemDetail { detail: ThreadDetail },
-    CommentDetail { comment: CommentDetail },
-    Deleted { id: i64 },
-    Digest { report: DigestReport },
-    Error { code: ErrorCode, message: String },
+    HelloOk {
+        server_version: u32,
+        user: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_origin_hosts: Vec<String>,
+    },
+    Repos {
+        repos: Vec<String>,
+    },
+    Items {
+        items: Vec<ItemSummary>,
+    },
+    ItemDetail {
+        detail: ThreadDetail,
+    },
+    CommentDetail {
+        comment: CommentDetail,
+    },
+    Deleted {
+        id: i64,
+    },
+    Digest {
+        report: DigestReport,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 /// Serializes `value` as a single compact JSON line terminated by `\n`.

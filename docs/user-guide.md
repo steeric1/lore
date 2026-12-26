@@ -78,10 +78,16 @@ git lore ls
 ```toml
 host = "lore@vps.example.com"
 remote_cmd = "lored" # optional; defaults to "lored"
+allowed_origin_hosts = ["git-vps.example.com"] # optional; guards Git auto-detection
 ```
 
 - `host` must be non-empty, must not start with `-`, and must not contain whitespace or control characters.
 - `remote_cmd` is ignored by the server when your SSH key uses a forced `command="..."` entry in `authorized_keys` (see [deployment.md](./deployment.md)).
+- `allowed_origin_hosts` (optional) limits **local Git auto-detection** to repositories whose `origin` remote host matches (preventing accidental filings from unrelated clones like open-source checkouts).
+  - If the `lored` server advertises `allowed_origin_hosts` (via `lored.toml` or `--allowed-origin-hosts`), the server list **overrides** this client setting during the `hello_ok` handshake.
+  - For SSH/SCP remotes whose raw host is a personal `~/.ssh/config` alias (e.g., `mygit:billing.git`), `lore` runs offline `ssh -G` to match the resolved `HostName`.
+  - Non-matching repos fall back to `All Repos` in `lore ls` and the TUI; `lore new` refuses without an explicit `--repo <name>`.
+  - To deliberately file into a non-Git bucket (e.g., `ops`), pass `--repo ops` on the CLI (`lore new --repo ops "..."`) or set `repo: ops` in `$EDITOR` frontmatter. *(This is an accident guardrail, not a server-side security boundary.)*
 - `lore` always invokes OpenSSH as:
   ```bash
   ssh -T -o BatchMode=yes [-F <path>] <host> <remote_cmd>
