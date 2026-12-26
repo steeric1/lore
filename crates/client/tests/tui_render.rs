@@ -3112,3 +3112,74 @@ fn worker_wakes_callback_and_coalesces_superseded_preview_fetches() {
     assert_eq!(seen.trim(), "103");
     worker.shutdown();
 }
+
+#[test]
+fn list_header_shows_loading_while_connecting_and_dash_if_initial_connect_fails() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+
+    // 1. Initial Connecting state (before Connected triggers ListItems): never flash "0 items".
+    let conn_buf = render_to_buffer(&mut app, &mut cache, 100, 24);
+    let conn_text = buffer_text(&conn_buf);
+    assert!(conn_text.contains("loading…"), "{conn_text}");
+    assert!(!conn_text.contains("0 items"), "{conn_text}");
+    assert!(conn_text.contains("Loading items…"), "{conn_text}");
+
+    // 2. Connected with initial ListItems in flight: still shows "loading…".
+    let reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".to_string(),
+        server_version: 1,
+    });
+    let seq1 = match reqs.as_slice() {
+        [WorkerRequest::ListItems { seq, .. }] => *seq,
+        other => panic!("expected ListItems, got {other:?}"),
+    };
+    let inflight_buf = render_to_buffer(&mut app, &mut cache, 100, 24);
+    let inflight_text = buffer_text(&inflight_buf);
+    assert!(inflight_text.contains("loading…"), "{inflight_text}");
+    assert!(!inflight_text.contains("0 items"), "{inflight_text}");
+
+    // 3. Disconnected before any ItemsLoaded: show "—" and "Unable to load items.".
+    let _ = app.handle_worker_event(WorkerEvent::Disconnected {
+        message: "connection refused".to_string(),
+    });
+    let disc_buf = render_to_buffer(&mut app, &mut cache, 100, 24);
+    let disc_text = buffer_text(&disc_buf);
+    assert!(disc_text.contains("│ —"), "{disc_text}");
+    assert!(!disc_text.contains("0 items"), "{disc_text}");
+    assert!(!disc_text.contains("loading…"), "{disc_text}");
+    assert!(disc_text.contains("Unable to load items."), "{disc_text}");
+    assert!(!disc_text.contains("No items match"), "{disc_text}");
+
+    // 4. After reconnect + ItemsLoaded(empty): show "0 items" and empty-filter message.
+    let reqs2 = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".to_string(),
+        server_version: 1,
+    });
+    let seq2 = match reqs2.as_slice() {
+        [WorkerRequest::ListItems { seq, .. }] => *seq,
+        other => panic!("expected ListItems, got {other:?}"),
+    };
+    assert_ne!(seq1, seq2);
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: seq2,
+        items: vec![],
+    });
+    let empty_buf = render_to_buffer(&mut app, &mut cache, 100, 24);
+    let empty_text = buffer_text(&empty_buf);
+    assert!(empty_text.contains("0 items"), "{empty_text}");
+    assert!(
+        empty_text.contains("No items match the current filters."),
+        "{empty_text}"
+    );
+
+    // 5. After loading 1 item: show "1 item".
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: seq2,
+        items: vec![sample_items().remove(0)],
+    });
+    let one_buf = render_to_buffer(&mut app, &mut cache, 100, 24);
+    let one_text = buffer_text(&one_buf);
+    assert!(one_text.contains("1 item"), "{one_text}");
+    assert!(!one_text.contains("1 items"), "{one_text}");
+}

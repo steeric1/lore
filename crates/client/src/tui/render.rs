@@ -203,8 +203,12 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 RepoScope::CurrentRepo(repo) => format!("repo: {repo}"),
                 RepoScope::AllRepos => "ALL REPOS".to_string(),
             };
-            let count_text = if app.list_loading && !app.items_loaded {
-                "loading…".to_string()
+            let count_text = if !app.items_loaded {
+                if app.list_loading || matches!(app.connection, ConnectionState::Connecting) {
+                    "loading…".to_string()
+                } else {
+                    "—".to_string()
+                }
             } else if app.items.len() == 1 {
                 "1 item".to_string()
             } else {
@@ -482,6 +486,8 @@ fn draw_items_list(
     if app.items.is_empty() {
         let msg = if app.list_loading || matches!(app.connection, ConnectionState::Connecting) {
             "Loading items…"
+        } else if !app.items_loaded {
+            "Unable to load items."
         } else {
             "No items match the current filters."
         };
