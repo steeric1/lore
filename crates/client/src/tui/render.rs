@@ -1,5 +1,7 @@
 //! Ratatui layout and view rendering for `lore`.
 
+use std::time::Instant;
+
 use chrono::{DateTime, Utc};
 use lore_protocol::{ItemKind, ItemStatus, ItemSummary, ThreadDetail};
 use ratatui::Frame;
@@ -16,7 +18,7 @@ use crate::format::{format_relative_time, item_timestamp_labels};
 use crate::tui::highlight::{ThreadRenderCache, wrap_styled_line};
 use crate::tui::search::{has_any_match, highlight_str_spans, parse_search_terms};
 use crate::tui::state::{
-    App, ConnectionState, EditPickerState, InputMode, PendingDraft, RepoScope,
+    App, ConnectionState, DisconnectPhase, EditPickerState, InputMode, PendingDraft, RepoScope,
     ThreadSearchOverride, WIDE_SPLIT_THRESHOLD,
 };
 use crate::verbose::LogKind;
@@ -115,6 +117,18 @@ pub fn draw(
     cache: &mut ThreadRenderCache,
     now: DateTime<Utc>,
 ) {
+    draw_at(frame, app, cache, now, Instant::now());
+}
+
+/// Renders the entire `lore` TUI frame using an explicit monotonic timestamp for deterministic
+/// slow-grace yellow indicators and retry countdowns.
+pub fn draw_at(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    cache: &mut ThreadRenderCache,
+    now: DateTime<Utc>,
+    monotonic_now: Instant,
+) {
     let area = frame.area();
     app.terminal_width = area.width;
     app.list_area = None;
@@ -139,9 +153,9 @@ pub fn draw(
     ])
     .areas(area);
 
-    draw_header(frame, app, header_area);
+    draw_header(frame, app, header_area, monotonic_now);
     if disconnected_height > 0 {
-        draw_disconnected_banner(frame, app, banner_area);
+        draw_disconnected_banner(frame, app, banner_area, monotonic_now);
     }
 
     match app.view {
@@ -152,7 +166,7 @@ pub fn draw(
     if input_height > 0 {
         draw_input_bar(frame, app, input_area);
     }
-    draw_footer(frame, app, footer_area);
+    draw_footer(frame, app, footer_area, monotonic_now);
 
     if app.show_help {
         draw_help_overlay(frame, app.verbose, area);
@@ -165,24 +179,45 @@ pub fn draw(
     }
 }
 
-fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect, monotonic_now: Instant) {
     let (conn_label, conn_style) = match &app.connection {
-        ConnectionState::Connected { user, .. } => (
-            format!("● {user}"),
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
+        ConnectionState::Connected { user, .. } => {
+            if app.is_slow_waiting(monotonic_now) {
+                (
+                    "◌ waiting…".to_string(),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                (
+                    format!("● {user}"),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
+            }
+        }
         ConnectionState::Connecting => (
             "◌ connecting…".to_string(),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
-        ConnectionState::Disconnected { .. } => (
-            "✕ disconnected".to_string(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
+        ConnectionState::Disconnected { phase, .. } => {
+            let label = match phase {
+                DisconnectPhase::BackoffCooldown { .. } => {
+                    let secs = app.retry_countdown_secs(monotonic_now).unwrap_or(1);
+                    format!("✕ retry in {secs}s")
+                }
+                DisconnectPhase::Retrying { .. } => "✕ retrying…".to_string(),
+                DisconnectPhase::ManualOnly => "✕ disconnected".to_string(),
+            };
+            (
+                label,
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
+        }
     };
 
     let bar_bg = Color::Rgb(30, 34, 42);
@@ -311,16 +346,30 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(left_spans)).style(base), area);
 }
 
-fn draw_disconnected_banner(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let reason = match &app.connection {
-        ConnectionState::Disconnected { reason } => reason.trim(),
-        _ => "",
+fn draw_disconnected_banner(frame: &mut Frame<'_>, app: &App, area: Rect, monotonic_now: Instant) {
+    let (prefix, reason) = match &app.connection {
+        ConnectionState::Disconnected { reason, phase } => {
+            let prefix = match phase {
+                DisconnectPhase::BackoffCooldown { next_attempt, .. } => {
+                    let secs = app.retry_countdown_secs(monotonic_now).unwrap_or(1);
+                    format!(" Disconnected — retry {next_attempt}/5 in {secs}s")
+                }
+                DisconnectPhase::Retrying { attempt: Some(n) } => {
+                    format!(" Disconnected — retrying (attempt {n}/5)…")
+                }
+                DisconnectPhase::Retrying { attempt: None } => {
+                    " Disconnected — reconnecting…".to_string()
+                }
+                DisconnectPhase::ManualOnly => " ✕ disconnected — press R to reconnect".to_string(),
+            };
+            (prefix, reason.trim())
+        }
+        _ => (String::new(), ""),
     };
-    let prefix = " Disconnected — press R to reconnect";
-    let text = if reason.is_empty() || usize::from(area.width) <= str_width(prefix) + 5 {
-        prefix.to_string()
+    let text = if reason.is_empty() || usize::from(area.width) <= str_width(&prefix) + 5 {
+        prefix
     } else {
-        let avail = usize::from(area.width).saturating_sub(str_width(prefix) + 4);
+        let avail = usize::from(area.width).saturating_sub(str_width(&prefix) + 4);
         format!("{prefix} ({})", truncate_ellipsis(reason, avail))
     };
     let style = Style::default()
@@ -784,7 +833,6 @@ fn draw_thread_view(
         return;
     };
 
-    let thread_loading = thread.loading;
     let thread_focused_ref = thread.focused_ref;
     let thread_stale_badges = thread.stale_badges.clone();
     let thread_stale_rev = thread.stale_rev;
@@ -854,49 +902,32 @@ fn draw_thread_view(
         .border_style(Style::default().fg(MUTED_BORDER_COLOR))
         .padding(Padding::new(1, 1, 1, 0));
     let has_search_badge = active_search.is_some() && !search_terms.is_empty();
-    if thread_loading || has_search_badge {
-        let mut badge_spans = vec![Span::raw(" ")];
-        if thread_loading {
-            badge_spans.push(Span::styled(
-                "refreshing…",
-                Style::default().fg(Color::Gray),
-            ));
-        }
-        if let Some(q) = &active_search
-            && !search_terms.is_empty()
-        {
-            if thread_loading {
-                badge_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            }
-            let suffix = if !match_spans.is_empty() {
-                match clamped_active {
-                    Some(i) => format!("({}/{})", i + 1, match_spans.len()),
-                    None => {
-                        let word = if match_spans.len() == 1 {
-                            "match"
-                        } else {
-                            "matches"
-                        };
-                        format!("({} {word})", match_spans.len())
-                    }
+    if has_search_badge && let Some(q) = &active_search {
+        let suffix = if !match_spans.is_empty() {
+            match clamped_active {
+                Some(i) => format!("({}/{})", i + 1, match_spans.len()),
+                None => {
+                    let word = if match_spans.len() == 1 {
+                        "match"
+                    } else {
+                        "matches"
+                    };
+                    format!("({} {word})", match_spans.len())
                 }
-            } else if has_any_match(&detail.item.title, &search_terms)
-                || has_any_match(&detail.item.repo, &search_terms)
-            {
-                "(title match)".to_string()
-            } else {
-                "(no matches)".to_string()
-            };
-            badge_spans.push(Span::styled(
-                format!("/{q}"),
-                Style::default().fg(Color::LightGreen),
-            ));
-            badge_spans.push(Span::styled(
-                format!(" {suffix}"),
-                Style::default().fg(Color::Gray),
-            ));
-        }
-        badge_spans.push(Span::raw(" "));
+            }
+        } else if has_any_match(&detail.item.title, &search_terms)
+            || has_any_match(&detail.item.repo, &search_terms)
+        {
+            "(title match)".to_string()
+        } else {
+            "(no matches)".to_string()
+        };
+        let badge_spans = vec![
+            Span::raw(" "),
+            Span::styled(format!("/{q}"), Style::default().fg(Color::LightGreen)),
+            Span::styled(format!(" {suffix}"), Style::default().fg(Color::Gray)),
+            Span::raw(" "),
+        ];
         meta_block = meta_block.title_bottom(Line::from(badge_spans).right_aligned());
     }
     frame.render_widget(Paragraph::new(meta_lines).block(meta_block), meta_area);
@@ -1006,36 +1037,37 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
         .as_ref()
         .is_some_and(|t| matches!(t.search_override, ThreadSearchOverride::Local(_)));
     let has_thread_search = app.active_thread_search().is_some();
-    if matches!(app.connection, ConnectionState::Disconnected { .. }) {
+    if let ConnectionState::Disconnected { phase, .. } = &app.connection {
+        let r_label = match phase {
+            DisconnectPhase::BackoffCooldown { .. } => "force retry",
+            DisconnectPhase::Retrying { .. } | DisconnectPhase::ManualOnly => "reconnect",
+        };
         let mut hints = match app.view {
             crate::tui::state::View::List if app.filter.search.is_some() => vec![
-                ("R", "reconnect"),
+                ("R", r_label),
                 ("j/k", "nav"),
                 ("?", "help"),
                 ("q/Esc", "clear search"),
             ],
-            crate::tui::state::View::List => vec![
-                ("R", "reconnect"),
-                ("j/k", "nav"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
+            crate::tui::state::View::List => {
+                vec![("R", r_label), ("j/k", "nav"), ("?", "help"), ("q", "quit")]
+            }
             crate::tui::state::View::Thread if has_local_thread_search => vec![
-                ("R", "reconnect"),
+                ("R", r_label),
                 ("j/k", "scroll"),
                 ("n/N", "match"),
                 ("?", "help"),
                 ("q/Esc", "clear find"),
             ],
             crate::tui::state::View::Thread if has_thread_search => vec![
-                ("R", "reconnect"),
+                ("R", r_label),
                 ("j/k", "scroll"),
                 ("n/N", "match"),
                 ("?", "help"),
                 ("q", "back"),
             ],
             crate::tui::state::View::Thread => vec![
-                ("R", "reconnect"),
+                ("R", r_label),
                 ("j/k", "scroll"),
                 ("?", "help"),
                 ("q", "back"),
@@ -1185,9 +1217,19 @@ fn build_footer_hints_line(hints: &[(&str, &str)], max_width: u16, bar_bg: Color
     Line::from(spans)
 }
 
-fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect, monotonic_now: Instant) {
     let bar_bg = Color::Rgb(24, 27, 34);
-    let line = if let Some(status) = &app.status {
+    let line = if let Some(secs) = app.force_retry_armed_secs(monotonic_now) {
+        let prompt = format!("Retrying in {secs}s — press R again to force retry");
+        let msg = truncate_ellipsis(&prompt, usize::from(area.width).saturating_sub(2));
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default()
+                .bg(bar_bg)
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(status) = &app.status {
         let color = if status.is_error {
             Color::LightRed
         } else {
@@ -1246,7 +1288,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, verbose: bool, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  R           ", key_style),
-            Span::raw("Refresh (or reconnect when disconnected)"),
+            Span::raw("Refresh / Reconnect (R twice skips backoff)"),
         ]),
     ];
     if verbose {
@@ -1810,6 +1852,7 @@ mod tests {
 
         quiet.connection = ConnectionState::Disconnected {
             reason: "eof".into(),
+            phase: DisconnectPhase::ManualOnly,
         };
         assert!(!footer_hints(&quiet).contains(&("L", "logs")));
 
@@ -1822,6 +1865,7 @@ mod tests {
 
         verbose_list.connection = ConnectionState::Disconnected {
             reason: "eof".into(),
+            phase: DisconnectPhase::ManualOnly,
         };
         assert!(footer_hints(&verbose_list).contains(&("L", "logs")));
 
@@ -1829,6 +1873,7 @@ mod tests {
         assert!(footer_hints(&verbose_thread).contains(&("L", "logs")));
         verbose_thread.connection = ConnectionState::Disconnected {
             reason: "eof".into(),
+            phase: DisconnectPhase::ManualOnly,
         };
         assert!(footer_hints(&verbose_thread).contains(&("L", "logs")));
 

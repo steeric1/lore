@@ -8,9 +8,11 @@ use lore_client::config::TransportTarget;
 use lore_client::git::GitContext;
 use lore_client::transport::{CreateItemParams, SshClient};
 use lore_client::tui::highlight::ThreadRenderCache;
-use lore_client::tui::render::draw;
-use lore_client::tui::state::{App, ConnectionState, View};
-use lore_client::tui::worker::{LoadTarget, MutationKind, TuiWorker, WorkerEvent, WorkerRequest};
+use lore_client::tui::render::{draw, draw_at};
+use lore_client::tui::state::{App, ConnectionState, DisconnectPhase, View};
+use lore_client::tui::worker::{
+    DisconnectSource, LoadTarget, MutationKind, TuiWorker, WorkerEvent, WorkerRequest,
+};
 use lore_protocol::{
     CodeRef, Comment, CommentDetail, CommitAction, CommitLink, Item, ItemKind, ItemStatus,
     ItemSummary, ListItemsFilter, ThreadDetail,
@@ -223,13 +225,15 @@ fn list_view_narrow_and_wide_split_and_disconnected_banner() {
     assert!(wide_text.contains("src/sync.rs:10-13"));
     assert!(wide_text.contains("backoff = 0;"));
 
-    // Disconnected state shows banner while keeping list items visible.
+    // Disconnected state shows red backoff banner while keeping list items visible.
     let _ = app.handle_worker_event(WorkerEvent::Disconnected {
         message: "connection closed".into(),
+        timed_out: false,
+        source: DisconnectSource::Read,
     });
     let disc_buf = render_to_buffer(&mut app, &mut cache, 140, 36);
     let disc_text = buffer_text(&disc_buf);
-    assert!(disc_text.contains("Disconnected — press R to reconnect"));
+    assert!(disc_text.contains("Disconnected — retry 1/5 in"));
     assert!(disc_text.contains("Retry loop drops backoff"));
 }
 
@@ -481,6 +485,8 @@ fn worker_round_trips_against_local_lored_and_reconnects() {
         let mut app = App::new(None, None);
         let _ = app.handle_worker_event(WorkerEvent::Disconnected {
             message: "EOF".into(),
+            timed_out: false,
+            source: DisconnectSource::Read,
         });
         assert!(matches!(
             app.connection,
@@ -1324,10 +1330,16 @@ fn footer_renders_styled_key_hints_across_modes_without_wrapping() {
     assert_substr_style(&tag_buf, 23, "Esc", Color::Cyan, true, "tag Esc");
     let _ = app.handle_key(key(KeyCode::Esc));
 
-    // Disconnected List View at 80 cols.
+    // Disconnected List View at 80 cols (manual-only shows R:reconnect).
     let _ = app.handle_worker_event(WorkerEvent::Disconnected {
         message: "connection closed".into(),
+        timed_out: false,
+        source: DisconnectSource::Read,
     });
+    app.connection = ConnectionState::Disconnected {
+        reason: "connection closed".into(),
+        phase: DisconnectPhase::ManualOnly,
+    };
     app.status = None;
     let disc_buf = render_to_buffer(&mut app, &mut cache, 80, 24);
     assert_substr_style(&disc_buf, 23, "R", Color::Cyan, true, "disc R");
@@ -3049,7 +3061,13 @@ fn worker_wakes_callback_and_coalesces_superseded_preview_fetches() {
         program: script.to_string_lossy().into_owned(),
         args: vec![],
     };
-    let worker = TuiWorker::spawn_with_options(target, true, None, Some(wake));
+    let worker = TuiWorker::spawn_with_options(
+        target,
+        lore_client::config::DEFAULT_TIMEOUT,
+        true,
+        None,
+        Some(wake),
+    );
     let timeout = Duration::from_secs(5);
 
     // Wait for Connected.
@@ -3142,6 +3160,8 @@ fn list_header_shows_loading_while_connecting_and_dash_if_initial_connect_fails(
     // 3. Disconnected before any ItemsLoaded: show "—" and "Unable to load items.".
     let _ = app.handle_worker_event(WorkerEvent::Disconnected {
         message: "connection refused".to_string(),
+        timed_out: false,
+        source: DisconnectSource::Connect,
     });
     let disc_buf = render_to_buffer(&mut app, &mut cache, 100, 24);
     let disc_text = buffer_text(&disc_buf);
@@ -3182,4 +3202,210 @@ fn list_header_shows_loading_while_connecting_and_dash_if_initial_connect_fails(
     let one_text = buffer_text(&one_buf);
     assert!(one_text.contains("1 item"), "{one_text}");
     assert!(!one_text.contains("1 items"), "{one_text}");
+}
+
+#[test]
+fn connection_badges_backoff_double_r_and_no_inline_refreshing() {
+    use std::time::Instant;
+
+    let render_at = |app: &mut App, cache: &mut ThreadRenderCache, now: Instant| -> Buffer {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
+        terminal
+            .draw(|frame| draw_at(frame, app, cache, fixed_now(), now))
+            .expect("draw frame");
+        terminal.backend().buffer().clone()
+    };
+
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let mut cache = ThreadRenderCache::default();
+    let t0 = Instant::now();
+
+    // 1. Initial Connecting -> Yellow "◌ connecting…".
+    let buf = render_at(&mut app, &mut cache, t0);
+    assert_substr_style(
+        &buf,
+        0,
+        "◌ connecting…",
+        Color::Yellow,
+        true,
+        "initial connecting",
+    );
+
+    // 2. Connected with fast in-flight RPC -> Green "● alice"; Thread View has NO inline "refreshing…".
+    let reqs = app.handle_worker_event_at(
+        WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        },
+        t0,
+    );
+    let thread_seq = reqs
+        .iter()
+        .find_map(|r| match r {
+            WorkerRequest::GetItem {
+                seq,
+                target: LoadTarget::ThreadView,
+                ..
+            } => Some(*seq),
+            _ => None,
+        })
+        .unwrap();
+    let fast_buf = render_at(&mut app, &mut cache, t0 + Duration::from_millis(500));
+    assert_substr_style(&fast_buf, 0, "● alice", Color::Green, true, "healthy green");
+
+    // 3. Past 1.5s slow grace -> Yellow "◌ waiting…".
+    let slow_buf = render_at(&mut app, &mut cache, t0 + Duration::from_millis(1600));
+    assert_substr_style(
+        &slow_buf,
+        0,
+        "◌ waiting…",
+        Color::Yellow,
+        true,
+        "slow waiting yellow",
+    );
+
+    // Load thread detail and trigger R refresh -> bottom bar shows "Refreshing…", NO inline "refreshing…".
+    let _ = app.handle_worker_event_at(
+        WorkerEvent::ItemLoaded {
+            seq: thread_seq,
+            target: LoadTarget::ThreadView,
+            detail: sample_thread_detail(),
+        },
+        t0 + Duration::from_millis(1700),
+    );
+    let _ = app.handle_key_at(key(KeyCode::Char('R')), t0 + Duration::from_secs(2));
+    let refresh_buf = render_at(&mut app, &mut cache, t0 + Duration::from_secs(2));
+    let refresh_text = buffer_text(&refresh_buf);
+    assert!(
+        row_text(&refresh_buf, 23).contains("Refreshing…"),
+        "expected bottom status bar Refreshing…:\n{refresh_text}"
+    );
+    assert!(
+        !refresh_text.contains("refreshing…"),
+        "Thread View meta_block must not show inline refreshing…:\n{refresh_text}"
+    );
+
+    // 4. Timeout -> sticky Red "✕ retry in 2s" + banner + first R arms live prompt.
+    let td = t0 + Duration::from_secs(14);
+    let _ = app.handle_worker_event_at(
+        WorkerEvent::Disconnected {
+            message: "timed out after 12s".into(),
+            timed_out: true,
+            source: DisconnectSource::Read,
+        },
+        td,
+    );
+    let cd_buf = render_at(&mut app, &mut cache, td);
+    assert_substr_style(
+        &cd_buf,
+        0,
+        "✕ retry in 2s",
+        Color::Red,
+        true,
+        "red cooldown header",
+    );
+    assert!(row_text(&cd_buf, 1).contains("Disconnected — retry 1/5 in 2s"));
+
+    // Arm double-R -> footer shows live yellow countdown prompt.
+    let _ = app.handle_key_at(key(KeyCode::Char('R')), td);
+    let armed_buf = render_at(&mut app, &mut cache, td);
+    assert_substr_style(
+        &armed_buf,
+        23,
+        "Retrying in 2s — press R again to force retry",
+        Color::Yellow,
+        true,
+        "double-R armed prompt",
+    );
+
+    // Second R -> sticky Red "✕ retrying…" while attempt is in flight.
+    let _ = app.handle_key_at(key(KeyCode::Char('R')), td);
+    let retry_buf = render_at(&mut app, &mut cache, td);
+    assert_substr_style(
+        &retry_buf,
+        0,
+        "✕ retrying…",
+        Color::Red,
+        true,
+        "sticky red retrying",
+    );
+    assert!(row_text(&retry_buf, 1).contains("Disconnected — retrying (attempt 1/5)…"));
+
+    // 5. ManualOnly -> Red "✕ disconnected" + banner "✕ disconnected — press R to reconnect".
+    app.connection = ConnectionState::Disconnected {
+        reason: "down".into(),
+        phase: DisconnectPhase::ManualOnly,
+    };
+    app.status = None;
+    let manual_buf = render_at(&mut app, &mut cache, td);
+    assert_substr_style(
+        &manual_buf,
+        0,
+        "✕ disconnected",
+        Color::Red,
+        true,
+        "manual only header",
+    );
+    assert!(row_text(&manual_buf, 1).contains("✕ disconnected — press R to reconnect"));
+    assert!(row_text(&manual_buf, 23).contains("R:reconnect"));
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_timeout_emits_typed_disconnect_and_drops_stale_queued_reads() {
+    let target = TransportTarget::LocalCommand {
+        program: "sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            r#"IFS= read -r _hello
+printf '{"req_id":1,"type":"hello_ok","server_version":1,"user":"alice"}\n'
+exec sleep 30"#
+                .to_string(),
+        ],
+    };
+
+    let worker =
+        TuiWorker::spawn_with_options(target, Duration::from_millis(150), false, None, None);
+    match worker
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Connected event")
+    {
+        WorkerEvent::Connected { user, .. } => assert_eq!(user, "alice"),
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    // Queue two reads: the first times out, the second must be dropped silently (no duplicate Disconnected).
+    worker.send(WorkerRequest::ListItems {
+        seq: 1,
+        filter: ListItemsFilter::default(),
+    });
+    worker.send(WorkerRequest::GetItem {
+        seq: 2,
+        id: 1,
+        target: LoadTarget::ThreadView,
+    });
+
+    match worker
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Disconnected timeout event")
+    {
+        WorkerEvent::Disconnected {
+            timed_out,
+            source,
+            message,
+        } => {
+            assert!(timed_out, "expected timed_out=true");
+            assert_eq!(source, DisconnectSource::Read);
+            assert!(message.contains("timed out"), "message={message}");
+        }
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+
+    // No duplicate Disconnected event for queued GetItem(seq=2).
+    assert!(
+        worker.recv_timeout(Duration::from_millis(150)).is_err(),
+        "queued stale read must not emit a duplicate Disconnected event"
+    );
+    worker.shutdown();
 }

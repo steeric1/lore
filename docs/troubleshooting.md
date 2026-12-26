@@ -8,6 +8,7 @@ Back to [README.md](../README.md).
 
 - [First-Line Diagnostics (`doctor` + `-v`)](#first-line-diagnostics-doctor---v)
 - [SSH `BatchMode=yes` / `ssh-agent` Failures](#ssh-batchmodeyes--ssh-agent-failures)
+- [Timeouts, Stalled Connections & Firewall Rate Limits (`ufw limit`)](#timeouts-stalled-connections--firewall-rate-limits-ufw-limit)
 - [`allowed_origin_hosts` Refusals & Unexpected `All Repos`](#allowed_origin_hosts-refusals--unexpected-all-repos)
 - [Remote Shell Profile or MOTD Breaking NDJSON `stdout`](#remote-shell-profile-or-motd-breaking-ndjson-stdout)
 - [`version_mismatch` Errors](#version_mismatch-errors)
@@ -76,6 +77,54 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 - **Empty / whitespace-only:** unset `LORE_SSH_CONFIG` (`unset LORE_SSH_CONFIG`) to use OpenSSH's default config.
 - **File does not exist / is a directory / not readable:** verify the path points to a readable SSH config file (not a directory or broken symlink).
 - When `LORE_LOCAL_CMD` is set, `LORE_SSH_CONFIG` is ignored completely.
+
+---
+
+## Timeouts, Stalled Connections & Firewall Rate Limits (`ufw limit`)
+
+`lore` enforces a unified request and connect timeout (default **`12s`**, configurable via `timeout_secs` in `~/.config/lore/config.toml` or `LORE_TIMEOUT_SECS`, range `1..=3600`). One-shot CLI commands fail fast on timeout (`lore new -e` preserves the draft file on disk); the TUI kills the wedged child `ssh` process, turns the top-right indicator red, and retries automatically along `2s → 4s → 8s → 16s → 30s` before falling back to manual `R` (never auto-replaying mutations).
+
+### `ControlMaster` Half-Open Socket Caveat
+
+Killing `lore`'s child `ssh` process unsticks the TUI immediately. **However**, if you enable OpenSSH `ControlMaster` **without** `ServerAliveInterval` and the shared master connection goes half-open (for example after laptop sleep or a silent Wi-Fi drop), every reconnect attempt will keep attaching to the wedged master socket and timing out until either `ServerAliveInterval` reaps it or you close it manually:
+
+```bash
+ssh -O exit lore-vps
+```
+
+Add client keepalives to `~/.ssh/config` so OpenSSH detects dead TCP connections automatically (note that **Windows OpenSSH does not support `ControlMaster`**):
+
+```sshconfig
+Host lore-vps
+  HostName vps.example.com
+  User lore
+  IdentitiesOnly yes
+  ServerAliveInterval 30
+  ServerAliveCountMax 3
+  # Unix (Linux/macOS) only:
+  ControlMaster auto
+  ControlPath ~/.ssh/sockets/%C
+  ControlPersist 10m
+```
+
+### Orphaned `lored` Processes on Silent Drops (VPS `sshd_config`)
+
+If a client disappears without sending TCP RST/FIN, its server-side `lored` process stays alive until `sshd` drops the session. Configure keepalives in `/etc/ssh/sshd_config` (or a drop-in under `/etc/ssh/sshd_config.d/`) on the VPS and reload `sshd`:
+
+```sshconfig
+ClientAliveInterval 60
+ClientAliveCountMax 3
+```
+
+### `Connection refused` After Rapid `lore` Runs (`ufw limit`)
+
+**Symptoms:** Opening and closing `lore` (or running several `lore ls` / `lore new` commands back to back) briefly fails with `Connection refused` even though `sshd` is healthy.
+
+**Cause:** `ufw limit ssh` rate-limits new TCP connections from the same IP (6 connections per 30 seconds by default).
+
+**Fix:**
+- **Unix clients (recommended):** Enable `ControlMaster auto` + `ControlPersist` in `~/.ssh/config` (above) so repeated `lore` invocations reuse one SSH session instead of opening new TCP connections.
+- **VPS firewall (if key-only SSH is enforced):** Switch `ufw limit` to `allow` (e.g., `sudo ufw delete limit OpenSSH && sudo ufw allow OpenSSH`, or the matching port rule).
 
 ---
 
@@ -168,13 +217,13 @@ Or `lore ls` / the TUI unexpectedly opens in `All Repos` from inside a Git repos
 **Symptoms:** Pushing a commit with `Fixes #42` succeeds, but `#42` stays open and has no commit link.
 
 **Checks:**
-0. Run `sudo -u lore lored doctor --db /var/lib/lore/lore.db --repos-dir /srv/git` and verify `repos-dir` counts your hook as Lore-managed (or re-install via `lored hook install`).
-1. **Executable bit:** `ls -l /srv/git/<repo>.git/hooks/post-receive` must show `-rwxr-xr-x`. Fix with `chmod 0755`.
-2. **Matching `--db` path:** Verify the hook points to the exact same `--db` file as `authorized_keys`.
-3. **Matching repo name:** `basename "$(pwd)" .git` must match `items.repo`. If a bare repo directory is named differently, hardcode `--repo <name>` in that hook.
-4. **Commit directive syntax:** Must match word-bounded `refs`/`ref`/`see`/`relate(s) to #ID` or `fix(es/ed)`/`close(s/d)`/`resolve(s/d) #ID`. Words like `prefixes #42` or `discloses #42` intentionally do not match.
-5. **Check `stderr` warnings on push:** `lored ingest-hook` always exits `0` so it never blocks `git push`; warnings are printed to `stderr` (`remote: lored ingest-hook: warning: ...`).
-6. **Re-run safely:** Because `commit_links` has `UNIQUE (item_id, repo, commit_sha)`, manually replaying a ref update into `lored ingest-hook` is idempotent.
+1. Run `sudo -u lore lored doctor --db /var/lib/lore/lore.db --repos-dir /srv/git` and verify `repos-dir` counts your hook as Lore-managed (or re-install via `lored hook install`).
+2. **Executable bit:** `ls -l /srv/git/<repo>.git/hooks/post-receive` must show `-rwxr-xr-x`. Fix with `chmod 0755`.
+3. **Matching `--db` path:** Verify the hook points to the exact same `--db` file as `authorized_keys`.
+4. **Matching repo name:** `basename "$(pwd)" .git` must match `items.repo`. If a bare repo directory is named differently, hardcode `--repo <name>` in that hook.
+5. **Commit directive syntax:** Must match word-bounded `refs`/`ref`/`see`/`relate(s) to #ID` or `fix(es/ed)`/`close(s/d)`/`resolve(s/d) #ID`. Words like `prefixes #42` or `discloses #42` intentionally do not match.
+6. **Check `stderr` warnings on push:** `lored ingest-hook` always exits `0` so it never blocks `git push`; warnings are printed to `stderr` (`remote: lored ingest-hook: warning: ...`).
+7. **Re-run safely:** Because `commit_links` has `UNIQUE (item_id, repo, commit_sha)`, manually replaying a ref update into `lored ingest-hook` is idempotent.
 
 ---
 

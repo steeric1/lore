@@ -803,9 +803,10 @@ fn tui_disconnect_banner_preserves_state_and_reconnects() -> termlens::Result<()
         .expect("run kill -9");
     assert!(kill_status.success(), "kill -9 {pid1} failed");
 
-    // Idle TuiWorker waits on req_rx.recv(); triggering `R` surfaces the broken pipe.
+    // Idle TuiWorker waits on req_rx.recv(); triggering `R` surfaces the broken pipe
+    // and enters the sticky-red backoff cooldown.
     t.send(Key::Char('R'))?;
-    t.wait_until(|s| s.contains("Disconnected — press R to reconnect"))?;
+    t.wait_until(|s| s.contains("Disconnected — retry 1/5 in"))?;
 
     let disc_screen = t.screen();
     let banner_cell = disc_screen.cell(1, 2).expect("banner cell (1, 2)");
@@ -825,10 +826,9 @@ fn tui_disconnect_banner_preserves_state_and_reconnects() -> termlens::Result<()
         "expected thread state preserved during disconnect:\n{disc_screen}"
     );
 
-    // Second `R` reconnects by spawning a fresh `lored` process.
-    t.send(Key::Char('R'))?;
+    // Either automatic backoff fires within ~2s or double-R forces it immediately.
     t.wait_until(|s| {
-        !s.contains("Disconnected — press R to reconnect")
+        !s.contains("Disconnected — retry")
             && s.contains("● smoke")
             && s.contains("DISCONNECT_BODY_MARKER_88")
     })?;
@@ -938,5 +938,127 @@ fn tui_mouse_wheel_scrolling_and_burst_coalescing() -> termlens::Result<()> {
     let status = t.wait_exit()?;
     assert!(status.success(), "unexpected exit status: {status:?}");
     assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_hung_server_slow_grace_timeout_double_r_and_reconnect() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+    env.lore_cmd()
+        .args(["new", "Timeout recovery item"])
+        .assert()
+        .success();
+
+    let recover_flag = env.tmp_dir.join("recover");
+    let recover_flag_arg = quote_shell_arg(&recover_flag.to_string_lossy());
+    let wrapper = env.write_executable_script(
+        "hang-then-recover.sh",
+        &format!(
+            "#!/bin/sh\n\
+             if [ -f {recover_flag_arg} ]; then\n\
+               exec {}\n\
+             fi\n\
+             IFS= read -r _hello\n\
+             printf '{{\"req_id\":1,\"type\":\"hello_ok\",\"server_version\":1,\"user\":\"smoke\"}}\\n'\n\
+             exec sleep 30\n",
+            env.local_cmd()
+        ),
+    );
+    let extra_env = [
+        (
+            "LORE_LOCAL_CMD",
+            OsString::from(quote_shell_arg(&wrapper.to_string_lossy())),
+        ),
+        ("LORE_LOCAL_TIMEOUT_MS", OsString::from("600")),
+        ("LORE_LOCAL_SLOW_GRACE_MS", OsString::from("150")),
+        (
+            "LORE_LOCAL_BACKOFF_MS",
+            OsString::from("5000,5000,5000,5000,5000"),
+        ),
+    ];
+
+    let mut t = spawn_lore_pty_with_options(&env, 100, 24, None, &[], &extra_env, None)?;
+
+    // Slow-grace yellow badge appears while initial list_items hangs.
+    t.wait_until(|s| s.contains("◌ waiting…"))?;
+
+    // Timeout trips -> sticky-red cooldown banner and header indicator.
+    t.wait_until(|s| s.contains("✕ retry in") && s.contains("Disconnected — retry 1/5 in"))?;
+
+    // Server recovers; pressing R once arms confirmation, pressing R again forces immediate retry.
+    std::fs::write(&recover_flag, "ok").expect("create recover flag");
+    t.send(Key::Char('R'))?;
+    t.wait_until(|s| s.contains("press R again to force retry"))?;
+
+    t.send(Key::Char('R'))?;
+    t.wait_until(|s| s.contains("● smoke") && s.contains("Timeout recovery item"))?;
+
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    Ok(())
+}
+
+#[test]
+fn tui_five_failed_retries_enter_manual_only_then_single_r_recovers() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+    env.lore_cmd()
+        .args(["new", "Manual recovery item"])
+        .assert()
+        .success();
+
+    let recover_flag = env.tmp_dir.join("manual_recover");
+    let recover_flag_arg = quote_shell_arg(&recover_flag.to_string_lossy());
+    let attempts_file = env.tmp_dir.join("attempts.log");
+    let attempts_arg = quote_shell_arg(&attempts_file.to_string_lossy());
+    let wrapper = env.write_executable_script(
+        "fail-until-recovered.sh",
+        &format!(
+            "#!/bin/sh\n\
+             printf 'x\\n' >> {attempts_arg}\n\
+             if [ -f {recover_flag_arg} ]; then\n\
+               exec {}\n\
+             fi\n\
+             echo 'simulated outage' >&2\n\
+             exit 255\n",
+            env.local_cmd()
+        ),
+    );
+    let extra_env = [
+        (
+            "LORE_LOCAL_CMD",
+            OsString::from(quote_shell_arg(&wrapper.to_string_lossy())),
+        ),
+        ("LORE_LOCAL_TIMEOUT_MS", OsString::from("500")),
+        ("LORE_LOCAL_BACKOFF_MS", OsString::from("40,40,40,40,40")),
+    ];
+
+    let mut t = spawn_lore_pty_with_options(&env, 100, 24, None, &[], &extra_env, None)?;
+
+    // Wait until all 5 automatic retries fail and TUI settles into manual-only mode.
+    t.wait_until(|s| {
+        s.contains("✕ disconnected — press R to reconnect")
+            && s.contains("Reconnect failed after 5 attempts")
+    })?;
+
+    // Wait briefly and verify no further automatic connection attempts are spawned.
+    std::thread::sleep(Duration::from_millis(250));
+    let attempts = std::fs::read_to_string(&attempts_file).expect("read attempts");
+    let count = attempts.lines().count();
+    assert_eq!(
+        count, 6,
+        "expected 1 initial + 5 auto retries = 6 attempts, got {count}"
+    );
+
+    // Enable recovery; a single R reconnects immediately (no double-R prompt).
+    std::fs::write(&recover_flag, "ok").expect("create recover flag");
+    t.send(Key::Char('R'))?;
+    t.wait_until(|s| s.contains("● smoke") && s.contains("Manual recovery item"))?;
+
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
     Ok(())
 }

@@ -13,7 +13,7 @@ Back to [README.md](../README.md).
 | Protocol unit tests | `crates/protocol/src/{lib,hook}.rs` | NDJSON round-trips, validation, `@ref` parsing and 60-line cap, durations, digests, and `HOOK_PROTOCOL_VERSION` wire contracts |
 | Server unit tests | `crates/server/src/{db,git_ref,hook,setup/*}.rs` | SQLite WAL/`ReadOnlyStore`, FTS5 sanitization, `commit_links`, digests, bare-repo staleness, hook directives/`ingest-push`, and setup/doctor helpers |
 | Hook unit tests | `crates/hook/src/{cli,config,git,transport,setup/*}.rs` | CLI/env validation, SSH argv and `LORE_HOOK_LOCAL_CMD`, batching/timeouts, layout paths, `known_hosts`, hook checksums, and `doctor` |
-| Client unit tests | `crates/client/src/**` | CLI/config/origin policy, verbose logs, clipboard, `$EDITOR` drafts, Git context, `@ref`s, and TUI `highlight`, `search`, `render`, and `state` |
+| Client unit tests | `crates/client/src/**` | CLI/config/timeout/origin policy, verbose logs, clipboard, `$EDITOR` drafts, `SshClient` timeout kill/reap/cancel, Git context, `@ref`s, and TUI `highlight`, `search`, `render`, and `state` (backoff, slow-grace, double-`R`, write safety) |
 | Web unit tests | `crates/web/src/{format,markdown,query}.rs` | Relative times, timestamp labels, `syntect` highlighting, XSS sanitization, `@ref` splitting, query parsing, and `sanitize_back_url` |
 | VPS simulator unit tests | `tools/vps-sim/src/{cli,cmd,ssh_config,ssh_client}.rs` | CLI/env validation, shell quoting, env isolation, Cargo JSON artifacts, single/dual SSH configs, hooks, and `known_hosts` parsing |
 | Sandbox seeder unit tests | `tools/seed-sandbox/src/{cli,cmd,git_fixtures,github,paths}.rs` | CLI flags, Cargo JSON resolution, offline repo/`@ref`/staleness fixtures, token extraction, and GitHub `curl` parsing |
@@ -21,10 +21,10 @@ Back to [README.md](../README.md).
 | Server setup integration | `crates/server/tests/setup_integration.rs` | `lored key`, `hook install`/`uninstall` (`--dry-run`, idempotency, tamper/custom refusal), and `doctor` diagnostics |
 | Hook end-to-end integration | `crates/hook/tests/integration.rs` | Offline bare-repo `git push` → `lore-hook` → `lored ingest-push`: directives, zero-commit skip, replay, multi-batch streaming, and exit `0` errors |
 | Hook setup integration | `crates/hook/tests/setup_integration.rs` | `lore-hook` `init`, `uninstall`, `install-hook`, `uninstall-hook`, and `doctor` across all 4 layouts (offline) |
-| Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | `SshClient`, CLI `new`/`ls`/`<id>`/`digest`, `-v` stderr isolation, `LORE_SSH_CONFIG`, origin policy, and `lore new -e` draft handling |
-| Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | Narrow/wide layouts, cards, highlighting, search, mouse scrolling, timestamps, modals, verbose logs, background worker, and preview coalescing |
+| Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | `SshClient` (including timeout kill/reap), CLI `new`/`ls`/`<id>`/`digest`, fail-fast CLI timeouts, `-v` stderr isolation, `LORE_SSH_CONFIG`, origin policy, and `lore new -e` draft preservation |
+| Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | Narrow/wide layouts, cards, highlighting, search, mouse scrolling, timestamps, modals, verbose logs, green/yellow/red connection badges, backoff countdowns, double-`R` prompt, unified status bar, background worker timeouts, and preview coalescing |
 | End-to-end CLI & hook smoke | `crates/client/tests/cli_and_hook_smoke.rs` | `lore new --ref` → `ls` → piped `<id>` → `git push` closing `#1` → `Fixes #9999` exits `0` → `digest` |
-| Interactive PTY smoke | `crates/client/tests/tui_pty_smoke.rs` | `termlens` PTY flows: create/`@ref`/reply/close, split-pane search, draft recovery, `$EDITOR` suspend/`o`, clipboard, resize, disconnect/`R`, mouse, and `-v`/`L` |
+| Interactive PTY smoke | `crates/client/tests/tui_pty_smoke.rs` | `termlens` PTY flows: create/`@ref`/reply/close, split-pane search, draft recovery, `$EDITOR` suspend/`o`, clipboard, resize, disconnect/backoff/double-`R`/manual-only/`R`, hung-server timeout recovery, mouse, and `-v`/`L` |
 | Web HTTP integration | `crates/web/tests/web_integration.rs` | Axum `oneshot`: list filters/pagination, thread view/`404`/staleness, headers/`healthz`/WAL concurrency, and end-to-end XSS sanitization |
 
 ---
@@ -244,7 +244,7 @@ Automated tests use `LORE_LOCAL_CMD`, `TestBackend`, and POSIX `/bin/sh` TTY scr
 
 - [ ] **Real `nvim`/`vim`/`nano` inside real `tmux`:** spot-check `n`, `r`, `e`, and `o` for editor-specific `DECSCUSR` cursor-shape reset, `tmux` escape-time, and truecolor palette quirks. *(Core suspend/resume, cooked mode, alternate screen, cursor visibility, mouse tracking, and header SGR restoration are automated in `tui_pty_smoke`.)*
 - [ ] **Host clipboard paste & OSC 52 passthrough (`y`):** verify `Refs #<id>` actually pastes into another OS window via native tools (`wl-copy`/`xclip`/`xsel`/`pbcopy`) and over SSH / `tmux` (`set-clipboard on`). *(OSC 52 wire emission and native helper invocation are automated in `tui_pty_smoke`.)*
-- [ ] **Silent SSH network drop:** verify behavior on a real TCP/network blackhole (e.g., Wi-Fi drop or laptop sleep relying on `ServerAliveInterval`) and confirm `R` reconnects once connectivity returns. *(Mid-session `lored` death, red disconnect banner, preserved UI state, and `R` reconnect are automated in `tui_pty_smoke`.)*
+- [ ] **Silent SSH network drop:** verify behavior on a real TCP/network blackhole (e.g., Wi-Fi drop or laptop sleep with/without `ControlMaster` and `ServerAliveInterval`) and confirm timeout kill, sticky-red backoff, double-`R` force retry, manual `R` recovery, and `ssh -O exit <host>` clearing a wedged `ControlMaster` socket. *(Mid-session `lored` death, hung-server timeout → yellow → red backoff → double-`R` → reconnect, 5-failure manual-only fallback, and write-timeout draft preservation are automated in `tui_pty_smoke` and `cli_integration`.)*
 - [ ] **Terminal scroll feel:** spot-check trackpad/wheel inertia and subjective responsiveness on scroll-multiplier terminals (e.g., Zed, Alacritty, macOS). *(SGR wheel pane routing across List/Preview/Thread/`L` modal and 25ms burst coalescing are automated in `tui_pty_smoke`.)*
 
 ### Web UI (`lore-web`)

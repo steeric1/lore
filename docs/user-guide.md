@@ -89,11 +89,13 @@ git lore ls
 ```toml
 host = "lore@vps.example.com"
 remote_cmd = "lored" # optional; defaults to "lored"
+timeout_secs = 12 # optional; connect & per-RPC timeout in seconds (1..=3600, default: 12)
 allowed_origin_hosts = ["git-vps.example.com"] # optional; guards Git auto-detection
 ```
 
 - `host` must be non-empty, must not start with `-`, and must not contain whitespace or control characters.
 - `remote_cmd` is ignored by the server when your SSH key uses a forced `command="..."` entry in `authorized_keys` (see [deployment.md](./deployment.md)).
+- `timeout_secs` sets a single shared timeout (default **`12` seconds**, allowed range `1..=3600`) applied to both establishing a session (spawning `ssh` + `hello`/`hello_ok` handshake) and awaiting any individual RPC response. One-shot CLI commands (`lore ls`, `lore new`, `lore <id>`, `lore digest`) fail fast on timeout with a non-zero exit code and no retry loop (`lore new -e` preserves the `$EDITOR` draft on disk).
 - `lore` always invokes OpenSSH as:
   ```bash
   ssh -T -o BatchMode=yes [-F <path>] <host> <remote_cmd>
@@ -138,13 +140,37 @@ allowed_origin_hosts = ["git-vps.example.com"] # optional; guards Git auto-detec
    ```
    *(Bare `lore@vps.example.com:2222` without `ssh://` is rejected by OpenSSH.)*
 
+#### Recommended OpenSSH Keepalives & Multiplexing
+
+Transport keepalives and connection multiplexing are intentionally delegated to OpenSSH rather than reimplemented inside `lore`. Recommended client `~/.ssh/config` settings:
+
+```sshconfig
+Host lore-vps
+  HostName vps.example.com
+  User lore
+  IdentityFile ~/.ssh/lore_ed25519
+  IdentitiesOnly yes
+  ServerAliveInterval 30
+  ServerAliveCountMax 3
+  # Unix (Linux/macOS) only — Windows OpenSSH does not support ControlMaster:
+  ControlMaster auto
+  ControlPath ~/.ssh/sockets/%C
+  ControlPersist 10m
+```
+
+*(Create `~/.ssh/sockets` with `mkdir -p ~/.ssh/sockets && chmod 700 ~/.ssh/sockets` on Unix.)*
+
+- **`ControlMaster` half-open socket caveat:** Killing `lore`'s child `ssh` process on timeout unsticks the TUI immediately. However, if you use `ControlMaster` **without** `ServerAliveInterval` and the master socket goes half-open (e.g., after laptop sleep or a Wi-Fi drop), reconnect attempts will keep attaching to the wedged master and timing out until `ServerAliveInterval` reaps it—or until you manually run `ssh -O exit <host>`.
+- **VPS `sshd_config` & `ufw limit`:** On the server, set `ClientAliveInterval 60` and `ClientAliveCountMax 3` so orphaned `lored` processes are reaped promptly on silent drops, and be aware that `ufw limit` can trigger `Connection refused` when opening/closing `lore` rapidly without `ControlMaster`. See [troubleshooting.md](./troubleshooting.md#timeouts-stalled-connections--firewall-rate-limits-ufw-limit).
+
 ### Configuration Precedence
 
 Resolved in strict order:
 
-1. `LORE_LOCAL_CMD` — bypasses SSH, `host`, and `remote_cmd` and spawns a local server command (supports POSIX single/double quotes and backslash escapes). When set, `LORE_SSH_CONFIG` is ignored, though `allowed_origin_hosts` from `config.toml` is still loaded if present.
-2. `LORE_HOST` — overrides `host` from `config.toml` only (`remote_cmd` and `allowed_origin_hosts` from `config.toml` still apply).
-3. Config file path:
+1. `LORE_LOCAL_CMD` — bypasses SSH, `host`, and `remote_cmd` and spawns a local server command (supports POSIX single/double quotes and backslash escapes). When set, `LORE_SSH_CONFIG` is ignored, though `allowed_origin_hosts` and `timeout_secs` from `config.toml` are still loaded if present.
+2. `LORE_HOST` — overrides `host` from `config.toml` only (`remote_cmd`, `timeout_secs`, and `allowed_origin_hosts` from `config.toml` still apply).
+3. `LORE_TIMEOUT_SECS` — overrides `timeout_secs` from `config.toml` (positive integer seconds in `1..=3600`, default `12`).
+4. Config file path:
    1. `$LORE_CONFIG`
    2. `$XDG_CONFIG_HOME/lore/config.toml`
    3. On Unix: `$HOME/.config/lore/config.toml`.
@@ -269,11 +295,19 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 
 ### Views & Layout
 
-- **List View (default):** Header shows active scope (`repo: <name>` or `ALL REPOS`), filters (`open`/`closed`/`all status`, `all kinds`/`issues`/`discussions`, optional `tag:<tag>`, optional `/<query>`), item count, and connection indicator (`● <user>`, `◌ connecting…`, or `✕ disconnected`). Pinned items are prefixed with `*`.
+- **List View (default):** Header shows active scope (`repo: <name>` or `ALL REPOS`), filters (`open`/`closed`/`all status`, `all kinds`/`issues`/`discussions`, optional `tag:<tag>`, optional `/<query>`), item count, and connection indicator:
+  - **Green (`● <user>`):** Connected and healthy.
+  - **Yellow (`◌ connecting…` / `◌ waiting…`):** Shown during the initial connection attempt, or after an in-flight read/refresh exceeds the `1.5s` grace period (preventing header flicker on fast responses).
+  - **Red (sticky until `hello_ok`):** Entered immediately on disconnect or timeout. Displays `✕ retry in Xs` during cooldown countdowns, `✕ retrying…` while retry attempts are in flight, and `✕ disconnected` once automatic retries stop.
+  Pinned items are prefixed with `*`.
 - **Responsive split pane:** On terminals `>= 120` columns wide, List View splits into the list (`40%`) on the left and a live Thread Preview (`60%`) on the right. Rapid selection changes debounce preview fetches so scrolling stays responsive. Narrower terminals render a single pane.
 - **Thread View:** Header bar displays a breadcrumb (`repo: <name> > #<id>`) above the metadata block (`#ID`, title, kind/status badges, pinned marker, repo, author, branch, short SHA, tags). Timestamps always show `created <relative>`, adding `· updated <relative>` only when `updated_at > created_at` and the relative label differs from `created` (adapting layout to viewport width; never search-highlighted). The scrollable feed renders the body and replies inside rounded bordered cards (`╭ ... ╮`, `╭ N replies ───╮`) with full-width comment dividers, `syntect`-highlighted fenced Markdown code blocks (```` ```lang ```` / `~~~lang`) alongside bordered `@ref` snippet cards, comments, and commit-link events.
-- **Dynamic footer & status notices:** Footer key hints adapt to context (`p:pin`/`p:unpin`, `x:close`/`x:reopen`, `[/]:refs` and `o:open ref` only when `@ref`s exist, `n/N:match` when search is active, and `L:logs` under `--verbose`). Info and error notices auto-clear after a few seconds; in-flight notices like `Refreshing…` stay visible until the action completes or fails.
-- **Disconnected banner:** If SSH drops, UI state is preserved and a red banner displays `Disconnected — press R to reconnect`.
+- **Dynamic footer & unified status bar:** Footer key hints adapt to context (`p:pin`/`p:unpin`, `x:close`/`x:reopen`, `[/]:refs` and `o:open ref` only when `@ref`s exist, `n/N:match` when search is active, and `L:logs` under `--verbose`). Operational refresh, timeout, and retry status appear consistently in the bottom status bar alongside the top-right connection indicator (no separate inline `"refreshing…"` label inside Thread View). Info and error notices auto-clear after a few seconds; in-flight notices like `Refreshing…` stay visible until the action completes or fails.
+- **Disconnected banner, exponential backoff & write safety:** If SSH drops or times out, UI state is preserved, the top-right indicator stays red, and a red banner tracks reconnect progress:
+  - `lore` automatically schedules up to **5 retries** with exponential backoff **`2s → 4s → 8s → 16s → 30s`**.
+  - **Double-`R` force retry:** Pressing `R` once during a cooldown arms confirmation in the bottom status bar (`Retrying in Xs — press R again to force retry`). Pressing `R` a second time skips only the remaining cooldown **without resetting the retry counter or curve position**. Navigating or waiting clears the armed confirmation.
+  - **Manual-only fallback:** After the 5th failed attempt, automatic retries stop and the banner settles on `✕ disconnected — press R to reconnect`. A single `R` then attempts a reconnect immediately (failures stay in manual-only mode). Only a successful `hello_ok` resets the 5-attempt budget.
+  - **No auto-replay of writes:** Read views refresh automatically after reconnect, but timed-out mutations (`create_item`, `update_item`, `add_comment`, `update_comment`, `set_item_status`, `set_item_pinned`, `set_item_tags`) are **never** replayed automatically to prevent duplicates. `$EDITOR` drafts are preserved on disk and inline writes warn you to verify changes after reconnecting.
 
 ### Keybindings
 
@@ -285,7 +319,7 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 | `Esc` | Same as `q`, plus cancels inline prompts (`/` or `t`) |
 | `Ctrl+c` | Quit immediately from any view or modal |
 | `?` | Toggle help overlay |
-| `R` | Refresh current view from server, or reconnect when disconnected |
+| `R` | Refresh when connected; press twice during a backoff cooldown to skip the remaining delay; press once in manual-only disconnected mode to reconnect |
 | `L` | Toggle verbose log modal (when launched with `-v` / `--verbose`) |
 
 #### List View

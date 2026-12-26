@@ -1,6 +1,7 @@
 //! Typed errors for `lore-client` library modules.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use lore_protocol::{ErrorCode, ProtocolError};
 use thiserror::Error;
@@ -35,6 +36,9 @@ pub enum ConfigError {
 
     #[error("invalid local command '{input}': {reason}")]
     InvalidLocalCommand { input: String, reason: &'static str },
+
+    #[error("invalid timeout '{value}': {reason}")]
+    InvalidTimeout { value: String, reason: String },
 }
 
 /// Errors produced by `SshClient` NDJSON transport operations.
@@ -55,6 +59,9 @@ pub enum TransportError {
     #[error("disconnected from server{}", format_stderr_suffix(.stderr))]
     Disconnected { stderr: String },
 
+    #[error("timed out after {}{}", format_timeout_duration(*.timeout), format_stderr_suffix(.stderr))]
+    TimedOut { timeout: Duration, stderr: String },
+
     #[error("protocol version mismatch: {0}")]
     VersionMismatch(String),
 
@@ -74,6 +81,17 @@ fn format_stderr_suffix(stderr: &str) -> String {
         String::new()
     } else {
         format!(" ({trimmed})")
+    }
+}
+
+/// Formats a timeout duration concisely (e.g. `"12s"`, `"250ms"`, `"1.5s"`).
+pub fn format_timeout_duration(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 && timeout.as_secs() > 0 {
+        format!("{}s", timeout.as_secs())
+    } else if timeout < Duration::from_secs(1) {
+        format!("{}ms", timeout.as_millis())
+    } else {
+        format!("{:.1}s", timeout.as_secs_f64())
     }
 }
 

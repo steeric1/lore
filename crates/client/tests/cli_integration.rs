@@ -876,3 +876,119 @@ fn cli_allowed_origin_hosts_client_and_server_override() {
     );
     assert!(String::from_utf8_lossy(&srv_allowed.stdout).contains("Created issue #3 in billing"));
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_timeout_fails_fast_and_preserves_editor_draft() {
+    let dir = TempDir::new().expect("tempdir");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+    // Server completes handshake, then hangs on create_item/list_items.
+    let hang_after_hello = dir.path().join("hang-after-hello.sh");
+    std::fs::write(
+        &hang_after_hello,
+        "#!/bin/sh\n\
+         IFS= read -r _hello\n\
+         printf '{\"req_id\":1,\"type\":\"hello_ok\",\"server_version\":1,\"user\":\"alice\"}\\n'\n\
+         exec sleep 30\n",
+    )
+    .expect("write hung server script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&hang_after_hello).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hang_after_hello, perms).unwrap();
+    }
+    let local_cmd = quote_shell_arg(&hang_after_hello.to_string_lossy());
+
+    // 1. `lore ls` fails fast with non-zero exit code and no retries.
+    let start = std::time::Instant::now();
+    let ls_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&work_dir)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env("LORE_LOCAL_TIMEOUT_MS", "200")
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["ls", "--all-repos"])
+        .output()
+        .expect("run timed-out lore ls");
+    assert!(!ls_out.status.success());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "lore ls timeout took too long: {:?}",
+        start.elapsed()
+    );
+    let ls_err = String::from_utf8_lossy(&ls_out.stderr);
+    assert!(
+        ls_err.contains("timed out after 200ms"),
+        "expected timeout message in stderr, got: {ls_err}"
+    );
+
+    // 2. `lore new -e` preserves the $EDITOR draft file on disk when submission times out.
+    let draft_marker = dir.path().join("draft_path.txt");
+    let draft_marker_arg = quote_shell_arg(&draft_marker.to_string_lossy());
+    let editor = dir.path().join("fake-editor.sh");
+    std::fs::write(
+        &editor,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' \"$1\" > {draft_marker_arg}\n\
+             printf 'Must survive timeout\\n' >> \"$1\"\n"
+        ),
+    )
+    .expect("write fake editor");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&editor).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&editor, perms).unwrap();
+    }
+
+    let new_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&work_dir)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env("LORE_LOCAL_TIMEOUT_MS", "200")
+        .env("EDITOR", &editor)
+        .env("VISUAL", &editor)
+        .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
+        .args(["new", "-e", "--repo", "billing", "Timed out item"])
+        .output()
+        .expect("run timed-out lore new -e");
+    assert!(!new_out.status.success());
+    let new_err = String::from_utf8_lossy(&new_out.stderr);
+    assert!(
+        new_err.contains("timed out after 200ms"),
+        "expected timeout message in stderr, got: {new_err}"
+    );
+    assert!(
+        new_err.contains("draft preserved at"),
+        "expected preserved draft path in stderr, got: {new_err}"
+    );
+    let saved_path = PathBuf::from(std::fs::read_to_string(&draft_marker).unwrap().trim());
+    assert!(
+        saved_path.is_file(),
+        "draft file should still exist at '{}'",
+        saved_path.display()
+    );
+    assert!(
+        std::fs::read_to_string(&saved_path)
+            .unwrap()
+            .contains("Must survive timeout")
+    );
+    let _ = std::fs::remove_file(&saved_path);
+
+    // 3. Invalid LORE_TIMEOUT_SECS fails pre-spawn.
+    let bad_timeout = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&work_dir)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env("LORE_TIMEOUT_SECS", "0")
+        .env_remove("LORE_LOCAL_TIMEOUT_MS")
+        .args(["ls", "--all-repos"])
+        .output()
+        .expect("run lore ls with invalid timeout");
+    assert!(!bad_timeout.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_timeout.stderr);
+    assert!(bad_err.contains("invalid timeout '0'"), "stderr={bad_err}");
+}

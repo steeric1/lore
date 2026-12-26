@@ -22,7 +22,7 @@ use crate::git::{GitContext, IgnoredGitRepo, origin_matches_allowed_hosts};
 use crate::transport::CreateItemParams;
 use crate::tui::highlight::collect_ordered_code_refs;
 use crate::tui::search::{has_any_match, parse_search_terms};
-use crate::tui::worker::{LoadTarget, MutationKind, WorkerEvent, WorkerRequest};
+use crate::tui::worker::{DisconnectSource, LoadTarget, MutationKind, WorkerEvent, WorkerRequest};
 use crate::verbose::{LogKind, VerboseLogEntry};
 
 /// Minimum terminal width (columns) to show the List + Thread Preview split pane.
@@ -117,12 +117,65 @@ enum MouseScrollDir {
     Down,
 }
 
+/// Delay before switching the connected header indicator to yellow while awaiting an RPC.
+pub const DEFAULT_SLOW_GRACE: Duration = Duration::from_millis(1500);
+
+/// Exponential-backoff retry cooldowns after disconnect or timeout (5 automatic attempts).
+pub const DEFAULT_BACKOFF_STEPS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
+
+/// Time window during which pressing `R` a second time skips an active retry cooldown.
+pub const FORCE_RETRY_ARM_TTL: Duration = Duration::from_secs(5);
+
+/// Configurable TUI timing parameters (test-overridable via `LORE_LOCAL_*` under `LORE_LOCAL_CMD`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiTiming {
+    pub slow_grace: Duration,
+    pub backoff_steps: [Duration; 5],
+    pub force_retry_arm_ttl: Duration,
+}
+
+impl Default for TuiTiming {
+    fn default() -> Self {
+        Self {
+            slow_grace: DEFAULT_SLOW_GRACE,
+            backoff_steps: DEFAULT_BACKOFF_STEPS,
+            force_retry_arm_ttl: FORCE_RETRY_ARM_TTL,
+        }
+    }
+}
+
+/// Phase within the sticky-red disconnected state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisconnectPhase {
+    BackoffCooldown {
+        next_attempt: u8,
+        retry_at: Instant,
+        force_armed_until: Option<Instant>,
+    },
+    Retrying {
+        attempt: Option<u8>,
+    },
+    ManualOnly,
+}
+
 /// Current transport session state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Connecting,
-    Connected { user: String, server_version: u32 },
-    Disconnected { reason: String },
+    Connected {
+        user: String,
+        server_version: u32,
+    },
+    Disconnected {
+        reason: String,
+        phase: DisconnectPhase,
+    },
 }
 
 /// Active repository scope filter in List View.
@@ -660,8 +713,9 @@ pub struct App {
     pub should_quit: bool,
     pub terminal_width: u16,
     pub list_area: Option<Rect>,
+    pub timing: TuiTiming,
+    in_flight_rpcs: HashMap<u64, Instant>,
     pending_refresh: Option<PendingRefresh>,
-    pending_reconnect: bool,
     pending_verbose_mirror: Vec<VerboseLogEntry>,
     unfiltered_git_ctx: Option<GitContext>,
     origin_host: Option<String>,
@@ -723,8 +777,9 @@ impl App {
             should_quit: false,
             terminal_width: 0,
             list_area: None,
+            timing: TuiTiming::default(),
+            in_flight_rpcs: HashMap::new(),
             pending_refresh: None,
-            pending_reconnect: false,
             pending_verbose_mirror: Vec::new(),
             unfiltered_git_ctx,
             origin_host: None,
@@ -745,6 +800,11 @@ impl App {
 
     pub fn with_verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
+        self
+    }
+
+    pub fn with_timing(mut self, timing: TuiTiming) -> Self {
+        self.timing = timing;
         self
     }
 
@@ -858,11 +918,92 @@ impl App {
         seq
     }
 
+    fn track_rpc(&mut self, seq: u64, now: Instant) {
+        if matches!(self.connection, ConnectionState::Connected { .. }) {
+            self.in_flight_rpcs.insert(seq, now);
+        }
+    }
+
+    /// Returns true when connected and at least one in-flight RPC has exceeded `slow_grace`.
+    pub fn is_slow_waiting(&self, now: Instant) -> bool {
+        if !matches!(self.connection, ConnectionState::Connected { .. }) {
+            return false;
+        }
+        self.in_flight_rpcs.values().min().is_some_and(|&started| {
+            now.saturating_duration_since(started) >= self.timing.slow_grace
+        })
+    }
+
+    /// Returns the rounded-up seconds remaining during an automatic retry cooldown.
+    pub fn retry_countdown_secs(&self, now: Instant) -> Option<u64> {
+        let ConnectionState::Disconnected {
+            phase: DisconnectPhase::BackoffCooldown { retry_at, .. },
+            ..
+        } = &self.connection
+        else {
+            return None;
+        };
+        Some(ceil_secs(retry_at.saturating_duration_since(now)).max(1))
+    }
+
+    /// Returns the remaining cooldown seconds while double-`R` force-retry confirmation is armed.
+    pub fn force_retry_armed_secs(&self, now: Instant) -> Option<u64> {
+        let ConnectionState::Disconnected {
+            phase:
+                DisconnectPhase::BackoffCooldown {
+                    retry_at,
+                    force_armed_until: Some(armed_until),
+                    ..
+                },
+            ..
+        } = &self.connection
+        else {
+            return None;
+        };
+        if now >= *armed_until {
+            return None;
+        }
+        Some(ceil_secs(retry_at.saturating_duration_since(now)).max(1))
+    }
+
+    fn disarm_force_retry(&mut self) {
+        if let ConnectionState::Disconnected {
+            phase:
+                DisconnectPhase::BackoffCooldown {
+                    force_armed_until, ..
+                },
+            ..
+        } = &mut self.connection
+        {
+            *force_armed_until = None;
+        }
+    }
+
+    fn disconnected_action_error(&self, verb: &str) -> StatusMessage {
+        match &self.connection {
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::ManualOnly,
+                ..
+            } => StatusMessage::error(format!(
+                "Cannot {verb} while disconnected — press R to reconnect"
+            )),
+            ConnectionState::Disconnected { .. } => {
+                StatusMessage::error(format!("Cannot {verb} while disconnected (reconnecting…)"))
+            }
+            _ => StatusMessage::error(format!("Cannot {verb} while connecting…")),
+        }
+    }
+
     fn request_list(&mut self) -> WorkerRequest {
+        self.request_list_at(Instant::now())
+    }
+
+    fn request_list_at(&mut self, now: Instant) -> WorkerRequest {
         self.pending_refresh = None;
         let seq = self.alloc_seq();
         self.list_seq = seq;
         self.list_loading = true;
+        self.track_rpc(seq, now);
         WorkerRequest::ListItems {
             seq,
             filter: self.filter.to_protocol_filter(),
@@ -891,11 +1032,16 @@ impl App {
     }
 
     fn request_thread(&mut self, id: i64) -> WorkerRequest {
+        self.request_thread_at(id, Instant::now())
+    }
+
+    fn request_thread_at(&mut self, id: i64, now: Instant) -> WorkerRequest {
         let seq = self.alloc_seq();
         self.thread_seq = seq;
         if let Some(thread) = &mut self.thread {
             thread.loading = true;
         }
+        self.track_rpc(seq, now);
         WorkerRequest::GetItem {
             seq,
             id,
@@ -904,8 +1050,13 @@ impl App {
     }
 
     fn request_preview(&mut self, id: i64) -> WorkerRequest {
+        self.request_preview_at(id, Instant::now())
+    }
+
+    fn request_preview_at(&mut self, id: i64, now: Instant) -> WorkerRequest {
         let superseded_seq = self.preview_seq;
         if superseded_seq != 0 {
+            self.in_flight_rpcs.remove(&superseded_seq);
             self.settle_refresh_seq(superseded_seq, None);
         }
         let seq = self.alloc_seq();
@@ -917,6 +1068,7 @@ impl App {
         if switching {
             self.preview.reset_scroll();
         }
+        self.track_rpc(seq, now);
         WorkerRequest::GetItem {
             seq,
             id,
@@ -1058,7 +1210,7 @@ impl App {
             self.preview.pending_fetch = Some((selected.id, now + PREVIEW_DEBOUNCE));
             Vec::new()
         } else {
-            vec![self.request_preview(selected.id)]
+            vec![self.request_preview_at(selected.id, now)]
         }
     }
 
@@ -1085,22 +1237,69 @@ impl App {
         Vec::new()
     }
 
-    /// Returns the earliest pending timer deadline (preview debounce or status expiration).
+    /// Returns the earliest pending timer deadline (preview debounce, status TTL, slow-grace
+    /// yellow transition, backoff countdown tick, or force-retry disarm).
     pub fn next_deadline(&self) -> Option<Instant> {
-        let preview_due = if self.is_wide() && self.view == View::List {
-            self.preview.pending_fetch.map(|(_, due_at)| due_at)
-        } else {
-            None
-        };
-        let status_due = self.status.as_ref().and_then(|s| s.expires_at);
-        match (preview_due, status_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        self.next_deadline_from(Instant::now())
     }
 
-    /// Expires due transient status notices and fires due debounced preview fetches.
+    /// Returns the earliest pending timer deadline relative to `now`.
+    pub fn next_deadline_from(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |due: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(due),
+                None => due,
+            });
+        };
+
+        if self.is_wide()
+            && self.view == View::List
+            && let Some((_, due_at)) = self.preview.pending_fetch
+        {
+            consider(due_at);
+        }
+        if let Some(expires_at) = self.status.as_ref().and_then(|s| s.expires_at) {
+            consider(expires_at);
+        }
+
+        match &self.connection {
+            ConnectionState::Connected { .. } => {
+                if let Some(&oldest) = self.in_flight_rpcs.values().min() {
+                    let due = oldest + self.timing.slow_grace;
+                    if due > now {
+                        consider(due);
+                    }
+                }
+            }
+            ConnectionState::Disconnected {
+                phase:
+                    DisconnectPhase::BackoffCooldown {
+                        retry_at,
+                        force_armed_until,
+                        ..
+                    },
+                ..
+            } => {
+                consider(next_countdown_tick(now, *retry_at));
+                if let Some(armed_until) = *force_armed_until
+                    && armed_until > now
+                {
+                    consider(armed_until);
+                }
+            }
+            ConnectionState::Connecting
+            | ConnectionState::Disconnected {
+                phase: DisconnectPhase::Retrying { .. } | DisconnectPhase::ManualOnly,
+                ..
+            } => {}
+        }
+
+        earliest
+    }
+
+    /// Expires due transient status notices, advances automatic retry cooldowns, and fires due
+    /// debounced preview fetches.
     pub fn tick(&mut self, now: Instant) -> Vec<WorkerRequest> {
         if self
             .status
@@ -1110,6 +1309,41 @@ impl App {
         {
             self.status = None;
         }
+
+        let fire_retry = match &mut self.connection {
+            ConnectionState::Disconnected {
+                phase:
+                    DisconnectPhase::BackoffCooldown {
+                        next_attempt,
+                        retry_at,
+                        force_armed_until,
+                    },
+                ..
+            } => {
+                if force_armed_until.is_some_and(|u| now >= u) {
+                    *force_armed_until = None;
+                }
+                if now >= *retry_at {
+                    Some(*next_attempt)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(attempt) = fire_retry {
+            if let ConnectionState::Disconnected { phase, .. } = &mut self.connection {
+                *phase = DisconnectPhase::Retrying {
+                    attempt: Some(attempt),
+                };
+            }
+            self.status = Some(StatusMessage::persistent(format!(
+                "Retrying (attempt {attempt}/5)…"
+            )));
+            self.log_verbose(LogKind::Info, format!("transport: auto-retry {attempt}/5"));
+            return vec![WorkerRequest::Reconnect];
+        }
+
         if !self.is_wide() || self.view != View::List {
             self.preview.pending_fetch = None;
             return Vec::new();
@@ -1119,7 +1353,7 @@ impl App {
         };
         if now >= due_at {
             if matches!(self.connection, ConnectionState::Connected { .. }) {
-                return vec![self.request_preview(id)];
+                return vec![self.request_preview_at(id, now)];
             }
             self.preview.pending_fetch = None;
         }
@@ -1178,6 +1412,9 @@ impl App {
         }
 
         // Global non-modal shortcuts.
+        if !matches!(key.code, KeyCode::Char('R')) {
+            self.disarm_force_retry();
+        }
         match key.code {
             KeyCode::Char('?') => {
                 self.show_help = true;
@@ -1188,7 +1425,7 @@ impl App {
                 return Vec::new();
             }
             KeyCode::Char('R') => {
-                return self.handle_refresh_or_reconnect();
+                return self.handle_refresh_or_reconnect(now);
             }
             _ => {}
         }
@@ -1396,26 +1633,58 @@ impl App {
         Vec::new()
     }
 
-    fn handle_refresh_or_reconnect(&mut self) -> Vec<WorkerRequest> {
-        if matches!(self.connection, ConnectionState::Disconnected { .. }) {
-            self.connection = ConnectionState::Connecting;
-            self.pending_refresh = None;
-            self.pending_reconnect = true;
-            self.status = Some(StatusMessage::persistent("Reconnecting…"));
-            return vec![WorkerRequest::Reconnect];
-        }
-        if matches!(self.connection, ConnectionState::Connecting) {
-            self.status = Some(StatusMessage::persistent("Connecting…"));
-            return Vec::new();
+    fn handle_refresh_or_reconnect(&mut self, now: Instant) -> Vec<WorkerRequest> {
+        match &mut self.connection {
+            ConnectionState::Disconnected { phase, .. } => match phase {
+                DisconnectPhase::BackoffCooldown {
+                    next_attempt,
+                    retry_at,
+                    force_armed_until,
+                } => {
+                    if force_armed_until.is_some_and(|u| now < u) {
+                        let attempt = *next_attempt;
+                        *phase = DisconnectPhase::Retrying {
+                            attempt: Some(attempt),
+                        };
+                        self.pending_refresh = None;
+                        self.status = Some(StatusMessage::persistent(format!(
+                            "Retrying (attempt {attempt}/5)…"
+                        )));
+                        self.log_verbose(
+                            LogKind::Info,
+                            format!("transport: forced retry {attempt}/5 (skipped cooldown)"),
+                        );
+                        return vec![WorkerRequest::Reconnect];
+                    }
+                    *force_armed_until =
+                        Some((now + self.timing.force_retry_arm_ttl).min(*retry_at));
+                    return Vec::new();
+                }
+                DisconnectPhase::Retrying { .. } => {
+                    return Vec::new();
+                }
+                DisconnectPhase::ManualOnly => {
+                    *phase = DisconnectPhase::Retrying { attempt: None };
+                    self.pending_refresh = None;
+                    self.status = Some(StatusMessage::persistent("Reconnecting…"));
+                    self.log_verbose(LogKind::Info, "transport: manual reconnect");
+                    return vec![WorkerRequest::Reconnect];
+                }
+            },
+            ConnectionState::Connecting => {
+                self.status = Some(StatusMessage::persistent("Connecting…"));
+                return Vec::new();
+            }
+            ConnectionState::Connected { .. } => {}
         }
 
         self.status = Some(StatusMessage::persistent("Refreshing…"));
-        let mut reqs = vec![self.request_list()];
+        let mut reqs = vec![self.request_list_at(now)];
         let mut pending_seqs = vec![self.list_seq];
         match self.view {
             View::Thread => {
                 if let Some(id) = self.thread.as_ref().map(|t| t.item_id) {
-                    reqs.push(self.request_thread(id));
+                    reqs.push(self.request_thread_at(id, now));
                     pending_seqs.push(self.thread_seq);
                 }
             }
@@ -1423,7 +1692,7 @@ impl App {
                 if self.is_wide()
                     && let Some(id) = self.selected_item().map(|it| it.id)
                 {
-                    reqs.push(self.request_preview(id));
+                    reqs.push(self.request_preview_at(id, now));
                     pending_seqs.push(self.preview_seq);
                 }
             }
@@ -1578,7 +1847,12 @@ impl App {
                     .collect();
                 match normalize_tags(raw_tags) {
                     Ok(tags) => {
+                        if !matches!(self.connection, ConnectionState::Connected { .. }) {
+                            self.status = Some(self.disconnected_action_error("edit tags"));
+                            return Vec::new();
+                        }
                         let seq = self.alloc_seq();
+                        self.track_rpc(seq, Instant::now());
                         self.status = Some(StatusMessage::persistent("Updating tags…"));
                         vec![WorkerRequest::SetItemTags {
                             seq,
@@ -1720,19 +1994,22 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('p') => {
+                if !matches!(self.connection, ConnectionState::Connected { .. }) {
+                    self.status = Some(self.disconnected_action_error("pin/unpin"));
+                    return Vec::new();
+                }
                 let Some(item) = self.selected_item() else {
                     return Vec::new();
                 };
                 let id = item.id;
                 let pinned = !item.pinned;
                 let seq = self.alloc_seq();
+                self.track_rpc(seq, now);
                 vec![WorkerRequest::SetItemPinned { seq, id, pinned }]
             }
             KeyCode::Char('n') => {
                 if !matches!(self.connection, ConnectionState::Connected { .. }) {
-                    self.status = Some(StatusMessage::error(
-                        "Cannot create item while disconnected — press R to reconnect",
-                    ));
+                    self.status = Some(self.disconnected_action_error("create item"));
                     return Vec::new();
                 }
                 if self.in_flight_draft.is_some() {
@@ -1856,6 +2133,10 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('x') => {
+                if !matches!(self.connection, ConnectionState::Connected { .. }) {
+                    self.status = Some(self.disconnected_action_error("change status"));
+                    return Vec::new();
+                }
                 let Some(detail) = self.thread.as_ref().and_then(|t| t.detail.as_ref()) else {
                     return Vec::new();
                 };
@@ -1865,6 +2146,7 @@ impl App {
                     ItemStatus::Closed => ItemStatus::Open,
                 };
                 let seq = self.alloc_seq();
+                self.track_rpc(seq, Instant::now());
                 vec![WorkerRequest::SetItemStatus {
                     seq,
                     id,
@@ -1872,15 +2154,24 @@ impl App {
                 }]
             }
             KeyCode::Char('p') => {
+                if !matches!(self.connection, ConnectionState::Connected { .. }) {
+                    self.status = Some(self.disconnected_action_error("pin/unpin"));
+                    return Vec::new();
+                }
                 let Some(detail) = self.thread.as_ref().and_then(|t| t.detail.as_ref()) else {
                     return Vec::new();
                 };
                 let id = detail.item.id;
                 let pinned = !detail.item.pinned;
                 let seq = self.alloc_seq();
+                self.track_rpc(seq, Instant::now());
                 vec![WorkerRequest::SetItemPinned { seq, id, pinned }]
             }
             KeyCode::Char('t') => {
+                if !matches!(self.connection, ConnectionState::Connected { .. }) {
+                    self.status = Some(self.disconnected_action_error("edit tags"));
+                    return Vec::new();
+                }
                 let Some(detail) = self.thread.as_ref().and_then(|t| t.detail.as_ref()) else {
                     return Vec::new();
                 };
@@ -1905,9 +2196,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if !matches!(self.connection, ConnectionState::Connected { .. }) {
-                    self.status = Some(StatusMessage::error(
-                        "Cannot reply while disconnected — press R to reconnect",
-                    ));
+                    self.status = Some(self.disconnected_action_error("reply"));
                     return Vec::new();
                 }
                 if self.in_flight_draft.is_some() {
@@ -1928,9 +2217,7 @@ impl App {
             }
             KeyCode::Char('e') => {
                 let ConnectionState::Connected { user, .. } = &self.connection else {
-                    self.status = Some(StatusMessage::error(
-                        "Cannot edit while disconnected — press R to reconnect",
-                    ));
+                    self.status = Some(self.disconnected_action_error("edit"));
                     return Vec::new();
                 };
                 if self.in_flight_draft.is_some() {
@@ -2203,6 +2490,7 @@ impl App {
                 warnings,
             } => {
                 let seq = self.alloc_seq();
+                self.track_rpc(seq, Instant::now());
                 self.in_flight_draft = Some(InFlightDraft {
                     seq,
                     kind,
@@ -2280,6 +2568,15 @@ impl App {
 
     /// Reduces a worker event into state updates and optional follow-up requests.
     pub fn handle_worker_event(&mut self, event: WorkerEvent) -> Vec<WorkerRequest> {
+        self.handle_worker_event_at(event, Instant::now())
+    }
+
+    /// Reduces a worker event at an explicit `now` timestamp for deterministic tests.
+    pub fn handle_worker_event_at(
+        &mut self,
+        event: WorkerEvent,
+        now: Instant,
+    ) -> Vec<WorkerRequest> {
         match event {
             WorkerEvent::VerboseLog(entry) => {
                 if self.verbose {
@@ -2296,29 +2593,30 @@ impl App {
                 user,
                 server_version,
             } => {
+                let was_disconnected =
+                    matches!(self.connection, ConnectionState::Disconnected { .. });
                 self.connection = ConnectionState::Connected {
                     user,
                     server_version,
                 };
+                self.in_flight_rpcs.clear();
                 self.pending_refresh = None;
-                self.status = if std::mem::take(&mut self.pending_reconnect) {
-                    Some(StatusMessage::info("Reconnected"))
-                } else {
-                    None
-                };
+                self.status = was_disconnected.then(|| StatusMessage::info("Reconnected"));
                 let mut reqs = Vec::new();
                 if self.view == View::Thread
                     && let Some(id) = self.thread.as_ref().map(|t| t.item_id)
                 {
-                    reqs.push(self.request_thread(id));
+                    reqs.push(self.request_thread_at(id, now));
                 }
-                reqs.push(self.request_list());
+                reqs.push(self.request_list_at(now));
                 reqs
             }
-            WorkerEvent::Disconnected { message } => {
-                self.connection = ConnectionState::Disconnected {
-                    reason: message.clone(),
-                };
+            WorkerEvent::Disconnected {
+                message,
+                timed_out,
+                source,
+            } => {
+                self.in_flight_rpcs.clear();
                 self.list_loading = false;
                 if let Some(thread) = &mut self.thread {
                     thread.loading = false;
@@ -2326,21 +2624,101 @@ impl App {
                 self.preview.loading = false;
                 self.preview.pending_fetch = None;
                 self.last_preview_burst = None;
-                let had_refresh = self.pending_refresh.take().is_some();
-                let had_reconnect = std::mem::take(&mut self.pending_reconnect);
-                // Hard Invariant #7: preserve any in-flight draft on disconnect.
+                self.pending_refresh = None;
+
+                let (next_phase, status_msg) = match &self.connection {
+                    ConnectionState::Connecting | ConnectionState::Connected { .. } => {
+                        let delay = self.timing.backoff_steps[0];
+                        let secs = ceil_secs(delay).max(1);
+                        let msg = if timed_out {
+                            format!("Timed out — retrying in {secs}s")
+                        } else {
+                            format!("Disconnected — retrying in {secs}s")
+                        };
+                        (
+                            DisconnectPhase::BackoffCooldown {
+                                next_attempt: 1,
+                                retry_at: now + delay,
+                                force_armed_until: None,
+                            },
+                            Some(StatusMessage::error(msg)),
+                        )
+                    }
+                    ConnectionState::Disconnected {
+                        phase:
+                            DisconnectPhase::Retrying {
+                                attempt: Some(attempt),
+                            },
+                        ..
+                    } => {
+                        let attempt = *attempt;
+                        if attempt < 5 {
+                            let delay = self.timing.backoff_steps[usize::from(attempt)];
+                            let secs = ceil_secs(delay).max(1);
+                            (
+                                DisconnectPhase::BackoffCooldown {
+                                    next_attempt: attempt + 1,
+                                    retry_at: now + delay,
+                                    force_armed_until: None,
+                                },
+                                Some(StatusMessage::error(format!(
+                                    "Retry {attempt}/5 failed — next in {secs}s"
+                                ))),
+                            )
+                        } else {
+                            (
+                                DisconnectPhase::ManualOnly,
+                                Some(StatusMessage::error(
+                                    "Reconnect failed after 5 attempts — press R to reconnect",
+                                )),
+                            )
+                        }
+                    }
+                    ConnectionState::Disconnected {
+                        phase: DisconnectPhase::Retrying { attempt: None },
+                        ..
+                    } => (
+                        DisconnectPhase::ManualOnly,
+                        Some(StatusMessage::error(format!("Reconnect failed: {message}"))),
+                    ),
+                    ConnectionState::Disconnected {
+                        phase: DisconnectPhase::BackoffCooldown { .. } | DisconnectPhase::ManualOnly,
+                        ..
+                    } => {
+                        // Duplicate disconnect event while already waiting/manual — preserve phase.
+                        return Vec::new();
+                    }
+                };
+
+                self.connection = ConnectionState::Disconnected {
+                    reason: message.clone(),
+                    phase: next_phase,
+                };
+
+                // Hard Invariant #7: preserve any in-flight draft on disconnect/timeout.
+                // Never auto-replay write RPCs.
                 if let Some(draft) = self.in_flight_draft.take() {
+                    let error_message = if timed_out {
+                        format!(
+                            "Write timed out ({message}) — server may have already committed; reconnect and verify before resubmitting"
+                        )
+                    } else {
+                        format!(
+                            "Disconnected while submitting ({message}) — reconnect and verify before resubmitting"
+                        )
+                    };
                     let pending = PendingDraft {
                         kind: draft.kind,
                         draft_path: draft.draft_path,
-                        error_message: format!("Disconnected while submitting: {message}"),
+                        error_message,
                     };
                     self.log_verbose(
                         LogKind::Warning,
                         format!(
-                            "draft: preserved {} at '{}' (disconnected)",
+                            "draft: preserved {} at '{}' ({})",
                             pending.kind.label(),
-                            pending.draft_path.display()
+                            pending.draft_path.display(),
+                            if timed_out { "timeout" } else { "disconnected" }
                         ),
                     );
                     self.status = Some(StatusMessage::error(format!(
@@ -2349,18 +2727,20 @@ impl App {
                         pending.draft_path.display()
                     )));
                     self.draft_recovery = Some(pending);
-                } else if had_refresh {
-                    self.status = Some(StatusMessage::error(format!("Refresh failed: {message}")));
-                } else if had_reconnect {
-                    self.status =
-                        Some(StatusMessage::error(format!("Reconnect failed: {message}")));
-                } else if self.status.as_ref().is_some_and(|s| s.expires_at.is_none()) {
-                    self.status = None;
+                } else if source == DisconnectSource::Write {
+                    self.status = Some(StatusMessage::error(if timed_out {
+                        "Write timed out — verify changes after reconnecting"
+                    } else {
+                        "Disconnected during write — verify changes after reconnecting"
+                    }));
+                } else {
+                    self.status = status_msg;
                 }
                 // Preserve items, filters, selected_idx, thread.detail, and preview.detail.
                 Vec::new()
             }
             WorkerEvent::ItemsLoaded { seq, items } => {
+                self.in_flight_rpcs.remove(&seq);
                 self.settle_refresh_seq(seq, None);
                 if seq < self.list_seq {
                     self.log_verbose(
@@ -2400,7 +2780,7 @@ impl App {
                     && self.preview_needs_refresh(&selected)
                     && !(self.preview.loading && self.preview_seq >= self.list_seq)
                 {
-                    return vec![self.request_preview(selected.id)];
+                    return vec![self.request_preview_at(selected.id, now)];
                 }
                 Vec::new()
             }
@@ -2409,6 +2789,7 @@ impl App {
                 target,
                 detail,
             } => {
+                self.in_flight_rpcs.remove(&seq);
                 self.settle_refresh_seq(seq, None);
                 let stale_req = match target {
                     LoadTarget::ThreadView => {
@@ -2480,6 +2861,7 @@ impl App {
                 action,
                 detail,
             } => {
+                self.in_flight_rpcs.remove(&seq);
                 let warnings = if let Some(draft) = self.take_matching_in_flight(seq) {
                     let draft_path = draft.draft_path.clone();
                     let label = draft.kind.label();
@@ -2574,6 +2956,7 @@ impl App {
                 action,
                 comment,
             } => {
+                self.in_flight_rpcs.remove(&seq);
                 let warnings = if let Some(draft) = self.take_matching_in_flight(seq) {
                     let draft_path = draft.draft_path.clone();
                     let label = draft.kind.label();
@@ -2680,6 +3063,7 @@ impl App {
                 Vec::new()
             }
             WorkerEvent::RequestError { seq, message } => {
+                self.in_flight_rpcs.remove(&seq);
                 if seq == self.list_seq {
                     self.list_loading = false;
                 }
@@ -2718,6 +3102,27 @@ impl App {
             }
         }
     }
+}
+
+fn ceil_secs(d: Duration) -> u64 {
+    if d.subsec_nanos() == 0 {
+        d.as_secs()
+    } else {
+        d.as_secs().saturating_add(1)
+    }
+}
+
+fn next_countdown_tick(now: Instant, target: Instant) -> Instant {
+    let rem = target.saturating_duration_since(now);
+    if rem <= Duration::from_secs(1) {
+        return target;
+    }
+    let step = if rem.subsec_nanos() == 0 {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_nanos(u64::from(rem.subsec_nanos()))
+    };
+    now + step
 }
 
 fn upsert_comment(detail: &mut ThreadDetail, comment: CommentDetail) {
@@ -2993,21 +3398,42 @@ mod tests {
         ));
         assert!(app.preview.pending_fetch.is_none());
 
-        // Disconnect preserves items and selection.
-        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
-            message: "EOF".into(),
-        });
+        // Disconnect preserves items and selection and enters 1/5 backoff cooldown.
+        let t0 = Instant::now();
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "EOF".into(),
+                timed_out: false,
+                source: DisconnectSource::Read,
+            },
+            t0,
+        );
         assert!(matches!(
             app.connection,
-            ConnectionState::Disconnected { .. }
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::BackoffCooldown {
+                    next_attempt: 1,
+                    ..
+                },
+                ..
+            }
         ));
         assert_eq!(app.items.len(), 2);
         assert_eq!(app.selected_idx, Some(1));
 
-        // 'R' issues Reconnect.
-        let reqs = app.handle_key(key(KeyCode::Char('R')));
-        assert_eq!(app.connection, ConnectionState::Connecting);
-        assert!(matches!(reqs.as_slice(), [WorkerRequest::Reconnect]));
+        // First 'R' arms force-retry confirmation; second 'R' skips cooldown and reconnects.
+        let first_r = app.handle_key_at(key(KeyCode::Char('R')), t0);
+        assert!(first_r.is_empty());
+        assert!(app.force_retry_armed_secs(t0).is_some());
+        let second_r = app.handle_key_at(key(KeyCode::Char('R')), t0);
+        assert!(matches!(
+            app.connection,
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::Retrying { attempt: Some(1) },
+                ..
+            }
+        ));
+        assert!(matches!(second_r.as_slice(), [WorkerRequest::Reconnect]));
     }
 
     #[test]
@@ -3262,6 +3688,8 @@ mod tests {
         };
         let _ = app.handle_worker_event(WorkerEvent::Disconnected {
             message: "EOF".into(),
+            timed_out: false,
+            source: DisconnectSource::Write,
         });
         assert!(draft_path.exists(), "draft must stay on disk on disconnect");
         assert!(app.draft_recovery.is_some());
@@ -4215,15 +4643,22 @@ mod tests {
         let _ = app.tick(Instant::now() + Duration::from_secs(60));
         assert_eq!(app.status.as_ref().unwrap().text, "Updating tags…");
 
-        // "Reconnecting…" does not expire.
-        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
-            message: "EOF".into(),
-        });
-        let _ = app.handle_key(key(KeyCode::Char('R')));
-        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
+        // "Retrying (attempt 1/5)…" does not expire.
+        let t0 = Instant::now();
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "EOF".into(),
+                timed_out: false,
+                source: DisconnectSource::Read,
+            },
+            t0,
+        );
+        let _ = app.handle_key_at(key(KeyCode::Char('R')), t0);
+        let _ = app.handle_key_at(key(KeyCode::Char('R')), t0);
+        assert_eq!(app.status.as_ref().unwrap().text, "Retrying (attempt 1/5)…");
         assert!(app.status.as_ref().unwrap().expires_at.is_none());
-        let _ = app.tick(Instant::now() + Duration::from_secs(60));
-        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
+        let _ = app.tick(t0 + Duration::from_secs(60));
+        assert_eq!(app.status.as_ref().unwrap().text, "Retrying (attempt 1/5)…");
     }
 
     #[test]
@@ -4396,15 +4831,27 @@ mod tests {
             server_version: 1,
         });
         let _ = disc.handle_key(key(KeyCode::Char('R')));
-        let _ = disc.handle_worker_event(WorkerEvent::Disconnected {
-            message: "broken pipe".into(),
-        });
+        let t0 = Instant::now();
+        let _ = disc.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "broken pipe".into(),
+                timed_out: false,
+                source: DisconnectSource::Read,
+            },
+            t0,
+        );
         let status = disc.status.as_ref().unwrap();
-        assert_eq!(status.text, "Refresh failed: broken pipe");
+        assert_eq!(status.text, "Disconnected — retrying in 2s");
         assert!(status.is_error);
         let exp = status.expires_at.unwrap();
-        let _ = disc.tick(exp);
-        assert!(disc.status.is_none());
+        let retry_reqs = disc.tick(t0 + Duration::from_secs(2));
+        assert!(matches!(retry_reqs.as_slice(), [WorkerRequest::Reconnect]));
+        assert_eq!(
+            disc.status.as_ref().unwrap().text,
+            "Retrying (attempt 1/5)…"
+        );
+        // Verify the original error notice had a finite TTL.
+        assert!(exp > t0);
     }
 
     #[test]
@@ -4513,17 +4960,30 @@ mod tests {
         });
         assert!(app.status.is_none());
 
-        // Disconnect + R -> Reconnecting… -> Reconnected (expires after STATUS_INFO_TTL).
-        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
-            message: "EOF".into(),
-        });
-        let _ = app.handle_key(key(KeyCode::Char('R')));
-        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
+        // Disconnect + double-R -> Retrying -> Reconnected (expires after STATUS_INFO_TTL).
+        let t0 = Instant::now();
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "EOF".into(),
+                timed_out: false,
+                source: DisconnectSource::Read,
+            },
+            t0,
+        );
+        assert!(app.handle_key_at(key(KeyCode::Char('R')), t0).is_empty());
+        assert!(matches!(
+            app.handle_key_at(key(KeyCode::Char('R')), t0).as_slice(),
+            [WorkerRequest::Reconnect]
+        ));
+        assert_eq!(app.status.as_ref().unwrap().text, "Retrying (attempt 1/5)…");
         assert!(app.status.as_ref().unwrap().expires_at.is_none());
-        let _ = app.handle_worker_event(WorkerEvent::Connected {
-            user: "alice".into(),
-            server_version: 1,
-        });
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Connected {
+                user: "alice".into(),
+                server_version: 1,
+            },
+            t0,
+        );
         let ok = app.status.as_ref().unwrap();
         assert_eq!(ok.text, "Reconnected");
         assert!(!ok.is_error);
@@ -4531,20 +4991,53 @@ mod tests {
         let _ = app.tick(ok_exp);
         assert!(app.status.is_none());
 
-        // Disconnect + R -> Reconnecting… -> Reconnect failed (expires after STATUS_ERROR_TTL).
-        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
-            message: "network down".into(),
-        });
-        let _ = app.handle_key(key(KeyCode::Char('R')));
-        assert_eq!(app.status.as_ref().unwrap().text, "Reconnecting…");
-        let _ = app.handle_worker_event(WorkerEvent::Disconnected {
-            message: "still down".into(),
-        });
+        // Disconnect + double-R -> Retrying (attempt 1/5) -> Retry 1/5 failed (next in 4s).
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "network down".into(),
+                timed_out: false,
+                source: DisconnectSource::Read,
+            },
+            t0,
+        );
+        let _ = app.handle_key_at(key(KeyCode::Char('R')), t0);
+        let _ = app.handle_key_at(key(KeyCode::Char('R')), t0);
+        assert_eq!(app.status.as_ref().unwrap().text, "Retrying (attempt 1/5)…");
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "still down".into(),
+                timed_out: false,
+                source: DisconnectSource::Connect,
+            },
+            t0,
+        );
         let err = app.status.as_ref().unwrap();
-        assert_eq!(err.text, "Reconnect failed: still down");
+        assert_eq!(err.text, "Retry 1/5 failed — next in 4s");
         assert!(err.is_error);
         let err_exp = err.expires_at.unwrap();
-        let _ = app.tick(err_exp);
+        assert!(err_exp > t0);
+        let retry2 = app.tick(t0 + Duration::from_secs(4));
+        assert!(matches!(retry2.as_slice(), [WorkerRequest::Reconnect]));
+        assert_eq!(app.status.as_ref().unwrap().text, "Retrying (attempt 2/5)…");
+
+        // ManualOnly failure expires cleanly after STATUS_ERROR_TTL.
+        app.connection = ConnectionState::Disconnected {
+            reason: "down".into(),
+            phase: DisconnectPhase::Retrying { attempt: None },
+        };
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "still down".into(),
+                timed_out: false,
+                source: DisconnectSource::Connect,
+            },
+            t0,
+        );
+        let manual_err = app.status.as_ref().unwrap();
+        assert_eq!(manual_err.text, "Reconnect failed: still down");
+        assert!(manual_err.is_error);
+        let manual_exp = manual_err.expires_at.unwrap();
+        let _ = app.tick(manual_exp);
         assert!(app.status.is_none());
     }
 
@@ -5012,6 +5505,273 @@ mod tests {
         assert_eq!(
             srv_allows.filter.scope,
             RepoScope::CurrentRepo("billing".to_string())
+        );
+    }
+
+    #[test]
+    fn backoff_curve_double_r_manual_only_and_budget_reset() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        let t0 = Instant::now();
+
+        // Initial connect failure enters sticky-red 1/5 cooldown (2s).
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "timed out after 12s".into(),
+                timed_out: true,
+                source: DisconnectSource::Connect,
+            },
+            t0,
+        );
+        assert_eq!(app.retry_countdown_secs(t0), Some(2));
+        assert_eq!(
+            app.status.as_ref().unwrap().text,
+            "Timed out — retrying in 2s"
+        );
+        assert_eq!(
+            app.next_deadline_from(t0),
+            Some(t0 + Duration::from_secs(1))
+        );
+
+        // Duplicate disconnect during cooldown does not advance the curve.
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "duplicate".into(),
+                timed_out: false,
+                source: DisconnectSource::Read,
+            },
+            t0,
+        );
+        assert!(matches!(
+            app.connection,
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::BackoffCooldown {
+                    next_attempt: 1,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Expected cooldown sequence: 2s -> 4s -> 8s -> 16s -> 30s -> ManualOnly.
+        let mut now = t0;
+        let expected_secs = [2u64, 4, 8, 16, 30];
+        for (idx, &secs) in expected_secs.iter().enumerate() {
+            let attempt = (idx + 1) as u8;
+            assert_eq!(app.retry_countdown_secs(now), Some(secs));
+            // Before deadline: no retry emitted.
+            assert!(
+                app.tick(now + Duration::from_secs(secs) - Duration::from_millis(1))
+                    .is_empty()
+            );
+            now += Duration::from_secs(secs);
+
+            if attempt == 2 {
+                // Verify double-R during 4s cooldown skips remaining time without resetting curve:
+                // arm -> nav key disarms -> arm again -> second R fires attempt 2.
+                let earlier = now - Duration::from_secs(2);
+                assert!(
+                    app.handle_key_at(key(KeyCode::Char('R')), earlier)
+                        .is_empty()
+                );
+                assert!(app.force_retry_armed_secs(earlier).is_some());
+                let _ = app.handle_key_at(key(KeyCode::Char('j')), earlier);
+                assert!(app.force_retry_armed_secs(earlier).is_none());
+                assert!(
+                    app.handle_key_at(key(KeyCode::Char('R')), earlier)
+                        .is_empty()
+                );
+                let reqs = app.handle_key_at(key(KeyCode::Char('R')), earlier);
+                assert!(matches!(reqs.as_slice(), [WorkerRequest::Reconnect]));
+                now = earlier;
+            } else {
+                let reqs = app.tick(now);
+                assert!(matches!(reqs.as_slice(), [WorkerRequest::Reconnect]));
+            }
+            assert!(matches!(
+                app.connection,
+                ConnectionState::Disconnected {
+                    phase: DisconnectPhase::Retrying {
+                        attempt: Some(a),
+                    },
+                    ..
+                } if a == attempt
+            ));
+
+            // Fail this attempt.
+            let _ = app.handle_worker_event_at(
+                WorkerEvent::Disconnected {
+                    message: "still unreachable".into(),
+                    timed_out: true,
+                    source: DisconnectSource::Connect,
+                },
+                now,
+            );
+        }
+
+        // After 5th failure: ManualOnly, zero further automatic retries.
+        assert!(matches!(
+            app.connection,
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::ManualOnly,
+                ..
+            }
+        ));
+        assert!(app.tick(now + Duration::from_secs(600)).is_empty());
+
+        // Single R triggers immediate manual reconnect (no double-R confirmation).
+        let manual_reqs = app.handle_key_at(key(KeyCode::Char('R')), now);
+        assert!(matches!(manual_reqs.as_slice(), [WorkerRequest::Reconnect]));
+        assert!(matches!(
+            app.connection,
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::Retrying { attempt: None },
+                ..
+            }
+        ));
+
+        // Failure in manual-only stays manual-only without restarting 5-step loop.
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "still down".into(),
+                timed_out: false,
+                source: DisconnectSource::Connect,
+            },
+            now,
+        );
+        assert!(matches!(
+            app.connection,
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::ManualOnly,
+                ..
+            }
+        ));
+        assert!(app.tick(now + Duration::from_secs(600)).is_empty());
+
+        // Successful reconnect resets the 5-attempt budget.
+        let _ = app.handle_key_at(key(KeyCode::Char('R')), now);
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Connected {
+                user: "alice".into(),
+                server_version: 1,
+            },
+            now,
+        );
+        assert!(matches!(app.connection, ConnectionState::Connected { .. }));
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "dropped again".into(),
+                timed_out: false,
+                source: DisconnectSource::Read,
+            },
+            now,
+        );
+        assert!(matches!(
+            app.connection,
+            ConnectionState::Disconnected {
+                phase: DisconnectPhase::BackoffCooldown {
+                    next_attempt: 1,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(app.retry_countdown_secs(now), Some(2));
+    }
+
+    #[test]
+    fn slow_grace_yellow_superseded_preview_and_write_timeout_safety() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        app.terminal_width = 140;
+        let t0 = Instant::now();
+
+        let init_reqs = app.handle_worker_event_at(
+            WorkerEvent::Connected {
+                user: "alice".into(),
+                server_version: 1,
+            },
+            t0,
+        );
+        let list_seq = match init_reqs[0] {
+            WorkerRequest::ListItems { seq, .. } => seq,
+            _ => unreachable!(),
+        };
+        assert!(!app.is_slow_waiting(t0 + Duration::from_millis(1499)));
+        assert_eq!(app.next_deadline_from(t0), Some(t0 + DEFAULT_SLOW_GRACE));
+        assert!(app.is_slow_waiting(t0 + DEFAULT_SLOW_GRACE));
+
+        // Completing list clears slow-waiting.
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::ItemsLoaded {
+                seq: list_seq,
+                items: vec![sample_summary(1, false), sample_summary(2, false)],
+            },
+            t0 + Duration::from_millis(1600),
+        );
+        // Preview fetch for #1 started at t0+1600ms; move to #2 at t0+1700ms (supersedes #1).
+        let superseded_seq = app.preview_seq;
+        assert!(app.in_flight_rpcs.contains_key(&superseded_seq));
+        let _ = app.handle_key_at(key(KeyCode::Char('j')), t0 + Duration::from_millis(1700));
+        assert!(
+            !app.in_flight_rpcs.contains_key(&superseded_seq),
+            "superseded preview seq must be evicted so header cannot stay stuck yellow"
+        );
+        let preview2_seq = app.preview_seq;
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::ItemLoaded {
+                seq: preview2_seq,
+                target: LoadTarget::PreviewPane,
+                detail: sample_detail(2, ItemStatus::Open, false, vec![]),
+            },
+            t0 + Duration::from_millis(1800),
+        );
+        assert!(!app.is_slow_waiting(t0 + Duration::from_secs(10)));
+
+        // Write timeout (inline pin) surfaces verify warning and never replays write on reconnect.
+        let pin_reqs = app.handle_key_at(key(KeyCode::Char('p')), t0 + Duration::from_secs(2));
+        assert!(matches!(
+            pin_reqs.as_slice(),
+            [WorkerRequest::SetItemPinned {
+                id: 2,
+                pinned: true,
+                ..
+            }]
+        ));
+        let _ = app.handle_worker_event_at(
+            WorkerEvent::Disconnected {
+                message: "timed out after 12s".into(),
+                timed_out: true,
+                source: DisconnectSource::Write,
+            },
+            t0 + Duration::from_secs(14),
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("verify changes after reconnecting")
+        );
+
+        // Guard inline mutations while disconnected.
+        assert!(
+            app.handle_key_at(key(KeyCode::Char('p')), t0 + Duration::from_secs(14))
+                .is_empty()
+        );
+
+        // Reconnect emits only read refresh (ListItems), never SetItemPinned.
+        let after_conn = app.handle_worker_event_at(
+            WorkerEvent::Connected {
+                user: "alice".into(),
+                server_version: 1,
+            },
+            t0 + Duration::from_secs(16),
+        );
+        assert!(
+            after_conn.iter().all(|r| matches!(
+                r,
+                WorkerRequest::ListItems { .. } | WorkerRequest::GetItem { .. }
+            )),
+            "reconnect must never auto-replay writes: {after_conn:?}"
         );
     }
 }

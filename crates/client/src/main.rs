@@ -5,7 +5,8 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use lore_client::cli::{Cli, Command, DigestArgs, LsArgs, NewArgs};
 use lore_client::config::{
-    ResolvedTransport, effective_allowed_origin_hosts, load_transport_target_with_source,
+    ResolvedTransport, TransportTarget, effective_allowed_origin_hosts,
+    load_transport_target_with_source, load_tui_timing,
 };
 use lore_client::editor::{edit_body_in_editor, resolve_editor_with_source};
 use lore_client::format::{format_items_table, format_thread_markdown};
@@ -53,7 +54,8 @@ fn connect_with_resolved(
     resolved: &ResolvedTransport,
     sink: Option<VerboseSink>,
 ) -> Result<SshClient> {
-    SshClient::connect_with_sink(&resolved.target, sink).context("failed to connect to lored")
+    SshClient::connect_with_timeout_and_sink(&resolved.target, resolved.timeout, sink)
+        .context("failed to connect to lored")
 }
 
 fn cmd_new(args: NewArgs, verbose: bool) -> Result<()> {
@@ -330,9 +332,16 @@ fn run(cli: Cli) -> Result<()> {
                 canonical_origin_host,
                 client_allowed_origin_hosts: resolved.allowed_origin_hosts,
             };
+            let timing = load_tui_timing(matches!(
+                resolved.target,
+                TransportTarget::LocalCommand { .. }
+            ))
+            .context("failed to load TUI timing configuration")?;
             let git_ctx = detected_git.map(|d| d.context);
             lore_client::tui::run_tui(
                 resolved.target,
+                resolved.timeout,
+                timing,
                 git_ctx,
                 None,
                 verbose,
@@ -364,9 +373,16 @@ fn run(cli: Cli) -> Result<()> {
                     canonical_origin_host,
                     client_allowed_origin_hosts: resolved.allowed_origin_hosts,
                 };
+                let timing = load_tui_timing(matches!(
+                    resolved.target,
+                    TransportTarget::LocalCommand { .. }
+                ))
+                .context("failed to load TUI timing configuration")?;
                 let git_ctx = detected_git.map(|d| d.context);
                 return lore_client::tui::run_tui(
                     resolved.target,
+                    resolved.timeout,
+                    timing,
                     git_ctx,
                     Some(id),
                     verbose,

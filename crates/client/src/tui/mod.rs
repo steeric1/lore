@@ -35,7 +35,9 @@ use crate::git::GitContext;
 use crate::refs::{RefResolutionOutput, resolve_refs_for_body_with_log};
 use crate::transport::CreateItemParams;
 use crate::tui::highlight::ThreadRenderCache;
-use crate::tui::state::{App, DraftKind, DraftSubmission, EditorOutcome, PendingDraft, UiAction};
+use crate::tui::state::{
+    App, DraftKind, DraftSubmission, EditorOutcome, PendingDraft, TuiTiming, UiAction,
+};
 use crate::tui::worker::{TuiWorker, WorkerRequest};
 use crate::verbose::{LogKind, VerboseLogEntry, VerboseSink, stderr_sink, write_entry_to_stderr};
 
@@ -544,8 +546,11 @@ pub struct TuiOriginPolicy {
 }
 
 /// Launches the interactive TUI loop, connecting to `lored` on a background worker thread.
+#[allow(clippy::too_many_arguments)]
 pub fn run_tui(
     target: TransportTarget,
+    timeout: Duration,
+    timing: TuiTiming,
     git_ctx: Option<GitContext>,
     initial_item_id: Option<i64>,
     verbose: bool,
@@ -587,12 +592,14 @@ pub fn run_tui(
 
     let worker = TuiWorker::spawn_with_options(
         target,
+        timeout,
         verbose,
         mirror_sink.clone(),
         Some(Arc::clone(&wake)),
     );
     let mut app = App::new(git_ctx, initial_item_id)
         .with_verbose(verbose)
+        .with_timing(timing)
         .with_origin_policy(
             origin_policy.origin_host,
             origin_policy.canonical_origin_host,
@@ -609,22 +616,25 @@ pub fn run_tui(
         let mut input_reader = InputReader::spawn(loop_tx.clone());
 
         loop {
+            let now = Instant::now();
             while let Some(ev) = worker.try_recv() {
-                let reqs = app.handle_worker_event(ev);
+                let reqs = app.handle_worker_event_at(ev, now);
                 dispatch_all(&worker, reqs);
             }
 
-            let tick_reqs = app.tick(Instant::now());
+            let tick_reqs = app.tick(now);
             dispatch_all(&worker, tick_reqs);
             flush_app_mirror(&mut app, mirror_sink.as_ref());
 
             cache.poll_highlights();
 
-            terminal.draw(|frame| render::draw(frame, &mut app, &mut cache, Utc::now()))?;
+            terminal.draw(|frame| render::draw_at(frame, &mut app, &mut cache, Utc::now(), now))?;
 
-            let wait = app.next_deadline().map_or(IDLE_POLL_INTERVAL, |due| {
-                due.saturating_duration_since(Instant::now())
-            });
+            let wait = app
+                .next_deadline_from(Instant::now())
+                .map_or(IDLE_POLL_INTERVAL, |due| {
+                    due.saturating_duration_since(Instant::now())
+                });
             let first_ev = match loop_rx.recv_timeout(wait) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
