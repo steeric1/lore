@@ -6,6 +6,7 @@ members = [
     "crates/client",
     "crates/web",
     "tools/vps-sim",
+    "tools/seed-sandbox",
 ]
 default-members = [
     "crates/protocol",

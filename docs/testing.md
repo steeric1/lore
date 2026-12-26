@@ -6,7 +6,7 @@ Back to [README.md](../README.md).
 
 ## Test Layers
 
-196 tests across 5 crates / 11 test targets:
+209 tests across 6 crates / 12 test targets:
 
 | Layer | Location | Count | What It Covers |
 | :--- | :--- | :---: | :--- |
@@ -15,6 +15,7 @@ Back to [README.md](../README.md).
 | Client unit tests | `crates/client/src/**` | 94 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata, `LORE_SSH_CONFIG` validation & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
 | Web unit tests | `crates/web/src/{format,markdown,query}.rs` | 12 | Relative time & short SHA formatting, TUI-matching timestamp labels, `syntect` fenced code & `@ref` highlighting, XSS sanitization, blockquote/table/task-list handling, `@ref` splitting, tolerant query parsing, filter URL builders, `sanitize_back_url` open-redirect defense |
 | VPS simulator unit tests | `tools/vps-sim/src/{cli,cmd,ssh_config,ssh_client}.rs` | 15 | `clap` CLI mode/flag/port validation, shell quoting, `GIT_SSH_COMMAND`, `clean_env_for_lore` override stripping, Cargo JSON artifact parsing, SSH config / forced-command `authorized_keys` / `post-receive` hook rendering, `ssh-keyscan` & pubkey parsing, `ssh -T -o BatchMode=yes` command construction |
+| Sandbox seeder unit tests | `tools/seed-sandbox/src/{cli,cmd,git_fixtures,github,paths}.rs` | 13 | `clap` CLI defaults/flags/validation, shell quoting, slug extraction, line normalization, Cargo JSON artifact parsing (`lore` + `lored`), sandbox env isolation, offline repo generation + `@ref` slicing/staleness via `lore-protocol`, distinctive token extraction, tag sanitization, `curl` stdin config escaping & HTTP response parsing |
 | Server stdio integration | `crates/server/tests/integration.rs` | 9 | Real `lored` child process over pipes: handshake & malformed recovery, explicit `serve`, CRUD/global IDs/sort order, `created_at == updated_at` & bump rules, FTS5 search, multi-user WAL & author-only permissions, `@ref` guardrails & bare-repo fallback, digest over NDJSON & CLI, bare-repo `git push` hook ingestion |
 | Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | 6 | `SshClient` handshake/version mismatch/EOF stderr/CRUD + verbose sink latency/stderr/EOF capture, CLI `new`/`ls`/`<id>`/`digest` + dirty-file warning + bare-repo fallback, CLI `-v` logging to `stderr` without polluting `stdout`, `LORE_SSH_CONFIG` validation & `LORE_LOCAL_CMD` bypass, `lore new -e` draft cleanup & preservation on `@ref` or server errors |
 | Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | 22 | Narrow and wide (`>= 120` col) layouts, rounded borders & focus highlighting, thread header breadcrumb, body/reply cards & comment dividers, fenced code highlighting alongside `@ref` cards, mouse wheel scrolling, search highlighting/wrapped quoted phrases/auto-jump, `created`/`updated` timestamps, dynamic footer hints & notice expiration, verbose footer hint/help/log modal, overlays (help, edit picker, draft recovery, staleness badge), background `TuiWorker` round-trip, reconnect, verbose events, wake callback & superseded preview coalescing |
@@ -95,7 +96,7 @@ The shared harness in [crates/client/tests/common/mod.rs](../crates/client/tests
 
 ## Visual Stress-Test Sandbox
 
-[scripts/seed-sandbox.ts](../scripts/seed-sandbox.ts) is a standalone, executable, zero-dependency Bun TypeScript script (requires `bun`; no `package.json` or npm packages) for manual visual QA of the `lore` TUI. It builds `lore` and `lored`, sets up two Git repositories, populates a throwaway SQLite database strictly through the real `lored` NDJSON wire (alternating across `alice`, `bob`, `matti`, and `sara`) and `lored ingest-hook`, verifies FTS5 search and `commit_links`, prints a cheat sheet of notable `#ID`s, and launches `lore` interactively inside the primary repo.
+[tools/seed-sandbox](../tools/seed-sandbox) is an internal Rust workspace tool (`publish = false`, excluded from `default-members`, depending directly on `lore-protocol` with zero new external crates) for manual visual QA of the `lore` TUI. It builds `lore` and `lored`, sets up two Git repositories, populates a throwaway SQLite database strictly through the real `lored` NDJSON wire (alternating across `alice`, `bob`, `matti`, and `sara`) and `lored ingest-hook`, verifies FTS5 search and `commit_links`, prints a cheat sheet of notable `#ID`s, and launches `lore` interactively inside the primary repo. Online mode uses system `curl` for optional GitHub API fetching and falls back gracefully to synthetic offline issues if `curl` is unavailable, offline, or rate-limited.
 
 - **Isolation:** All cloned repos, bare hook repo, push worktree, and SQLite state live strictly under `/tmp/lore-sandbox` (`lore.db`, `repos/`, `bare/`, `push-worktree/`), and `lore` is launched with `LORE_CONFIG=/tmp/lore-sandbox/config.toml` alongside `LORE_LOCAL_CMD` so `~/.config/lore` and this repository are never touched.
 - **Offline test safety:** The script is intentionally **not** wired into `cargo nextest` so automated tests stay offline and deterministic.
@@ -104,20 +105,20 @@ The shared harness in [crates/client/tests/common/mod.rs](../crates/client/tests
 
 ```bash
 # Online: shallow-clone default GitHub repos, fetch real issues/comments, and launch lore
-bun scripts/seed-sandbox.ts --reset
+cargo run -p seed-sandbox -- --reset
 
 # Offline: synthesize two local multi-commit repos (sandbox-core, sandbox-ui) and synthetic issues
-bun scripts/seed-sandbox.ts --reset --offline
+cargo run -p seed-sandbox -- --reset --offline
 
 # Build and launch optimized release binaries (or add --skip-build on subsequent runs)
-bun scripts/seed-sandbox.ts --offline --release
-bun scripts/seed-sandbox.ts --offline --release --skip-build
+cargo run -p seed-sandbox -- --offline --release
+cargo run -p seed-sandbox -- --offline --release --skip-build
 
 # Seed, verify FTS5 + commit_links, print cheat sheet + launch command, and exit without launching TUI
-bun scripts/seed-sandbox.ts --reset --offline --no-launch
+cargo run -p seed-sandbox -- --reset --offline --no-launch
 
 # Custom GitHub repos (optionally set GITHUB_TOKEN for higher API rate limits)
-bun scripts/seed-sandbox.ts --reset --primary-repo BurntSushi/ripgrep --secondary-repo ratatui/ratatui
+cargo run -p seed-sandbox -- --reset --primary-repo BurntSushi/ripgrep --secondary-repo ratatui/ratatui
 ```
 
 ### CLI Flags
@@ -126,7 +127,7 @@ bun scripts/seed-sandbox.ts --reset --primary-repo BurntSushi/ripgrep --secondar
 | :--- | :--- | :--- |
 | `--reset` | `false` | Wipe `/tmp/lore-sandbox` completely (including cloned repos) before rebuilding. Without `--reset`, existing clones under `/tmp/lore-sandbox/repos/` are reused while `lore.db`, `bare/`, and `push-worktree/` are rebuilt cleanly so `#ID`s stay deterministic. |
 | `--offline` | `false` | Skip all network calls; synthesize local repos (`sandbox-core`, `sandbox-ui`) and 15 synthetic backlog items. |
-| `--release` | `false` | Build (`cargo build --workspace --release`) and run `target/release/{lore,lored}` instead of debug binaries. |
+| `--release` | `false` | Build (`cargo build -p lore-server --bin lored -p lore-client --bin lore --release`) and run `target/release/{lore,lored}` instead of debug binaries. |
 | `--skip-build` | `false` | Skip `cargo build` and reuse existing binaries for the selected profile (`debug` or `release`). |
 | `--no-launch` | `false` | Seed, run post-seed FTS5 and `commit_links` verification, print the cheat sheet and manual re-launch command, and exit `0`. |
 | `--primary-repo <slug>` | `BurntSushi/ripgrep` | Primary GitHub `owner/repo` to shallow-clone (`--depth 30`) and fetch issues/comments from. |
@@ -201,7 +202,7 @@ cargo run -p vps-sim -- --down
 
 ## Manual QA Checklist
 
-Run `bun scripts/seed-sandbox.ts --offline` (or `--reset` online) for a pre-populated sandbox that covers most items below.
+Run `cargo run -p seed-sandbox -- --offline` (or `--reset` online) for a pre-populated sandbox that covers most items below.
 
 Automated tests use `LORE_LOCAL_CMD`, `TestBackend`, and POSIX `/bin/sh` TTY scripts inside `termlens`. The checklist below covers only host-emulator, OS, network, and browser behaviors that automated tests cannot fully verify.
 

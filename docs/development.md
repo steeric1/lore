@@ -22,7 +22,7 @@ Back to [README.md](../README.md).
   linker = "clang"
   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
   ```
-- **Optional (`bun`):** Required only to run the standalone visual sandbox script (`scripts/seed-sandbox.ts`); zero external npm dependencies.
+- **Optional (`curl`):** Used only by `tools/seed-sandbox` in online mode to fetch real GitHub issues (falls back automatically to synthetic offline issues if unavailable or rate-limited).
 - **Optional (`docker` with Compose v2+):** Required only for the single-VPS OpenSSH simulator (`tools/vps-sim`).
 
 ---
@@ -36,6 +36,7 @@ Back to [README.md](../README.md).
 | `crates/client` | `lore-client` | `lore` | `clap` CLI (with global `-v`/`--verbose`), config & `SshClient` transport, `verbose` logging, local Git context & `@ref` resolution, `$EDITOR` frontmatter & `DraftFile` guard, OSC 52 + native clipboard, Ratatui TUI (`state`, `render`, `highlight`, `search`, `worker`). |
 | `crates/web` | `lore-web` | `lore-web` | Optional strictly read-only (`GET`/`HEAD`), mobile-first zero-JS HTTP companion (`axum`, `tokio`, `maud`, `pulldown-cmark`, `ammonia`, `syntect`), embedded CSS matching [DESIGN.md](../DESIGN.md). Reuses `lore-server`'s `ReadOnlyStore` and `check_code_refs_staleness_bare`. |
 | `tools/vps-sim` | `vps-sim` | `vps-sim` | Internal Docker single-VPS OpenSSH simulator & 7-step E2E runner using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies. |
+| `tools/seed-sandbox` | `seed-sandbox` | `seed-sandbox` | Internal visual stress-test sandbox seeder using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies (optional `curl` in online mode). |
 
 Dev-only dependencies stay strictly under `[dev-dependencies]` so release binaries stay clean (`assert_cmd`, `predicates`, `termlens` on `lore-client`; `tempfile`, `rusqlite`, `tower`, `http-body-util` on `lore-web`). `tokio` is used exclusively by `lore-web`—never by `lore` or `lored`.
 
@@ -86,11 +87,11 @@ If you want to test server-side `@ref` fallback locally, append `--repos-dir /pa
 
 ### Pre-Populated Visual Sandbox
 
-If you have `bun` installed, `scripts/seed-sandbox.ts` builds `lore`/`lored`, seeds a throwaway multi-repo database under `/tmp/lore-sandbox` with realistic threads, `@ref` cards, and `commit_links`, prints a cheat sheet of notable `#ID`s, and launches the TUI:
+`tools/seed-sandbox` builds `lore`/`lored`, seeds a throwaway multi-repo database under `/tmp/lore-sandbox` with realistic threads, `@ref` cards, and `commit_links`, prints a cheat sheet of notable `#ID`s, and launches the TUI:
 
 ```bash
-bun scripts/seed-sandbox.ts --reset --offline
-bun scripts/seed-sandbox.ts --offline --release   # optimized release binaries
+cargo run -p seed-sandbox -- --reset --offline
+cargo run -p seed-sandbox -- --offline --release   # optimized release binaries
 ```
 
 See [testing.md](./testing.md#visual-stress-test-sandbox) for all CLI flags, fixture details, and FTS5 search tokens.
