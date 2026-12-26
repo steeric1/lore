@@ -121,11 +121,13 @@ Useful options:
 - `--legacy-ssh-options` for older OpenSSH versions that do not support `restrict`.
 - `sudo -u lore lored key list` to inspect Lore-managed and unmanaged entries.
 
-**Each developer (on their workstation):** Add `~/.config/lore/config.toml` (or `%APPDATA%\lore\config.toml` on Windows), replacing `<YOUR_VPS_HOST>` with the `lored` VPS hostname or SSH config alias:
+**Each developer (on their workstation):** Add `~/.config/lore/config.toml` (or `%APPDATA%\lore\config.toml` on Windows), replacing `<YOUR_VPS_HOST>` with the `lored` VPS hostname:
 
 ```toml
 host = "lore@<YOUR_VPS_HOST>"
 ```
+
+Using a non-default SSH port or SSH config alias? See [Custom SSH Ports & Options](./user-guide.md#custom-ssh-ports--options) (`~/.ssh/config` `Host` alias or `ssh://lore@<YOUR_VPS_HOST>:<PORT>`).
 
 <details>
 <summary>Under the hood & manual format</summary>

@@ -88,6 +88,30 @@ remote_cmd = "lored" # optional; defaults to "lored"
   ```
   (`-F <path>` is included only when `LORE_SSH_CONFIG` is set.)
 
+#### Custom SSH Ports & Options
+
+`lore` intentionally delegates connection options to OpenSSH rather than adding a `port` field in `config.toml`. If your `lored` VPS listens on a port other than `22`, use either approach:
+
+1. **OpenSSH `~/.ssh/config` host alias (recommended)** — also handles non-standard key files, `ProxyJump`, and other SSH options (`~/.ssh/config` on Unix or `%USERPROFILE%\.ssh\config` on Windows):
+   ```sshconfig
+   Host lore-vps
+     HostName vps.example.com
+     User lore
+     Port 2222
+     IdentityFile ~/.ssh/lore_ed25519
+     IdentitiesOnly yes
+   ```
+   ```toml
+   # config.toml
+   host = "lore-vps"
+   ```
+   *(If the key has a passphrase, load it into `ssh-agent` with `ssh-add` first—`BatchMode=yes` disables interactive passphrase prompts. `IdentitiesOnly yes` avoids offering unrelated agent keys.)*
+2. **OpenSSH `ssh://` URI** directly in `config.toml` or `LORE_HOST` (quick option when you only need a custom port):
+   ```toml
+   host = "ssh://lore@vps.example.com:2222"
+   ```
+   *(Bare `lore@vps.example.com:2222` without `ssh://` is rejected by OpenSSH.)*
+
 ### Configuration Precedence
 
 Resolved in strict order:
