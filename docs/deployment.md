@@ -197,19 +197,18 @@ To try this exact split-host topology locally over Docker Compose with ephemeral
   - Cannot invoke `lored serve`, impersonate developers, or create/edit/delete arbitrary items or comments.
   - Optionally accepts `--repo <NAME>` to pin a deploy key to a single repository (rejecting pushes for any other repo with `forbidden`).
 
-### 1. Configure the Hook Deploy Key (`git-vps` → `lore-vps`)
+### Choosing a `git-vps` Layout
 
-On **`git-vps`**, generate a dedicated Ed25519 key (no passphrase so `BatchMode=yes` succeeds) and pin `lore-vps`'s host key:
+| Scenario | Access | `lore-hook` Binary | Private Key(s) | `known_hosts` / SSH Config | `lore-vps` `authorized_keys` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| [Scenario 1 — Single `git` user](#scenario-1-single-git-user-with-sudo) | `sudo` | `/usr/local/bin/lore-hook` | `/etc/lore-hook/id_ed25519` (`0600`) | `/home/git/.ssh/known_hosts` (`0644`) | 1 deploy key line |
+| [Scenario 2 — Single user](#scenario-2-single-user-no-sudo) | No `sudo` | `$HOME/.local/bin/lore-hook` | `$HOME/.ssh/lore_hook_ed25519` (`0600`) | `$HOME/.ssh/known_hosts` (`0644`) | 1 deploy key line |
+| [Scenario 3a — Multi-user, shared `$HOME`](#scenario-3-multiple-linux-users-no-sudo-shared-bare-repos) | No `sudo` | `$HOME/.local/bin/lore-hook` (`0755`) | `$HOME/.lore-hook/keys/$(id -un).ed25519` (`0600` in `1775` dir) | Shared `$HOME/.ssh/known_hosts` (`0644`) + `--ssh-config /dev/null` (or per-user config) | 1 key line per pushing user |
+| [Scenario 3b — Multi-user, separate `$HOME`s](#adapting-for-separate-home-directories) | No `sudo` | Shared dir (e.g., `/opt/team/bin/lore-hook`, `0755`) | Per-user `$HOME/.ssh/lore_hook_ed25519` (`0600`) | Per-user `$HOME/.ssh/known_hosts` & optional `~/.ssh/config` | 1 key line per pushing user |
 
-```bash
-sudo install -d -o git -g git -m 0700 /etc/lore-hook
-sudo -u git ssh-keygen -t ed25519 -N '' -C 'lore-hook@git-vps' -f /etc/lore-hook/id_ed25519
-sudo -u git sh -c 'ssh-keyscan -t ed25519 lore-vps.example.com > /home/git/.ssh/known_hosts'
-sudo chmod 0644 /home/git/.ssh/known_hosts
-sudo cat /etc/lore-hook/id_ed25519.pub
-```
+### 1. Configure `lore-vps` Forced Command (All Scenarios)
 
-On **`lore-vps`**, append that public key to `/var/lib/lore/.ssh/authorized_keys` (`chmod 0600`) with a forced `lored ingest-push` command:
+On **`lore-vps`**, append each hook public key to `/var/lib/lore/.ssh/authorized_keys` (`chmod 0600`, parent `.ssh` `chmod 0700`) with a forced `lored ingest-push` command:
 
 ```text
 # Allow pushing commit links for any valid repository:
@@ -219,7 +218,26 @@ restrict,command="/usr/local/bin/lored ingest-push --db /var/lib/lore/lore.db" s
 restrict,command="/usr/local/bin/lored ingest-push --db /var/lib/lore/lore.db --repo billing" ssh-ed25519 AAAA... lore-hook@git-vps-billing
 ```
 
-### 2. Install `lore-hook` & `hooks/post-receive` on `git-vps`
+The only difference between scenarios on `lore-vps` is how many key lines you add:
+
+- **Scenarios 1 & 2:** Add a single deploy key line.
+- **Scenario 3 (shared or separate `$HOME`):** Add **one line per pushing Linux user**, each pointing to the same forced `lored ingest-push` command (or pinned with `--repo <NAME>` as needed).
+
+### 2. Configure `git-vps` (Pick Your Scenario)
+
+#### Scenario 1: Single `git` User (with `sudo`)
+
+Generate a dedicated Ed25519 key (no passphrase so `BatchMode=yes` succeeds) and pin `lore-vps`'s host key, ensuring `/home/git/.ssh` exists and appending rather than overwriting `known_hosts`:
+
+```bash
+sudo install -d -o git -g git -m 0700 /etc/lore-hook /home/git/.ssh
+sudo -u git ssh-keygen -t ed25519 -N '' -C 'lore-hook@git-vps' -f /etc/lore-hook/id_ed25519
+sudo -u git sh -c 'ssh-keyscan -t ed25519 lore-vps.example.com >> /home/git/.ssh/known_hosts'
+sudo chmod 0644 /home/git/.ssh/known_hosts
+sudo cat /etc/lore-hook/id_ed25519.pub
+```
+
+Register the `.pub` key on `lore-vps` (Step 1 above), then install `lore-hook`:
 
 ```bash
 sudo install -m 0755 target/release/lore-hook /usr/local/bin/lore-hook
@@ -237,6 +255,131 @@ exec /usr/local/bin/lore-hook \
   --git-dir "$(pwd)" \
   --identity /etc/lore-hook/id_ed25519
 ```
+
+#### Scenario 2: Single User (No `sudo`)
+
+Install `lore-hook` under `$HOME/.local/bin`, generate a dedicated key under `$HOME/.ssh`, and pin `lore-vps`'s host key:
+
+```bash
+mkdir -p "$HOME/.local/bin" "$HOME/.ssh"
+chmod 0700 "$HOME/.ssh"
+install -m 0755 target/release/lore-hook "$HOME/.local/bin/lore-hook"
+"$HOME/.local/bin/lore-hook" --version
+
+ssh-keygen -t ed25519 -N '' -C "lore-hook@$(hostname -s)" -f "$HOME/.ssh/lore_hook_ed25519"
+chmod 0600 "$HOME/.ssh/lore_hook_ed25519"
+ssh-keyscan -t ed25519 lore-vps.example.com >> "$HOME/.ssh/known_hosts"
+chmod 0644 "$HOME/.ssh/known_hosts"
+cat "$HOME/.ssh/lore_hook_ed25519.pub"
+```
+
+Register the `.pub` key on `lore-vps` (Step 1 above), then create `<repo>.git/hooks/post-receive` (`chmod 0755`) using explicit `$HOME/...` paths:
+
+```sh
+#!/bin/sh
+REPO_NAME="$(basename "$(pwd)" .git)"
+exec "$HOME/.local/bin/lore-hook" \
+  --host lore@lore-vps.example.com \
+  --repo "$REPO_NAME" \
+  --git-dir "$(pwd)" \
+  --identity "$HOME/.ssh/lore_hook_ed25519"
+```
+
+#### Scenario 3: Multiple Linux Users (No `sudo`, Shared Bare Repos)
+
+OpenSSH refuses group-readable private keys (`UNPROTECTED PRIVATE KEY FILE`), and a `0600` key owned by one UID cannot be read by another UID. When multiple Linux accounts push to the same bare repositories, each pushing user needs their own `0600` private key with its corresponding `.pub` key listed in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps`.
+
+**Shared `$HOME` (primary focus):**
+
+1. **One-time shared setup** (run once by one teammate; initialize/configure shared bare repos with `--shared=group` / `core.sharedRepository = group`):
+
+   ```bash
+   mkdir -p "$HOME/.local/bin" "$HOME/.lore-hook/keys" "$HOME/.ssh"
+   install -m 0755 target/release/lore-hook "$HOME/.local/bin/lore-hook"
+   chmod 1775 "$HOME/.lore-hook/keys"
+   chmod 0755 "$HOME/.ssh"
+   ssh-keyscan -t ed25519 lore-vps.example.com >> "$HOME/.ssh/known_hosts"
+   chmod 0644 "$HOME/.ssh/known_hosts"
+   ```
+
+   Mode `1775` on `$HOME/.lore-hook/keys` lets each group member create their own key file while the sticky bit prevents deleting or renaming another user's key. Mode `0755` on `$HOME/.ssh` allows all users sharing `$HOME` to traverse it and read `known_hosts` without making it group-writable.
+
+2. **Per-user setup** (each teammate runs once as themselves):
+
+   ```bash
+   USER_NAME="$(id -un)"
+   ssh-keygen -t ed25519 -N '' -C "lore-hook-${USER_NAME}@$(hostname -s)" \
+     -f "$HOME/.lore-hook/keys/${USER_NAME}.ed25519"
+   chmod 0600 "$HOME/.lore-hook/keys/${USER_NAME}.ed25519"
+   cat "$HOME/.lore-hook/keys/${USER_NAME}.ed25519.pub"
+   ```
+
+   Add **every teammate's** `.pub` key as its own line in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps` (Step 1 above).
+
+3. **Shared `hooks/post-receive`** (`chmod 0755`):
+
+   ```sh
+   #!/bin/sh
+   REPO_NAME="$(basename "$(pwd)" .git)"
+   USER_NAME="$(id -un)"
+   exec "$HOME/.local/bin/lore-hook" \
+     --host lore@lore-vps.example.com \
+     --repo "$REPO_NAME" \
+     --git-dir "$(pwd)" \
+     --identity "$HOME/.lore-hook/keys/${USER_NAME}.ed25519" \
+     --ssh-config /dev/null
+   ```
+
+4. **Handling OpenSSH's `$HOME/.ssh/config` ownership check:**
+
+   OpenSSH aborts with `Bad owner or permissions on ~/.ssh/config` when `~/.ssh/config` is owned by a different UID. Choose one of:
+
+   - **Pass `--ssh-config /dev/null` (shown above):** Accepted by `lore-hook`, passes `-F /dev/null` to `ssh` so OpenSSH ignores `~/.ssh/config` and `/etc/ssh/ssh_config` while still honoring CLI `-i <key>`, `-o IdentitiesOnly=yes`, and default `$HOME/.ssh/known_hosts`.
+   - **Avoid a shared `$HOME/.ssh/config`:** If no shared `~/.ssh/config` exists, OpenSSH has nothing to reject.
+   - **Use per-user `0600` config files keyed by `$(id -un)`:** When custom SSH options are needed (such as a non-default `Port`, `ProxyJump`, or a custom `UserKnownHostsFile` outside `$HOME/.ssh`), store each user's config at `$HOME/.lore-hook/ssh-config.$(id -un)` (`chmod 0600`) and pass `--ssh-config "$HOME/.lore-hook/ssh-config.${USER_NAME}"`.
+
+5. **Git `safe.directory` requirement:**
+
+   Git (`>= 2.35.2`) refuses to operate inside a bare repository owned by another UID (`fatal: detected dubious ownership in repository`), which affects both pushes and `lore-hook`'s internal `git log` / `git for-each-ref` calls. Mark the repository (or parent directory wildcard) as safe:
+
+   ```bash
+   git config --global --add safe.directory /path/to/repos/billing.git
+   # or all bare repos under a shared directory:
+   git config --global --add safe.directory '/path/to/repos/*'
+   ```
+
+   When `$HOME` is shared, `$HOME/.gitconfig` is shared as well, so one entry covers all teammates sharing that `$HOME`.
+
+##### Adapting for Separate `$HOME` Directories
+
+When each teammate has their own `$HOME` directory and pushes to shared bare repos:
+
+- Install `lore-hook` once in a shared group-readable directory (for example, `/opt/team/bin/lore-hook`, `chmod 0755`).
+- Each user keeps their own `0600` private key (`$HOME/.ssh/lore_hook_ed25519`), `$HOME/.ssh/known_hosts` (`0644`), optional personal `~/.ssh/config`, and per-user `git config --global --add safe.directory ...` under their own `$HOME`.
+- Register every teammate's `.pub` key in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps` (Step 1 above).
+- Use this `hooks/post-receive` (`chmod 0755`)—no `--ssh-config /dev/null` is needed unless you intentionally want to bypass personal `~/.ssh/config` files:
+
+```sh
+#!/bin/sh
+REPO_NAME="$(basename "$(pwd)" .git)"
+exec /opt/team/bin/lore-hook \
+  --host lore@lore-vps.example.com \
+  --repo "$REPO_NAME" \
+  --git-dir "$(pwd)" \
+  --identity "$HOME/.ssh/lore_hook_ed25519"
+```
+
+### No-`sudo` Operational Notes
+
+- **Minimal non-interactive `PATH`:** Non-interactive SSH push sessions often omit `$HOME/.local/bin` from `PATH`. Always invoke `lore-hook` via an explicit `$HOME/...` or absolute path in `hooks/post-receive`.
+- **Binary portability (`glibc` mismatch):** Deploying a dynamically linked binary compiled on a newer workstation onto an older Linux `git-vps` can fail with `GLIBC_2.xx not found`. Because `lore-hook` has no C or SQLite dependencies, cross-compile a static `musl` binary:
+
+  ```bash
+  rustup target add x86_64-unknown-linux-musl
+  cargo build --release -p lore-hook --target x86_64-unknown-linux-musl
+  ```
+
+  (Use `aarch64-unknown-linux-musl` for ARM64 hosts, or build directly inside a matching Linux environment.)
 
 `lore-hook` always invokes `ssh -T -o BatchMode=yes -o ConnectTimeout=<secs>` (plus `-i <key> -o IdentitiesOnly=yes` and `-F <ssh_config>` when set), skips spawning SSH completely when a push has zero new commits (empty input, delete-only push, no-op update, or branch pointing at an already-reachable commit), logs warnings to `stderr` (`remote: lore-hook: warning: ...`), and always exits `0` so it never blocks `git push`.
 
@@ -257,7 +400,7 @@ exec /usr/local/bin/lore-hook \
 
 ### Verifying `lore-hook`
 
-Replay `HEAD` safely (idempotent) without modifying history:
+Replay `HEAD` safely (idempotent) without modifying history, substituting the `lore-hook`, `--git-dir`, and `--identity` (plus `--ssh-config` if used) paths for your scenario:
 
 ```bash
 HEAD_SHA="$(git --git-dir=/srv/git/billing.git rev-parse HEAD)"

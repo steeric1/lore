@@ -519,4 +519,32 @@ mod tests {
         assert!(split_command_words("cmd 'unclosed").is_err());
         assert!(split_command_words("cmd trailing\\").is_err());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_dev_null_ssh_config() {
+        let dir = TempDir::new().unwrap();
+        let bare = dir.path().join("billing.git");
+        std::fs::create_dir_all(&bare).unwrap();
+
+        let mut cli = base_cli(bare);
+        cli.ssh_config = Some(PathBuf::from("/dev/null"));
+
+        let cfg =
+            resolve_hook_config(&cli, None).expect("/dev/null should be accepted as --ssh-config");
+        assert_eq!(
+            cfg.target.to_command().get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("-T"),
+                OsStr::new("-o"),
+                OsStr::new("BatchMode=yes"),
+                OsStr::new("-o"),
+                OsStr::new("ConnectTimeout=5"),
+                OsStr::new("-F"),
+                OsStr::new("/dev/null"),
+                OsStr::new("lore@lore-vps.example"),
+                OsStr::new("lored ingest-push"),
+            ]
+        );
+    }
 }

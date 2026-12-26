@@ -122,12 +122,17 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 
 ## Split-VPS `lore-hook` & `lored ingest-push` Failures
 
-`lore-hook` always exits `0` so it never blocks `git push`, surfacing diagnostics on `stderr` (`remote: lore-hook: warning: ...`).
+`lore-hook` always exits `0` so it never blocks `git push`, surfacing diagnostics on `stderr` (`remote: lore-hook: warning: ...`). See [deployment.md](./deployment.md#split-vps-deployment-git-vps--lore-vps) for single-user, no-`sudo`, and multi-user setup layouts.
 
 | Symptom | Cause & Fix |
 | :--- | :--- |
-| `Permission denied (publickey)` or `Host key verification failed` | Verify the deploy key in `/etc/lore-hook/id_ed25519` is readable by the `git` user (`0600`), its `.pub` line is in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps`, and `lore-vps`'s host key is present in `git`'s `known_hosts` (`ssh-keyscan`). |
-| `transport timed out after Ns` | Network latency or hung SSH session exceeded `--timeout` (default `15s`) or `--connect-timeout` (default `5s`). Test connectivity from `git-vps` with `ssh -T -o BatchMode=yes -o ConnectTimeout=5 -i /etc/lore-hook/id_ed25519 lore@lore-vps.example.com`. |
+| `Permission denied (publickey)` or `Host key verification failed` | Verify the configured `--identity` private key is readable only by the pushing user (`0600`), its `.pub` line is in `/var/lib/lore/.ssh/authorized_keys` on `lore-vps`, and `lore-vps`'s host key is appended to the pushing user's `known_hosts` (`ssh-keyscan ... >>`). |
+| `transport timed out after Ns` | Network latency or hung SSH session exceeded `--timeout` (default `15s`) or `--connect-timeout` (default `5s`). Test connectivity from `git-vps` with `ssh -T -o BatchMode=yes -o ConnectTimeout=5 -i <identity-key> lore@lore-vps.example.com` (add `-F /dev/null` or your `--ssh-config` path if set). |
+| `UNPROTECTED PRIVATE KEY FILE` or `invalid SSH identity file` | Private key permissions are wider than `0600` or the key belongs to another user. Run `chmod 0600 <key>`. In multi-user setups, give each Linux user their own `0600` key (e.g., `$HOME/.lore-hook/keys/$(id -un).ed25519`) and register each `.pub` key on `lore-vps`. |
+| `Bad owner or permissions on ~/.ssh/config` | Common in multi-user shared-`$HOME` deployments where `$HOME/.ssh/config` is owned by another UID. Pass `--ssh-config /dev/null` in `hooks/post-receive`, remove the shared `~/.ssh/config`, or use per-user `0600` SSH config files keyed by `$(id -un)`. |
+| `fatal: detected dubious ownership in repository` (in `git log` / `git for-each-ref` warnings) | The bare repository is owned by another UID. Add the bare repo (or directory wildcard) via `git config --global --add safe.directory /path/to/repo.git`. |
+| `lore-hook: not found` during `git push` | Non-interactive SSH push sessions often omit `$HOME/.local/bin` from `PATH`. Invoke `lore-hook` with an explicit `$HOME/...` or absolute path in `hooks/post-receive`. |
+| `GLIBC_2.xx not found` when running `lore-hook` on `git-vps` | Binary was dynamically linked against a newer `glibc` than `git-vps` provides. Cross-compile a static `musl` binary (`cargo build --release -p lore-hook --target x86_64-unknown-linux-musl`) or build on a matching Linux environment. |
 | `server rejected push (version_mismatch)` | `lore-hook` on `git-vps` and `lored` on `lore-vps` were compiled with different `HOOK_PROTOCOL_VERSION` values. Upgrade `lore-hook` alongside `lored`. |
 | `server rejected push (forbidden): push for repo '...' is not permitted` | The deploy key's forced `lored ingest-push --repo <NAME>` allow-list does not match the pushed repo name. Update `--repo` in `authorized_keys` or remove it to allow all valid repos. |
 | `missing SSH target host` | Pass `--host user@lore-vps` (or set `LORE_HOOK_HOST` / `LORE_HOOK_LOCAL_CMD`) in `hooks/post-receive`. |
