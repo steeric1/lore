@@ -6,19 +6,19 @@ Back to [README.md](../README.md).
 
 ## Test Layers
 
-175 tests across 4 crates / 10 test targets:
+181 tests across 4 crates / 10 test targets:
 
 | Layer | Location | Count | What It Covers |
 | :--- | :--- | :---: | :--- |
 | Protocol unit tests | `crates/protocol/src/lib.rs` | 12 | All `Request`/`Response` NDJSON round-trips, CRLF/default handling, enum parsing, tag/repo/path validation, `@ref` spec parsing & slicing (including 60-line cap), duration parsing, text & Slack digest formatting |
 | Server unit tests | `crates/server/src/{db,git_ref,hook}.rs` | 11 | SQLite pragmas & `user_version`, 6-thread concurrent WAL open, `ReadOnlyStore` concurrent reads / write rejection / uninitialized DB rejection, FTS5 query sanitization, `commit_links` constraints & cascade, digest windows/grouping, bare-repo staleness detection, `post-receive` line parsing, commit directive regex & precedence, SHA-1/SHA-256 zero OIDs |
-| Client unit tests | `crates/client/src/**` | 93 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata, `LORE_SSH_CONFIG` validation & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
+| Client unit tests | `crates/client/src/**` | 94 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata, `LORE_SSH_CONFIG` validation & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
 | Web unit tests | `crates/web/src/{format,markdown,query}.rs` | 12 | Relative time & short SHA formatting, TUI-matching timestamp labels, `syntect` fenced code & `@ref` highlighting, XSS sanitization, blockquote/table/task-list handling, `@ref` splitting, tolerant query parsing, filter URL builders, `sanitize_back_url` open-redirect defense |
 | Server stdio integration | `crates/server/tests/integration.rs` | 9 | Real `lored` child process over pipes: handshake & malformed recovery, explicit `serve`, CRUD/global IDs/sort order, `created_at == updated_at` & bump rules, FTS5 search, multi-user WAL & author-only permissions, `@ref` guardrails & bare-repo fallback, digest over NDJSON & CLI, bare-repo `git push` hook ingestion |
 | Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | 6 | `SshClient` handshake/version mismatch/EOF stderr/CRUD + verbose sink latency/stderr/EOF capture, CLI `new`/`ls`/`<id>`/`digest` + dirty-file warning + bare-repo fallback, CLI `-v` logging to `stderr` without polluting `stdout`, `LORE_SSH_CONFIG` validation & `LORE_LOCAL_CMD` bypass, `lore new -e` draft cleanup & preservation on `@ref` or server errors |
 | Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | 22 | Narrow and wide (`>= 120` col) layouts, rounded borders & focus highlighting, thread header breadcrumb, body/reply cards & comment dividers, fenced code highlighting alongside `@ref` cards, mouse wheel scrolling, search highlighting/wrapped quoted phrases/auto-jump, `created`/`updated` timestamps, dynamic footer hints & notice expiration, verbose footer hint/help/log modal, overlays (help, edit picker, draft recovery, staleness badge), background `TuiWorker` round-trip, reconnect, verbose events, wake callback & superseded preview coalescing |
 | End-to-end CLI & hook smoke | `crates/client/tests/cli_and_hook_smoke.rs` | 1 | `assert_cmd` + `predicates` (`#![cfg(unix)]`): `lore new --ref` → `lore ls` / `--all-repos` → piped `lore 1` → real `git commit` + `git push` closing `#1` via `post-receive` → `Fixes #9999` exits `0` → `lore digest --format slack-mrkdwn` |
-| Interactive PTY smoke | `crates/client/tests/tui_pty_smoke.rs` | 5 | `termlens` PTY + fake `$EDITOR` scripts (`#![cfg(unix)]`, explicit 10s timeouts, zero `thread::sleep`): create/`@ref`/reply/close/quit (`100×30`), wide split-pane + FTS5 search (`130×30`), wide preview update after reply & return, verbose footer hint & `L` log modal, draft preservation on invalid `@ref` (`100×30`) |
+| Interactive PTY smoke | `crates/client/tests/tui_pty_smoke.rs` | 10 | `termlens` PTY + fake `$EDITOR` scripts (`#![cfg(unix)]`, explicit 10s timeouts, zero `thread::sleep`): create/`@ref`/reply/close/quit (`100×30`), wide split-pane + FTS5 search (`130×30`), wide preview update after reply & return, draft preservation on invalid `@ref` (`100×30`), TTY-interactive `$EDITOR` suspend/resume & `o` jump-to-line (`n`/`r`/`e`/`o`), OSC 52 + fake `wl-copy` native clipboard fallback, live `SIGWINCH` resize across `119`/`120` threshold, mid-session `lored` disconnect banner/state preservation + `R` reconnect, SGR mouse wheel scrolling + 25ms burst coalescing across all 4 panes, verbose `-v`/`L` live follow, `g`/`G` scrolling & post-exit `stderr` dump |
 | Web HTTP integration | `crates/web/tests/web_integration.rs` | 4 | Axum `oneshot` router against real SQLite WAL DBs: List View filtering/search/malformed FTS/pagination, Thread View timestamps/`@ref`s/bare-repo staleness/commit links/comments/`404`, HTTP methods/`style.css`/`healthz`/security headers/concurrent WAL writer, end-to-end XSS sanitization & escaping |
 
 ---
@@ -57,6 +57,7 @@ Run before committing or finishing any change:
 cargo nextest run --profile agent --cargo-quiet --workspace
 cargo clippy -q --workspace --all-targets -- -D warnings
 cargo fmt --check
+bun scripts/vps-sim.ts --test   # requires Docker
 ```
 
 `cargo-nextest` does not execute doctests; if you add or modify doc examples, also run:
@@ -198,16 +199,19 @@ bun scripts/vps-sim.ts --down
 
 ---
 
-## Manual Terminal QA Checklist
+## Manual QA Checklist
 
 Run `bun scripts/seed-sandbox.ts --offline` (or `--reset` online) for a pre-populated sandbox that covers most items below.
 
-Automated tests use `LORE_LOCAL_CMD`, `TestBackend`, and fake shell `$EDITOR` scripts. Manually verify these behaviors when changing TUI, editor, clipboard, or transport code:
+Automated tests use `LORE_LOCAL_CMD`, `TestBackend`, and POSIX `/bin/sh` TTY scripts inside `termlens`. The checklist below covers only host-emulator, OS, network, and browser behaviors that automated tests cannot fully verify.
 
-- [ ] **Real `$EDITOR` suspend/resume inside `tmux` and a plain terminal:** press `n`, `r`, `e`, and `o` with `vim`/`nvim`/`nano`; confirm alternate screen, raw mode, cursor visibility, and colors restore cleanly.
-- [ ] **Clipboard copy & paste (`y`):** verify `Refs #<id>` lands in the OS clipboard both locally (`wl-copy`/`xclip`/`xsel`/`pbcopy`) and via OSC 52 over SSH / `tmux`.
-- [ ] **Live window resizing:** drag a terminal across the 120-column threshold and verify smooth toggle between single-pane and split-pane List View without garbled borders.
-- [ ] **Real SSH disconnect & reconnect:** kill the network or remote `lored` mid-session, confirm the red `Disconnected — press R to reconnect` banner appears without losing list/thread state, and confirm `R` reconnects cleanly.
-- [ ] **Mouse wheel scrolling:** verify wheel scrolling moves list selection, scrolls the wide Preview pane, Thread View feed, and `L` Verbose Log modal without over-scrolling on scroll-multiplier terminals (e.g., Zed, Alacritty).
-- [ ] **Verbose diagnostics (`-v` / `L`):** run `lore -v` and confirm the `L` log modal opens, follows live entries, scrolls cleanly, and dumps buffered logs to `stderr` on exit.
+### Terminal & Host Environment
+
+- [ ] **Real `nvim`/`vim`/`nano` inside real `tmux`:** spot-check `n`, `r`, `e`, and `o` for editor-specific `DECSCUSR` cursor-shape reset, `tmux` escape-time, and truecolor palette quirks. *(Core suspend/resume, cooked mode, alternate screen, cursor visibility, mouse tracking, and header SGR restoration are automated in `tui_pty_smoke`.)*
+- [ ] **Host clipboard paste & OSC 52 passthrough (`y`):** verify `Refs #<id>` actually pastes into another OS window via native tools (`wl-copy`/`xclip`/`xsel`/`pbcopy`) and over SSH / `tmux` (`set-clipboard on`). *(OSC 52 wire emission and native helper invocation are automated in `tui_pty_smoke`.)*
+- [ ] **Silent SSH network drop:** verify behavior on a real TCP/network blackhole (e.g., Wi-Fi drop or laptop sleep relying on `ServerAliveInterval`) and confirm `R` reconnects once connectivity returns. *(Mid-session `lored` death, red disconnect banner, preserved UI state, and `R` reconnect are automated in `tui_pty_smoke`.)*
+- [ ] **Terminal scroll feel:** spot-check trackpad/wheel inertia and subjective responsiveness on scroll-multiplier terminals (e.g., Zed, Alacritty, macOS). *(SGR wheel pane routing across List/Preview/Thread/`L` modal and 25ms burst coalescing are automated in `tui_pty_smoke`.)*
+
+### Web UI (`lore-web`)
+
 - [ ] **`lore-web` mobile & theming:** check `/` and `/items/{id}` at `375px` viewport width (no horizontal page scroll, horizontally scrollable code/tables, `>= 44px` tap targets) and verify both dark and light `prefers-color-scheme` modes.

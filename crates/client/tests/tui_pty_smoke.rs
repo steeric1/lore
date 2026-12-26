@@ -2,21 +2,25 @@
 
 mod common;
 
+use std::ffi::OsString;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
-use termlens::{Key, Terminal};
+use termlens::{Color, Key, MouseMode, Scroll, Terminal};
 
 use common::{SmokeEnv, quote_shell_arg};
 
 const PTY_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn spawn_lore_pty_with_args(
+fn spawn_lore_pty_with_options(
     env: &SmokeEnv,
     cols: u16,
     rows: u16,
     editor: Option<&Path>,
     args: &[&str],
+    extra_env: &[(&str, OsString)],
+    scrollback: Option<usize>,
 ) -> termlens::Result<Terminal> {
     let mut builder = Terminal::builder()
         .size(cols, rows)
@@ -24,6 +28,10 @@ fn spawn_lore_pty_with_args(
         .env_clear()
         .timeout(PTY_TIMEOUT)
         .args(args);
+
+    if let Some(lines) = scrollback {
+        builder = builder.scrollback(lines);
+    }
 
     for (key, val) in env.isolated_env() {
         builder = builder.env(key, val);
@@ -33,8 +41,21 @@ fn spawn_lore_pty_with_args(
             .env("EDITOR", editor_path)
             .env("VISUAL", editor_path);
     }
+    for (key, val) in extra_env {
+        builder = builder.env(key, val);
+    }
 
     builder.spawn(env!("CARGO_BIN_EXE_lore"))
+}
+
+fn spawn_lore_pty_with_args(
+    env: &SmokeEnv,
+    cols: u16,
+    rows: u16,
+    editor: Option<&Path>,
+    args: &[&str],
+) -> termlens::Result<Terminal> {
+    spawn_lore_pty_with_options(env, cols, rows, editor, args, &[], None)
 }
 
 fn spawn_lore_pty(
@@ -44,6 +65,83 @@ fn spawn_lore_pty(
     editor: Option<&Path>,
 ) -> termlens::Result<Terminal> {
     spawn_lore_pty_with_args(env, cols, rows, editor, &[])
+}
+
+fn seed_item_with_body(env: &SmokeEnv, title: &str, body: &str) {
+    let body_file = env.tmp_dir.join("seed-body.md");
+    std::fs::write(&body_file, body).expect("write seed body file");
+    let body_arg = quote_shell_arg(&body_file.to_string_lossy());
+    let editor = env.write_executable_script(
+        "seed-editor.sh",
+        &format!("#!/bin/sh\ncat {body_arg} >> \"$1\"\n"),
+    );
+    env.lore_cmd()
+        .env("EDITOR", &editor)
+        .env("VISUAL", &editor)
+        .args(["new", "-e", title])
+        .assert()
+        .success();
+}
+
+fn assert_terminal_suspended(screen: &termlens::Screen) {
+    assert!(
+        !screen.alternate_screen(),
+        "expected alternate screen disabled while editor is active:\n{screen}"
+    );
+    assert!(
+        screen.cursor_visible(),
+        "expected cursor visible while editor is active:\n{screen}"
+    );
+    assert_eq!(
+        screen.mouse_mode(),
+        MouseMode::None,
+        "expected mouse tracking disabled while editor is active:\n{screen}"
+    );
+}
+
+fn assert_terminal_resumed(screen: &termlens::Screen) {
+    assert!(
+        screen.alternate_screen(),
+        "expected alternate screen restored after editor exit:\n{screen}"
+    );
+    assert!(
+        !screen.cursor_visible(),
+        "expected cursor hidden after editor exit:\n{screen}"
+    );
+    assert_ne!(
+        screen.mouse_mode(),
+        MouseMode::None,
+        "expected mouse tracking restored after editor exit:\n{screen}"
+    );
+    let pill = screen.cell(0, 1).expect("header pill cell (0, 1)");
+    assert_eq!(
+        pill.style().bg,
+        Color::Indexed(6),
+        "expected cyan header pill bg restored (got {:?}):\n{screen}",
+        pill.style().bg
+    );
+    let bar = screen.cell(0, 10).expect("header bar cell (0, 10)");
+    assert_eq!(
+        bar.style().bg,
+        Color::Rgb(30, 34, 42),
+        "expected dark header bar bg restored (got {:?}):\n{screen}",
+        bar.style().bg
+    );
+}
+
+fn max_mouse_line_visible(screen: &termlens::Screen) -> u32 {
+    let text = screen.text();
+    let mut max_line = 0u32;
+    let mut rest = text.as_str();
+    while let Some(idx) = rest.find("MOUSE_LINE_") {
+        let after = &rest[idx + "MOUSE_LINE_".len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            max_line = max_line.max(n);
+        }
+        rest = after;
+    }
+    max_line
 }
 
 #[test]
@@ -306,6 +404,13 @@ fn tui_verbose_footer_hint_and_log_modal() -> termlens::Result<()> {
     let env = SmokeEnv::new("billing");
     env.init_bare_and_clone(false);
 
+    for i in 1..=4 {
+        env.lore_cmd()
+            .args(["new", &format!("Verbose item {i}")])
+            .assert()
+            .success();
+    }
+
     // Non-verbose PTY omits L:logs in footer.
     let mut quiet = spawn_lore_pty(&env, 130, 30, None)?;
     quiet.wait_until(|s| s.contains("Issues & Discussions") && s.contains("● smoke"))?;
@@ -317,26 +422,518 @@ fn tui_verbose_footer_hint_and_log_modal() -> termlens::Result<()> {
     quiet.send(Key::Char('q'))?;
     assert!(quiet.wait_exit()?.success());
 
-    // Verbose PTY renders L:logs and opens the live log modal with `L`.
-    let mut t = spawn_lore_pty_with_args(&env, 130, 30, None, &["--verbose"])?;
+    // Verbose PTY renders L:logs, follows live entries while open, scrolls with g/G,
+    // and dumps buffered logs to stderr after leaving alternate screen on exit.
+    let mut t = spawn_lore_pty_with_options(&env, 130, 18, None, &["--verbose"], &[], Some(500))?;
     t.wait_until(|s| {
-        s.contains("Issues & Discussions") && s.contains("● smoke") && s.contains("L:logs")
+        s.contains("Issues & Discussions")
+            && s.contains("● smoke")
+            && s.contains("L:logs")
+            && s.contains("Verbose item 4")
     })?;
 
+    // Trigger refreshes so modal overflows its 12-row viewport, then trigger 3 rapid `j`
+    // presses (engaging the 100ms PREVIEW_DEBOUNCE) and immediately open `L`.
+    t.send(Key::Char('R'))?;
+    t.send(Key::Char('j'))?;
+    t.send(Key::Char('j'))?;
+    t.send(Key::Char('j'))?;
     t.send(Key::Char('L'))?;
+
     t.wait_until(|s| {
         s.contains("Verbose Log")
+            && s.contains("following")
+            && s.contains("get_item")
+            && !s.contains("config:")
+    })?;
+
+    // Jump to top: pauses follow mode and reveals early startup entries.
+    t.send(Key::Char('g'))?;
+    t.wait_until(|s| {
+        s.contains("Verbose Log")
+            && !s.contains("following")
             && s.contains("config:")
             && s.contains("git:")
-            && s.contains("-->")
-            && s.contains("<--")
-            && s.contains("hello")
-            && s.contains("list_items")
+    })?;
+
+    // Jump to bottom: resumes follow mode and shows latest entries.
+    t.send(Key::Char('G'))?;
+    t.wait_until(|s| {
+        s.contains("Verbose Log") && s.contains("following") && s.contains("get_item")
     })?;
 
     t.send(Key::Esc)?;
-    t.wait_until(|s| !s.contains("Verbose Log") && s.contains("L:logs"))?;
+    t.wait_until(|s| !s.contains("Verbose Log") && s.contains("Issues & Discussions"))?;
 
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+
+    let post_exit = t.screen();
+    assert!(
+        !post_exit.alternate_screen(),
+        "lore must leave alternate screen on exit"
+    );
+    let dumped = post_exit.full_text();
+    for needle in ["config:", "git:", "hello", "list_items", "get_item"] {
+        assert!(
+            dumped.contains(needle),
+            "expected post-exit stderr dump to contain '{needle}':\n{dumped}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tui_editor_suspend_resume_and_open_ref() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    let args_log = env.tmp_dir.join("editor_args.log");
+    let args_log_arg = quote_shell_arg(&args_log.to_string_lossy());
+    let fake_editor = env.write_executable_script(
+        "fake-tty-editor.sh",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n' \"$*\" >> {args_log_arg}\n\
+             STTY_OUT=\"$(stty -a)\"\n\
+             case \" $STTY_OUT \" in\n\
+               *\" -icanon \"*|*\" -echo \"*)\n\
+                 printf 'RAW_MODE_LEAKED: %s\\n' \"$STTY_OUT\" >&2\n\
+                 exit 42\n\
+                 ;;\n\
+             esac\n\
+             printf '\\033[45;33mFAKE_TTY_EDITOR_READY\\033[0m\\n'\n\
+             IFS= read -r _line\n\
+             case \"$1\" in\n\
+               +*)\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             if grep -q '^title: \"\"' \"$1\"; then\n\
+               cat > \"$1\" <<'EOF'\n\
+---\n\
+title: \"TTY Editor Issue\"\n\
+kind: issue\n\
+tags: [tty]\n\
+repo: billing\n\
+---\n\
+\n\
+Created via TTY editor.\n\
+\n\
+@ref src/lib.rs:5\n\
+EOF\n\
+             elif grep -q '^title: .*TTY Editor Issue' \"$1\"; then\n\
+               cat > \"$1\" <<'EOF'\n\
+---\n\
+title: \"TTY Editor Issue Edited\"\n\
+kind: issue\n\
+tags: [tty]\n\
+---\n\
+\n\
+Created via TTY editor.\n\
+\n\
+@ref src/lib.rs:5\n\
+EOF\n\
+             else\n\
+               printf '\\nTTY_EDITOR_REPLY_OK\\n' >> \"$1\"\n\
+             fi\n"
+        ),
+    );
+
+    let mut t = spawn_lore_pty(&env, 100, 30, Some(&fake_editor))?;
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("● smoke"))?;
+
+    // `n`: create item with single-line @ref src/lib.rs:5.
+    t.send(Key::Char('n'))?;
+    t.wait_until(|s| !s.alternate_screen() && s.contains("FAKE_TTY_EDITOR_READY"))?;
+    assert_terminal_suspended(&t.screen());
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.alternate_screen()
+            && !s.cursor_visible()
+            && s.contains("repo: billing > #1")
+            && s.contains("TTY Editor Issue")
+            && s.contains("src/lib.rs:2-8")
+    })?;
+    assert_terminal_resumed(&t.screen());
+
+    // `r`: reply.
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| !s.alternate_screen() && s.contains("FAKE_TTY_EDITOR_READY"))?;
+    assert_terminal_suspended(&t.screen());
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.alternate_screen()
+            && !s.cursor_visible()
+            && s.contains("TTY_EDITOR_REPLY_OK")
+            && s.contains("1 reply")
+    })?;
+    assert_terminal_resumed(&t.screen());
+
+    // `e`: edit item via picker.
+    t.send(Key::Char('e'))?;
+    t.wait_until(|s| s.contains("Select target to edit"))?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| !s.alternate_screen() && s.contains("FAKE_TTY_EDITOR_READY"))?;
+    assert_terminal_suspended(&t.screen());
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.alternate_screen() && !s.cursor_visible() && s.contains("TTY Editor Issue Edited")
+    })?;
+    assert_terminal_resumed(&t.screen());
+
+    // `o`: open focused @ref at line in $EDITOR (+5 <work_repo>/src/lib.rs).
+    t.send(Key::Char('o'))?;
+    t.wait_until(|s| !s.alternate_screen() && s.contains("FAKE_TTY_EDITOR_READY"))?;
+    assert_terminal_suspended(&t.screen());
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.alternate_screen() && !s.cursor_visible() && s.contains("TTY Editor Issue Edited")
+    })?;
+    assert_terminal_resumed(&t.screen());
+
+    let recorded = std::fs::read_to_string(&args_log).expect("read editor args log");
+    let last_line = recorded.lines().last().expect("at least one editor call");
+    let expected_path = env.work_repo.join("src/lib.rs");
+    assert!(
+        last_line.contains("+5")
+            && last_line.contains(&expected_path.to_string_lossy().to_string()),
+        "expected last editor call to open +5 {}, got: {last_line}",
+        expected_path.display()
+    );
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_clipboard_osc52_and_native_fallback() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+    env.lore_cmd()
+        .args(["new", "Clipboard target"])
+        .assert()
+        .success();
+
+    // Sub-case A: headless/SSH-like env (no DISPLAY or WAYLAND_DISPLAY) -> OSC 52 only.
+    let mut osc_only = spawn_lore_pty(&env, 100, 30, None)?;
+    osc_only.wait_until(|s| s.contains("Clipboard target"))?;
+    osc_only.send(Key::Enter)?;
+    osc_only.wait_until(|s| s.contains("r:reply") && s.contains("Clipboard target"))?;
+    osc_only.send(Key::Char('y'))?;
+    osc_only.wait_until(|s| {
+        s.clipboard()
+            .is_some_and(|c| c.text() == Some("Refs #1") && c.targets() == "c")
+            && s.contains("Sent 'Refs #1' via OSC 52 clipboard")
+    })?;
+    osc_only.send(Key::Char('q'))?;
+    osc_only.wait_until(|s| s.contains("Issues & Discussions"))?;
+    osc_only.send(Key::Char('q'))?;
+    assert!(osc_only.wait_exit()?.success());
+
+    // Sub-case B: fake wl-copy on PATH with WAYLAND_DISPLAY -> native + OSC 52.
+    let clip_bin = env.tmp_dir.join("clip-bin");
+    std::fs::create_dir_all(&clip_bin).expect("create clip-bin dir");
+    let capture_file = env.tmp_dir.join("wl-copy-capture.txt");
+    let capture_arg = quote_shell_arg(&capture_file.to_string_lossy());
+    let wl_copy_script = clip_bin.join("wl-copy");
+    std::fs::write(&wl_copy_script, format!("#!/bin/sh\ncat > {capture_arg}\n"))
+        .expect("write fake wl-copy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&wl_copy_script)
+            .expect("stat wl-copy")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wl_copy_script, perms).expect("chmod wl-copy");
+    }
+
+    let inherited_path =
+        std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let mut new_path = OsString::from(&clip_bin);
+    new_path.push(":");
+    new_path.push(inherited_path);
+
+    let extra_env = [
+        ("PATH", new_path),
+        ("WAYLAND_DISPLAY", OsString::from("wayland-test")),
+    ];
+    let mut native = spawn_lore_pty_with_options(&env, 100, 30, None, &[], &extra_env, None)?;
+    native.wait_until(|s| s.contains("Clipboard target"))?;
+    native.send(Key::Enter)?;
+    native.wait_until(|s| s.contains("r:reply") && s.contains("Clipboard target"))?;
+    native.send(Key::Char('y'))?;
+    native.wait_until(|s| {
+        s.clipboard()
+            .is_some_and(|c| c.text() == Some("Refs #1") && c.targets() == "c")
+            && s.contains("Copied 'Refs #1' to clipboard")
+    })?;
+    assert_eq!(
+        std::fs::read_to_string(&capture_file).expect("read wl-copy capture"),
+        "Refs #1"
+    );
+    native.send(Key::Char('q'))?;
+    native.wait_until(|s| s.contains("Issues & Discussions"))?;
+    native.send(Key::Char('q'))?;
+    assert!(native.wait_exit()?.success());
+    Ok(())
+}
+
+#[test]
+fn tui_live_window_resize_across_split_threshold() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+    seed_item_with_body(&env, "Resize Alpha", "ALPHA_PREVIEW_TOKEN_101\n");
+    seed_item_with_body(&env, "Resize Beta", "BETA_PREVIEW_TOKEN_202\n");
+
+    let mut t = spawn_lore_pty(&env, 100, 30, None)?;
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("Resize Beta"))?;
+    assert!(
+        !t.screen().contains("Preview — Enter to open"),
+        "expected single-pane at 100 cols"
+    );
+
+    // 119 cols remains single-pane.
+    let s119 = t.resize_and_wait(119, 30, |s| {
+        s.contains("Issues & Discussions") && !s.contains("Preview — Enter to open")
+    })?;
+    assert!(!s119.contains("Preview — Enter to open"));
+
+    // 120 cols crosses WIDE_SPLIT_THRESHOLD and fetches Preview live.
+    t.resize_and_wait(120, 30, |s| {
+        s.contains("Preview — Enter to open") && s.contains("BETA_PREVIEW_TOKEN_202")
+    })?;
+
+    // 130 cols renders balanced rounded borders for both panes.
+    let s130 = t.resize_and_wait(130, 30, |s| {
+        let top = s.row_text(1);
+        let bot = s.row_text(28);
+        s.contains("Preview — Enter to open")
+            && s.contains("BETA_PREVIEW_TOKEN_202")
+            && top.matches('╭').count() == 2
+            && top.matches('╮').count() == 2
+            && bot.matches('╰').count() == 2
+            && bot.matches('╯').count() == 2
+    })?;
+    assert_eq!(s130.row_text(1).matches('╭').count(), 2);
+    assert_eq!(s130.row_text(28).matches('╰').count(), 2);
+
+    // Back down to 100 cols collapses cleanly to single pane.
+    let s100 = t.resize_and_wait(100, 30, |s| {
+        let top = s.row_text(1);
+        let bot = s.row_text(28);
+        s.contains("Issues & Discussions")
+            && !s.contains("Preview — Enter to open")
+            && top.matches('╭').count() == 1
+            && top.matches('╮').count() == 1
+            && bot.matches('╰').count() == 1
+            && bot.matches('╯').count() == 1
+    })?;
+    assert_eq!(s100.row_text(1).matches('╭').count(), 1);
+    assert_eq!(s100.row_text(28).matches('╰').count(), 1);
+
+    // Thread View reflows cleanly across live resizes.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("r:reply") && s.contains("BETA_PREVIEW_TOKEN_202"))?;
+    t.resize_and_wait(130, 30, |s| {
+        s.contains("Resize Beta") && s.contains("BETA_PREVIEW_TOKEN_202")
+    })?;
+    t.resize_and_wait(90, 30, |s| {
+        s.contains("Resize Beta") && s.contains("BETA_PREVIEW_TOKEN_202")
+    })?;
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_disconnect_banner_preserves_state_and_reconnects() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+    seed_item_with_body(&env, "Survives disconnect", "DISCONNECT_BODY_MARKER_88\n");
+
+    let pid_file = env.tmp_dir.join("lored.pids");
+    let pid_file_arg = quote_shell_arg(&pid_file.to_string_lossy());
+    let wrapper = env.write_executable_script(
+        "lored-pid-wrapper.sh",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$$\" >> {pid_file_arg}\n\
+             exec {}\n",
+            env.local_cmd()
+        ),
+    );
+    let extra_env = [(
+        "LORE_LOCAL_CMD",
+        OsString::from(quote_shell_arg(&wrapper.to_string_lossy())),
+    )];
+
+    let mut t = spawn_lore_pty_with_options(&env, 100, 30, None, &[], &extra_env, None)?;
+    t.wait_until(|s| s.contains("● smoke") && s.contains("Survives disconnect"))?;
+
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("r:reply") && s.contains("DISCONNECT_BODY_MARKER_88"))?;
+
+    let pids_before = std::fs::read_to_string(&pid_file).expect("read initial pid file");
+    let pid_lines_before: Vec<&str> = pids_before.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        pid_lines_before.len(),
+        1,
+        "expected exactly 1 lored pid before kill, got: {pid_lines_before:?}"
+    );
+    let pid1 = pid_lines_before[0];
+
+    let kill_status = Command::new("kill")
+        .args(["-9", pid1])
+        .status()
+        .expect("run kill -9");
+    assert!(kill_status.success(), "kill -9 {pid1} failed");
+
+    // Idle TuiWorker waits on req_rx.recv(); triggering `R` surfaces the broken pipe.
+    t.send(Key::Char('R'))?;
+    t.wait_until(|s| s.contains("Disconnected — press R to reconnect"))?;
+
+    let disc_screen = t.screen();
+    let banner_cell = disc_screen.cell(1, 2).expect("banner cell (1, 2)");
+    assert_eq!(
+        banner_cell.style().bg,
+        Color::Indexed(1),
+        "expected red background on disconnect banner (got {:?}):\n{disc_screen}",
+        banner_cell.style().bg
+    );
+    assert!(
+        banner_cell.style().bold,
+        "expected bold text on disconnect banner:\n{disc_screen}"
+    );
+    assert!(
+        disc_screen.contains("Survives disconnect")
+            && disc_screen.contains("DISCONNECT_BODY_MARKER_88"),
+        "expected thread state preserved during disconnect:\n{disc_screen}"
+    );
+
+    // Second `R` reconnects by spawning a fresh `lored` process.
+    t.send(Key::Char('R'))?;
+    t.wait_until(|s| {
+        !s.contains("Disconnected — press R to reconnect")
+            && s.contains("● smoke")
+            && s.contains("DISCONNECT_BODY_MARKER_88")
+    })?;
+
+    let pids_after = std::fs::read_to_string(&pid_file).expect("read pid file after reconnect");
+    let pid_lines_after: Vec<&str> = pids_after.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        pid_lines_after.len(),
+        2,
+        "expected 2 lored pids after reconnect, got: {pid_lines_after:?}"
+    );
+    assert_ne!(
+        pid_lines_after[0], pid_lines_after[1],
+        "expected a new lored PID after reconnect"
+    );
+
+    // Confirm mutations work over the reconnected session.
+    t.send(Key::Char('p'))?;
+    t.wait_until(|s| s.contains("*pinned") || s.contains("Pinned #1"))?;
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_mouse_wheel_scrolling_and_burst_coalescing() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    for i in 1..=3 {
+        env.lore_cmd()
+            .args(["new", &format!("Mouse item {i}")])
+            .assert()
+            .success();
+    }
+    seed_item_with_body(&env, "Mouse item 4", "ITEM_FOUR_PREVIEW_MARKER\n");
+    let long_body = (1..=45)
+        .map(|i| format!("- MOUSE_LINE_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    seed_item_with_body(&env, "Mouse item 5", &long_body);
+
+    let mut t = spawn_lore_pty_with_args(&env, 130, 30, None, &["--verbose"])?;
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions")
+            && s.contains("Preview — Enter to open")
+            && s.contains("MOUSE_LINE_01")
+    })?;
+
+    // 1. Wide Preview pane scroll down & up (right 60%: col 90, row 8).
+    let max_preview = max_mouse_line_visible(&t.screen());
+    assert!(
+        max_preview > 0 && max_preview < 45,
+        "expected partial preview body initially, max_preview={max_preview}"
+    );
+    let next_preview_marker = format!("MOUSE_LINE_{:02}", max_preview + 1);
+    t.scroll(90, 8, Scroll::Down)?;
+    t.wait_until(|s| s.contains(&next_preview_marker))?;
+
+    t.scroll(90, 8, Scroll::Up)?;
+    t.wait_until(|s| s.contains("MOUSE_LINE_01") && !s.contains(&next_preview_marker))?;
+
+    // 2. List pane SGR burst coalescing: 3 wheel-down events in a single write()
+    //    must coalesce within MOUSE_SCROLL_COALESCE (25ms) into 1 step (#5 -> #4, not #2).
+    t.send_str("\x1b[<65;11;6M\x1b[<65;11;6M\x1b[<65;11;6M")?;
+    t.wait_until(|s| s.contains("ITEM_FOUR_PREVIEW_MARKER"))?;
+
+    // Scroll back up one notch to #5 (opposite direction is never coalesced).
+    t.scroll(10, 5, Scroll::Up)?;
+    t.wait_until(|s| s.contains("MOUSE_LINE_01"))?;
+
+    // 3. Thread View feed scroll down & up.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("r:reply") && s.contains("MOUSE_LINE_01"))?;
+    let max_thread = max_mouse_line_visible(&t.screen());
+    assert!(
+        max_thread > 0 && max_thread < 45,
+        "expected partial thread body initially, max_thread={max_thread}"
+    );
+    let next_thread_marker = format!("MOUSE_LINE_{:02}", max_thread + 1);
+    t.scroll(40, 10, Scroll::Down)?;
+    t.wait_until(|s| s.contains(&next_thread_marker))?;
+
+    t.scroll(40, 10, Scroll::Up)?;
+    t.wait_until(|s| s.contains("MOUSE_LINE_01") && !s.contains(&next_thread_marker))?;
+
+    // 4. `L` Verbose Log modal mouse wheel scroll toggles `following` off & back on.
+    t.resize_and_wait(130, 16, |s| s.contains("r:reply"))?;
+    t.send(Key::Char('L'))?;
+    t.wait_until(|s| s.contains("Verbose Log") && s.contains("following"))?;
+    t.scroll(65, 8, Scroll::Up)?;
+    t.wait_until(|s| s.contains("Verbose Log") && !s.contains("following"))?;
+    t.scroll(65, 8, Scroll::Down)?;
+    t.wait_until(|s| s.contains("Verbose Log") && s.contains("following"))?;
+
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Verbose Log"))?;
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
     t.send(Key::Char('q'))?;
     let status = t.wait_exit()?;
     assert!(status.success(), "unexpected exit status: {status:?}");

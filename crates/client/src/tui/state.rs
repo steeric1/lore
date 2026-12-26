@@ -837,6 +837,10 @@ impl App {
     }
 
     fn request_preview(&mut self, id: i64) -> WorkerRequest {
+        let superseded_seq = self.preview_seq;
+        if superseded_seq != 0 {
+            self.settle_refresh_seq(superseded_seq, None);
+        }
         let seq = self.alloc_seq();
         self.preview_seq = seq;
         let switching = self.preview.item_id != Some(id);
@@ -4389,6 +4393,37 @@ mod tests {
             detail: sample_detail(1, ItemStatus::Open, false, vec![]),
         });
         assert_eq!(wide.status.as_ref().unwrap().text, "Refreshing…");
+        let _ = wide.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: refresh_list_seq,
+            items: vec![sample_summary(1, false), sample_summary(2, false)],
+        });
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshed");
+    }
+
+    #[test]
+    fn refresh_settles_when_worker_drops_superseded_preview_fetch() {
+        let mut wide = App::new(Some(sample_git_ctx("billing")), None);
+        wide.terminal_width = 140;
+        let _ = wide.handle_worker_event(WorkerEvent::Connected {
+            user: "alice".into(),
+            server_version: 1,
+        });
+        let _ = wide.handle_worker_event(WorkerEvent::ItemsLoaded {
+            seq: wide.list_seq,
+            items: vec![sample_summary(1, false), sample_summary(2, false)],
+        });
+
+        let _ = wide.handle_key(key(KeyCode::Char('R')));
+        let (refresh_list_seq, refresh_preview_seq) = (wide.list_seq, wide.preview_seq);
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshing…");
+
+        // Moving selection supersedes refresh_preview_seq (which TuiWorker may drop silently).
+        let move_reqs = wide.handle_key(key(KeyCode::Char('j')));
+        assert!(!move_reqs.is_empty());
+        assert!(wide.preview_seq > refresh_preview_seq);
+        assert_eq!(wide.status.as_ref().unwrap().text, "Refreshing…");
+
+        // Only ItemsLoaded arrives; Refreshing… must still settle to Refreshed.
         let _ = wide.handle_worker_event(WorkerEvent::ItemsLoaded {
             seq: refresh_list_seq,
             items: vec![sample_summary(1, false), sample_summary(2, false)],
