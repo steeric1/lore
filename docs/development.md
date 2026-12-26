@@ -22,8 +22,8 @@ Back to [README.md](../README.md).
   linker = "clang"
   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
   ```
-- **Optional (`bun`):** Required only to run the standalone Bun scripts (`scripts/seed-sandbox.ts` and `scripts/vps-sim.ts`); zero external npm dependencies.
-- **Optional (`docker` with Compose v2+):** Required only for the single-VPS OpenSSH simulator (`scripts/vps-sim.ts`).
+- **Optional (`bun`):** Required only to run the standalone visual sandbox script (`scripts/seed-sandbox.ts`); zero external npm dependencies.
+- **Optional (`docker` with Compose v2+):** Required only for the single-VPS OpenSSH simulator (`tools/vps-sim`).
 
 ---
 
@@ -35,6 +35,7 @@ Back to [README.md](../README.md).
 | `crates/server` | `lore-server` | `lored` | `clap` CLI (`serve` default, `digest`, `ingest-hook`), NDJSON `stdin`/`stdout` loop, SQLite + FTS5 persistence (`Store`, `ReadOnlyStore`, `ItemPage`, `rusqlite` `bundled`), bare-repo `@ref` fallback & staleness check (`check_code_refs_staleness_bare`), `post-receive` hook ingestion. |
 | `crates/client` | `lore-client` | `lore` | `clap` CLI (with global `-v`/`--verbose`), config & `SshClient` transport, `verbose` logging, local Git context & `@ref` resolution, `$EDITOR` frontmatter & `DraftFile` guard, OSC 52 + native clipboard, Ratatui TUI (`state`, `render`, `highlight`, `search`, `worker`). |
 | `crates/web` | `lore-web` | `lore-web` | Optional strictly read-only (`GET`/`HEAD`), mobile-first zero-JS HTTP companion (`axum`, `tokio`, `maud`, `pulldown-cmark`, `ammonia`, `syntect`), embedded CSS matching [DESIGN.md](../DESIGN.md). Reuses `lore-server`'s `ReadOnlyStore` and `check_code_refs_staleness_bare`. |
+| `tools/vps-sim` | `vps-sim` | `vps-sim` | Internal Docker single-VPS OpenSSH simulator & 7-step E2E runner using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies. |
 
 Dev-only dependencies stay strictly under `[dev-dependencies]` so release binaries stay clean (`assert_cmd`, `predicates`, `termlens` on `lore-client`; `tempfile`, `rusqlite`, `tower`, `http-body-util` on `lore-web`). `tokio` is used exclusively by `lore-web`—never by `lore` or `lored`.
 
@@ -96,12 +97,12 @@ See [testing.md](./testing.md#visual-stress-test-sandbox) for all CLI flags, fix
 
 ### Docker Single-VPS OpenSSH Simulator
 
-To test `lore` against real OpenSSH forced commands, bare-repo `post-receive` hooks, `--repos-dir` fallback, and WAL-safe `sqlite3` backups without touching any real VPS or `~/.ssh/config`, use `scripts/vps-sim.ts`:
+To test `lore` against real OpenSSH forced commands, bare-repo `post-receive` hooks, `--repos-dir` fallback, and WAL-safe `sqlite3` backups without touching any real VPS or `~/.ssh/config`, use `tools/vps-sim`:
 
 ```bash
-bun scripts/vps-sim.ts --up      # start single-vps, provision ephemeral keys & demo.git, print exports
-bun scripts/vps-sim.ts --test    # run automated E2E suite over real OpenSSH
-bun scripts/vps-sim.ts --down    # tear down containers, volumes, and /tmp/lore-vps-sim
+cargo run -p vps-sim -- --up      # start single-vps, provision ephemeral keys & demo.git, print exports
+cargo run -p vps-sim -- --test    # run automated E2E suite over real OpenSSH
+cargo run -p vps-sim -- --down    # tear down containers, volumes, and /tmp/lore-vps-sim
 ```
 
 See [testing.md](./testing.md#docker-single-vps-simulator--e2e-suite) for full details and flags.

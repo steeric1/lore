@@ -6,7 +6,7 @@ Back to [README.md](../README.md).
 
 ## Test Layers
 
-181 tests across 4 crates / 10 test targets:
+196 tests across 5 crates / 11 test targets:
 
 | Layer | Location | Count | What It Covers |
 | :--- | :--- | :---: | :--- |
@@ -14,6 +14,7 @@ Back to [README.md](../README.md).
 | Server unit tests | `crates/server/src/{db,git_ref,hook}.rs` | 11 | SQLite pragmas & `user_version`, 6-thread concurrent WAL open, `ReadOnlyStore` concurrent reads / write rejection / uninitialized DB rejection, FTS5 query sanitization, `commit_links` constraints & cascade, digest windows/grouping, bare-repo staleness detection, `post-receive` line parsing, commit directive regex & precedence, SHA-1/SHA-256 zero OIDs |
 | Client unit tests | `crates/client/src/**` | 94 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata, `LORE_SSH_CONFIG` validation & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
 | Web unit tests | `crates/web/src/{format,markdown,query}.rs` | 12 | Relative time & short SHA formatting, TUI-matching timestamp labels, `syntect` fenced code & `@ref` highlighting, XSS sanitization, blockquote/table/task-list handling, `@ref` splitting, tolerant query parsing, filter URL builders, `sanitize_back_url` open-redirect defense |
+| VPS simulator unit tests | `tools/vps-sim/src/{cli,cmd,ssh_config,ssh_client}.rs` | 15 | `clap` CLI mode/flag/port validation, shell quoting, `GIT_SSH_COMMAND`, `clean_env_for_lore` override stripping, Cargo JSON artifact parsing, SSH config / forced-command `authorized_keys` / `post-receive` hook rendering, `ssh-keyscan` & pubkey parsing, `ssh -T -o BatchMode=yes` command construction |
 | Server stdio integration | `crates/server/tests/integration.rs` | 9 | Real `lored` child process over pipes: handshake & malformed recovery, explicit `serve`, CRUD/global IDs/sort order, `created_at == updated_at` & bump rules, FTS5 search, multi-user WAL & author-only permissions, `@ref` guardrails & bare-repo fallback, digest over NDJSON & CLI, bare-repo `git push` hook ingestion |
 | Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | 6 | `SshClient` handshake/version mismatch/EOF stderr/CRUD + verbose sink latency/stderr/EOF capture, CLI `new`/`ls`/`<id>`/`digest` + dirty-file warning + bare-repo fallback, CLI `-v` logging to `stderr` without polluting `stdout`, `LORE_SSH_CONFIG` validation & `LORE_LOCAL_CMD` bypass, `lore new -e` draft cleanup & preservation on `@ref` or server errors |
 | Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | 22 | Narrow and wide (`>= 120` col) layouts, rounded borders & focus highlighting, thread header breadcrumb, body/reply cards & comment dividers, fenced code highlighting alongside `@ref` cards, mouse wheel scrolling, search highlighting/wrapped quoted phrases/auto-jump, `created`/`updated` timestamps, dynamic footer hints & notice expiration, verbose footer hint/help/log modal, overlays (help, edit picker, draft recovery, staleness badge), background `TuiWorker` round-trip, reconnect, verbose events, wake callback & superseded preview coalescing |
@@ -57,7 +58,7 @@ Run before committing or finishing any change:
 cargo nextest run --profile agent --cargo-quiet --workspace
 cargo clippy -q --workspace --all-targets -- -D warnings
 cargo fmt --check
-bun scripts/vps-sim.ts --test   # requires Docker
+cargo run -p vps-sim -- --test   # requires Docker
 ```
 
 `cargo-nextest` does not execute doctests; if you add or modify doc examples, also run:
@@ -148,12 +149,11 @@ bun scripts/seed-sandbox.ts --reset --primary-repo BurntSushi/ripgrep --secondar
 
 ## Docker Single-VPS Simulator & E2E Suite
 
-[docker/docker-compose.yml](../docker/docker-compose.yml) and [scripts/vps-sim.ts](../scripts/vps-sim.ts) (zero-dependency Bun TypeScript script; no `package.json` or npm packages) simulate the production single-VPS OpenSSH + `lored` + bare Git + `post-receive` hook topology locally. It is intentionally **not** wired into `cargo nextest` so automated Rust tests remain 100% offline, fast, and Docker-free.
+[docker/docker-compose.yml](../docker/docker-compose.yml) and [tools/vps-sim](../tools/vps-sim) (a Rust workspace tool depending directly on `lore-protocol` for compile-time wire safety) simulate the production single-VPS OpenSSH + `lored` + bare Git + `post-receive` hook topology locally. Pure unit tests inside `tools/vps-sim` run offline in `cargo nextest`, while Docker is only invoked when running the `vps-sim` binary itself.
 
 ### Prerequisites & Layout
 
 - **Docker** with Compose v2+ and BuildKit enabled (default in modern Docker).
-- **Bun** to run `scripts/vps-sim.ts`.
 - **Binary build strategy:** `docker/single-vps/Dockerfile` compiles `lored` inside a multi-stage `rust:1-slim-bookworm` → `debian:bookworm-slim` build with BuildKit cache mounts (portable across host glibc versions and OSes). Use `--skip-build` after the first build to reuse the existing image and local `lore` binary.
 - **SQLite WAL safety:** `/var/lib/lore` (`lore:git 2770`) and `/srv/git` live on **named Docker volumes**, never host bind mounts.
 - **Future `dual-vps` readiness:** `docker/docker-compose.yml` uses Compose profiles (`single-vps` now) and shared `docker/sshd_config` so a future `dual-vps` profile (`git-vps` + `lore-vps` over a bridge network with zero shared volumes) can be added cleanly alongside it.
@@ -166,25 +166,25 @@ All generated keys (`alice`, `bob`, `git` Ed25519), `known_hosts`, `ssh_config` 
 
 ```bash
 # Run the automated fail-fast E2E suite over real OpenSSH (tears down on exit)
-bun scripts/vps-sim.ts --test
+cargo run -p vps-sim -- --test
 
 # Start an interactive local VPS sandbox and print copy-pasteable shell exports
-bun scripts/vps-sim.ts --up
+cargo run -p vps-sim -- --up
 
 # Fast subsequent restarts reusing the built image and local lore binary
-bun scripts/vps-sim.ts --up --skip-build
+cargo run -p vps-sim -- --up --skip-build
 
 # Build and run release binaries (both host lore and container lored)
-bun scripts/vps-sim.ts --test --release
+cargo run -p vps-sim -- --test --release
 
 # Keep containers and /tmp/lore-vps-sim alive after --test for debugging
-bun scripts/vps-sim.ts --test --keep
+cargo run -p vps-sim -- --test --keep
 
 # Override the loopback SSH port (defaults to $LORE_SIM_SSH_PORT or 2222)
-bun scripts/vps-sim.ts --up --port 2223
+cargo run -p vps-sim -- --up --port 2223
 
 # Tear down containers, named volumes, and /tmp/lore-vps-sim
-bun scripts/vps-sim.ts --down
+cargo run -p vps-sim -- --down
 ```
 
 ### Automated E2E Checks (`--test`)

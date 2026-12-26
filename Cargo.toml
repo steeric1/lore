@@ -5,6 +5,13 @@ members = [
     "crates/server",
     "crates/client",
     "crates/web",
+    "tools/vps-sim",
+]
+default-members = [
+    "crates/protocol",
+    "crates/server",
+    "crates/client",
+    "crates/web",
 ]
 
 [workspace.package]
