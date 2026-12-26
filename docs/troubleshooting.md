@@ -13,7 +13,7 @@ lore -v ls --all-repos
 lore -v                  # press L in the TUI to open the Verbose Log modal
 ```
 
-Verbose output logs the winning config source (`LORE_LOCAL_CMD`, `LORE_HOST`, or `config.toml`), exact `ssh` argv, detected Git context, raw NDJSON requests/responses with round-trip latency, remote `stderr`, editor invocations, clipboard attempts, `@ref` resolution, and staleness timings. In CLI mode, logs go strictly to `stderr` so `stdout` stays clean.
+Verbose output logs the winning config source (`LORE_LOCAL_CMD`, `LORE_HOST`, or `config.toml`, plus `LORE_SSH_CONFIG` when set), exact `ssh` argv (including `-F <path>`), detected Git context, raw NDJSON requests/responses with round-trip latency, remote `stderr`, editor invocations, clipboard attempts, `@ref` resolution, and staleness timings. In CLI mode, logs go strictly to `stderr` so `stdout` stays clean.
 
 ---
 
@@ -21,12 +21,14 @@ Verbose output logs the winning config source (`LORE_LOCAL_CMD`, `LORE_HOST`, or
 
 **Symptoms:** `Permission denied (publickey)`, `Host key verification failed`, or immediate disconnect on startup.
 
-**Cause:** `lore` always runs `ssh -T -o BatchMode=yes <host> <remote_cmd>`, which disables interactive passphrase and host-key prompts so the TUI never hangs.
+**Cause:** `lore` always runs `ssh -T -o BatchMode=yes [-F <path>] <host> <remote_cmd>`, which disables interactive passphrase and host-key prompts so the TUI never hangs.
 
 **Fix:**
-1. Test the exact command manually:
+1. Test the exact command manually (include `-F "$LORE_SSH_CONFIG"` if set):
    ```bash
    ssh -T -o BatchMode=yes lore@vps.example.com
+   # Or with LORE_SSH_CONFIG:
+   ssh -T -o BatchMode=yes -F "$LORE_SSH_CONFIG" lore-sim-alice
    ```
 2. Add your key to `ssh-agent`:
    ```bash
@@ -35,6 +37,13 @@ Verbose output logs the winning config source (`LORE_LOCAL_CMD`, `LORE_HOST`, or
    ```
 3. Accept the host key once interactively (or via `ssh-keyscan`) so it is stored in `~/.ssh/known_hosts`.
 4. Confirm your key line exists in `/var/lib/lore/.ssh/authorized_keys` with mode `0600` (`.ssh` mode `0700`).
+
+### `invalid LORE_SSH_CONFIG` Errors
+
+If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
+- **Empty / whitespace-only:** unset `LORE_SSH_CONFIG` (`unset LORE_SSH_CONFIG`) to use OpenSSH's default config.
+- **File does not exist / is a directory / not readable:** verify the path points to a readable SSH config file (not a directory or broken symlink).
+- When `LORE_LOCAL_CMD` is set, `LORE_SSH_CONFIG` is ignored completely.
 
 ---
 

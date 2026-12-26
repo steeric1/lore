@@ -1,0 +1,33 @@
+name: lore-sim
+
+services:
+  single-vps:
+    profiles: ["single-vps"]
+    build:
+      context: ..
+      dockerfile: docker/single-vps/Dockerfile
+      args:
+        CARGO_PROFILE: "${LORE_SIM_CARGO_PROFILE:-debug}"
+    ports:
+      - "127.0.0.1:${LORE_SIM_SSH_PORT:-2222}:22"
+    volumes:
+      # Always use named Docker volumes (never host bind mounts) so SQLite WAL -shm locking works reliably.
+      - lore_single_data:/var/lib/lore
+      - lore_single_git:/srv/git
+      - lore_single_ssh_host_keys:/etc/ssh/host_keys
+    healthcheck:
+      test: ["CMD-SHELL", "ssh-keyscan -p 22 -t ed25519 127.0.0.1 2>/dev/null | grep -q ssh-ed25519"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  # Future topology hook: `profiles: ["dual-vps"]`
+  # Add separate `git-vps` and `lore-vps` services here on a dedicated bridge network
+  # with independent named volumes (zero shared volumes between hosts):
+  #   - git-vps:  /srv/git on `lore_dual_git`, /etc/ssh/host_keys on `lore_dual_git_host_keys`
+  #   - lore-vps: /var/lib/lore on `lore_dual_data`, /etc/ssh/host_keys on `lore_dual_lore_host_keys`
+
+volumes:
+  lore_single_data:
+  lore_single_git:
+  lore_single_ssh_host_keys:

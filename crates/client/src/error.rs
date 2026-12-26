@@ -30,6 +30,9 @@ pub enum ConfigError {
     #[error("invalid SSH host '{host}': {reason}")]
     InvalidHost { host: String, reason: &'static str },
 
+    #[error("invalid LORE_SSH_CONFIG '{path}': {reason}")]
+    InvalidSshConfig { path: String, reason: String },
+
     #[error("invalid local command '{input}': {reason}")]
     InvalidLocalCommand { input: String, reason: &'static str },
 }

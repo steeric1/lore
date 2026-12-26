@@ -22,7 +22,8 @@ Back to [README.md](../README.md).
   linker = "clang"
   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
   ```
-- **Optional (`bun`):** Required only to run the standalone visual stress-test sandbox script (`scripts/seed-sandbox.ts`); zero external npm dependencies.
+- **Optional (`bun`):** Required only to run the standalone Bun scripts (`scripts/seed-sandbox.ts` and `scripts/vps-sim.ts`); zero external npm dependencies.
+- **Optional (`docker` with Compose v2+):** Required only for the single-VPS OpenSSH simulator (`scripts/vps-sim.ts`).
 
 ---
 
@@ -45,7 +46,7 @@ From [AGENTS.md](../AGENTS.md)—preserve these across every change:
 
 1. **Server `stdout` is strictly the NDJSON wire:** Never write logs or `println!` to `stdout` in `serve` mode. Send diagnostics to `stderr`.
 2. **Flush after every NDJSON line:** Both `lored` and `SshClient` write compact single-line JSON terminated by `\n` and call `.flush()` immediately.
-3. **SSH flags:** Always spawn system `ssh` with `-T` and `-o BatchMode=yes`.
+3. **SSH flags:** Always spawn system `ssh` with `-T` and `-o BatchMode=yes` (plus `-F <path>` when `LORE_SSH_CONFIG` is set).
 4. **Never block the TUI loop:** All `SshClient` calls, local Git staleness checks, input reads, and `syntect` highlighting run on dedicated OS threads communicating over `std::sync::mpsc` (no `tokio` in `lore` or `lored`; `tokio` is isolated strictly to the optional `lore-web` HTTP companion, which runs `ReadOnlyStore` and staleness checks via `spawn_blocking`).
 5. **SQLite concurrency & safety:** Every connection enables `busy_timeout = 5000`, `journal_mode = WAL`, and `foreign_keys = ON`. Write transactions use `BEGIN IMMEDIATE`. Parameterized queries only.
 6. **Immutable `@ref` snapshots:** Resolve and persist snippet content in `code_refs` on write; never call `git show` during thread rendering. Enforce the 60-line maximum.
@@ -92,6 +93,18 @@ bun scripts/seed-sandbox.ts --offline --release   # optimized release binaries
 ```
 
 See [testing.md](./testing.md#visual-stress-test-sandbox) for all CLI flags, fixture details, and FTS5 search tokens.
+
+### Docker Single-VPS OpenSSH Simulator
+
+To test `lore` against real OpenSSH forced commands, bare-repo `post-receive` hooks, `--repos-dir` fallback, and WAL-safe `sqlite3` backups without touching any real VPS or `~/.ssh/config`, use `scripts/vps-sim.ts`:
+
+```bash
+bun scripts/vps-sim.ts --up      # start single-vps, provision ephemeral keys & demo.git, print exports
+bun scripts/vps-sim.ts --test    # run automated E2E suite over real OpenSSH
+bun scripts/vps-sim.ts --down    # tear down containers, volumes, and /tmp/lore-vps-sim
+```
+
+See [testing.md](./testing.md#docker-single-vps-simulator--e2e-suite) for full details and flags.
 
 ### Testing `lored` Directly Over NDJSON `stdin`
 

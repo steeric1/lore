@@ -1,21 +1,21 @@
 # Testing & Quality Assurance
 
-Every test runs strictly locally using `tempfile::TempDir` for SQLite databases, bare Git repos, and isolated environment variables. No test invokes real `ssh`.
+Every automated `cargo nextest` test runs strictly locally and offline (no Docker required) using `tempfile::TempDir` for SQLite databases, bare Git repos, and isolated environment variables. No `cargo nextest` test invokes real `ssh`. For real OpenSSH end-to-end verification, see [Docker Single-VPS Simulator & E2E Suite](#docker-single-vps-simulator--e2e-suite).
 
 Back to [README.md](../README.md).
 
 ## Test Layers
 
-173 tests across 4 crates / 10 test targets:
+175 tests across 4 crates / 10 test targets:
 
 | Layer | Location | Count | What It Covers |
 | :--- | :--- | :---: | :--- |
 | Protocol unit tests | `crates/protocol/src/lib.rs` | 12 | All `Request`/`Response` NDJSON round-trips, CRLF/default handling, enum parsing, tag/repo/path validation, `@ref` spec parsing & slicing (including 60-line cap), duration parsing, text & Slack digest formatting |
 | Server unit tests | `crates/server/src/{db,git_ref,hook}.rs` | 11 | SQLite pragmas & `user_version`, 6-thread concurrent WAL open, `ReadOnlyStore` concurrent reads / write rejection / uninitialized DB rejection, FTS5 query sanitization, `commit_links` constraints & cascade, digest windows/grouping, bare-repo staleness detection, `post-receive` line parsing, commit directive regex & precedence, SHA-1/SHA-256 zero OIDs |
-| Client unit tests | `crates/client/src/**` | 92 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
+| Client unit tests | `crates/client/src/**` | 93 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata, `LORE_SSH_CONFIG` validation & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
 | Web unit tests | `crates/web/src/{format,markdown,query}.rs` | 12 | Relative time & short SHA formatting, TUI-matching timestamp labels, `syntect` fenced code & `@ref` highlighting, XSS sanitization, blockquote/table/task-list handling, `@ref` splitting, tolerant query parsing, filter URL builders, `sanitize_back_url` open-redirect defense |
 | Server stdio integration | `crates/server/tests/integration.rs` | 9 | Real `lored` child process over pipes: handshake & malformed recovery, explicit `serve`, CRUD/global IDs/sort order, `created_at == updated_at` & bump rules, FTS5 search, multi-user WAL & author-only permissions, `@ref` guardrails & bare-repo fallback, digest over NDJSON & CLI, bare-repo `git push` hook ingestion |
-| Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | 5 | `SshClient` handshake/version mismatch/EOF stderr/CRUD + verbose sink latency/stderr/EOF capture, CLI `new`/`ls`/`<id>`/`digest` + dirty-file warning + bare-repo fallback, CLI `-v` logging to `stderr` without polluting `stdout`, `lore new -e` draft cleanup & preservation on `@ref` or server errors |
+| Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | 6 | `SshClient` handshake/version mismatch/EOF stderr/CRUD + verbose sink latency/stderr/EOF capture, CLI `new`/`ls`/`<id>`/`digest` + dirty-file warning + bare-repo fallback, CLI `-v` logging to `stderr` without polluting `stdout`, `LORE_SSH_CONFIG` validation & `LORE_LOCAL_CMD` bypass, `lore new -e` draft cleanup & preservation on `@ref` or server errors |
 | Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | 22 | Narrow and wide (`>= 120` col) layouts, rounded borders & focus highlighting, thread header breadcrumb, body/reply cards & comment dividers, fenced code highlighting alongside `@ref` cards, mouse wheel scrolling, search highlighting/wrapped quoted phrases/auto-jump, `created`/`updated` timestamps, dynamic footer hints & notice expiration, verbose footer hint/help/log modal, overlays (help, edit picker, draft recovery, staleness badge), background `TuiWorker` round-trip, reconnect, verbose events, wake callback & superseded preview coalescing |
 | End-to-end CLI & hook smoke | `crates/client/tests/cli_and_hook_smoke.rs` | 1 | `assert_cmd` + `predicates` (`#![cfg(unix)]`): `lore new --ref` → `lore ls` / `--all-repos` → piped `lore 1` → real `git commit` + `git push` closing `#1` via `post-receive` → `Fixes #9999` exits `0` → `lore digest --format slack-mrkdwn` |
 | Interactive PTY smoke | `crates/client/tests/tui_pty_smoke.rs` | 5 | `termlens` PTY + fake `$EDITOR` scripts (`#![cfg(unix)]`, explicit 10s timeouts, zero `thread::sleep`): create/`@ref`/reply/close/quit (`100×30`), wide split-pane + FTS5 search (`130×30`), wide preview update after reply & return, verbose footer hint & `L` log modal, draft preservation on invalid `@ref` (`100×30`) |
@@ -142,6 +142,59 @@ bun scripts/seed-sandbox.ts --reset --primary-repo BurntSushi/ripgrep --secondar
   - `#5` (**open**) — Minimal empty-body discussion.
 - **Primary backlog (~15–17 items):** Online mode fetches up to 17 non-PR issues and up to 8 comment threads from the GitHub REST API (honoring `GITHUB_TOKEN` if set and gracefully falling back to 15 synthetic items on rate-limit, offline, or clone failure).
 - **Secondary repo (6 items):** Mixed `issue`/`discussion`, `open`/`closed`, 1 pinned item, tags, replies, and a real `@ref` resolved from the secondary repo for testing `a` (Current Repo vs. All Repos).
+
+---
+
+## Docker Single-VPS Simulator & E2E Suite
+
+[docker/docker-compose.yml](../docker/docker-compose.yml) and [scripts/vps-sim.ts](../scripts/vps-sim.ts) (zero-dependency Bun TypeScript script; no `package.json` or npm packages) simulate the production single-VPS OpenSSH + `lored` + bare Git + `post-receive` hook topology locally. It is intentionally **not** wired into `cargo nextest` so automated Rust tests remain 100% offline, fast, and Docker-free.
+
+### Prerequisites & Layout
+
+- **Docker** with Compose v2+ and BuildKit enabled (default in modern Docker).
+- **Bun** to run `scripts/vps-sim.ts`.
+- **Binary build strategy:** `docker/single-vps/Dockerfile` compiles `lored` inside a multi-stage `rust:1-slim-bookworm` → `debian:bookworm-slim` build with BuildKit cache mounts (portable across host glibc versions and OSes). Use `--skip-build` after the first build to reuse the existing image and local `lore` binary.
+- **SQLite WAL safety:** `/var/lib/lore` (`lore:git 2770`) and `/srv/git` live on **named Docker volumes**, never host bind mounts.
+- **Future `dual-vps` readiness:** `docker/docker-compose.yml` uses Compose profiles (`single-vps` now) and shared `docker/sshd_config` so a future `dual-vps` profile (`git-vps` + `lore-vps` over a bridge network with zero shared volumes) can be added cleanly alongside it.
+
+### Ephemeral State & Isolation
+
+All generated keys (`alice`, `bob`, `git` Ed25519), `known_hosts`, `ssh_config` (`lore-sim-alice`, `lore-sim-bob`, `git-sim`), empty `LORE_CONFIG`, and cloned repos live strictly under `/tmp/lore-vps-sim`. No secrets are baked into Docker images, nothing is written to the repository, and your real `$HOME`, `~/.ssh/config`, and `~/.config/lore` are never modified.
+
+### Common Invocations
+
+```bash
+# Run the automated fail-fast E2E suite over real OpenSSH (tears down on exit)
+bun scripts/vps-sim.ts --test
+
+# Start an interactive local VPS sandbox and print copy-pasteable shell exports
+bun scripts/vps-sim.ts --up
+
+# Fast subsequent restarts reusing the built image and local lore binary
+bun scripts/vps-sim.ts --up --skip-build
+
+# Build and run release binaries (both host lore and container lored)
+bun scripts/vps-sim.ts --test --release
+
+# Keep containers and /tmp/lore-vps-sim alive after --test for debugging
+bun scripts/vps-sim.ts --test --keep
+
+# Override the loopback SSH port (defaults to $LORE_SIM_SSH_PORT or 2222)
+bun scripts/vps-sim.ts --up --port 2223
+
+# Tear down containers, named volumes, and /tmp/lore-vps-sim
+bun scripts/vps-sim.ts --down
+```
+
+### Automated E2E Checks (`--test`)
+
+1. **SSH handshake & forced-command identity:** Verifies `LORE_SSH_CONFIG` + `-F <path>` appear in `-v` logs, client `remote_cmd` is ignored by OpenSSH forced commands, and `lore-sim-alice` / `lore-sim-bob` authenticate as `alice` / `bob`.
+2. **CLI CRUD round-trip over SSH:** `lore new --ref`, `lore ls`, `lore ls --all-repos`, and piped `lore 1` Markdown output.
+3. **Multi-user author-only permissions:** As `bob` over SSH NDJSON, comments on and closes/reopens `alice`'s `#1`, while `update_item` and `delete_item` are rejected with wire `code: "forbidden"`.
+4. **Server-side `--repos-dir` `@ref` fallback:** Creates `#2` from outside any Git clone and verifies snapshotted lines resolved from `/srv/git/demo.git`.
+5. **Real `git push` over SSH & `post-receive` hook:** Pushes `Refs #2` (links commit, stays open), `Fixes #1` (links commit, auto-closes `#1`), and `Fixes #9999` (exits `0`).
+6. **`lore digest` over SSH & WAL-safe online backup:** Verifies `slack-mrkdwn` digest output, confirms `PRAGMA journal_mode = wal`, runs `sqlite3 .backup`, and verifies `PRAGMA integrity_check = ok`.
+7. **`BatchMode=yes` fail-fast checks:** Confirms missing `LORE_SSH_CONFIG` fails pre-spawn and a mismatched host key fails fast with `Host key verification failed`.
 
 ---
 

@@ -1,0 +1,9 @@
+target
+.git
+docs
+scripts
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.md

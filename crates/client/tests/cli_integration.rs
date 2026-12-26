@@ -43,6 +43,7 @@ fn run_lore(cwd: &Path, local_cmd: &str, args: &[&str]) -> Output {
         .current_dir(cwd)
         .env("LORE_LOCAL_CMD", local_cmd)
         .env_remove("LORE_HOST")
+        .env_remove("LORE_SSH_CONFIG")
         .args(args)
         .output()
         .expect("run lore")
@@ -650,4 +651,58 @@ fn cli_verbose_logs_to_stderr_without_polluting_stdout() {
     );
     assert!(verbose_digest.status.success());
     assert!(String::from_utf8_lossy(&verbose_digest.stderr).contains("digest"));
+}
+
+#[test]
+fn cli_validates_lore_ssh_config_and_local_cmd_bypasses_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("lore.db");
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir(&outside_dir).expect("create outside dir");
+
+    let missing_cfg = dir.path().join("missing_ssh_config");
+    let missing_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&outside_dir)
+        .env_remove("LORE_LOCAL_CMD")
+        .env("LORE_HOST", "example")
+        .env("LORE_SSH_CONFIG", &missing_cfg)
+        .args(["ls", "--all-repos"])
+        .output()
+        .expect("run lore with missing LORE_SSH_CONFIG");
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(missing_err.contains("LORE_SSH_CONFIG"), "{missing_err}");
+    assert!(missing_err.contains("does not exist"), "{missing_err}");
+
+    let ws_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&outside_dir)
+        .env_remove("LORE_LOCAL_CMD")
+        .env("LORE_HOST", "example")
+        .env("LORE_SSH_CONFIG", "   ")
+        .args(["ls", "--all-repos"])
+        .output()
+        .expect("run lore with whitespace LORE_SSH_CONFIG");
+    assert!(!ws_out.status.success());
+    let ws_err = String::from_utf8_lossy(&ws_out.stderr);
+    assert!(ws_err.contains("LORE_SSH_CONFIG"), "{ws_err}");
+
+    let local_cmd = local_cmd_str(&db_path, "alice", None);
+    let bypass_out = Command::new(env!("CARGO_BIN_EXE_lore"))
+        .current_dir(&outside_dir)
+        .env("LORE_LOCAL_CMD", &local_cmd)
+        .env_remove("LORE_HOST")
+        .env("LORE_SSH_CONFIG", &missing_cfg)
+        .args(["-v", "ls", "--all-repos"])
+        .output()
+        .expect("run lore with LORE_LOCAL_CMD bypassing LORE_SSH_CONFIG");
+    assert!(
+        bypass_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bypass_out.stderr)
+    );
+    let bypass_err = String::from_utf8_lossy(&bypass_out.stderr);
+    assert!(
+        bypass_err.contains("INF config: LORE_LOCAL_CMD ->"),
+        "{bypass_err}"
+    );
 }

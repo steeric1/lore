@@ -1,0 +1,31 @@
+# Shared OpenSSH daemon configuration for lore-sim containers.
+# Reusable by both the current `single-vps` service and future `dual-vps` services.
+
+Port 22
+HostKey /etc/ssh/host_keys/ssh_host_ed25519_key
+
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers lore git
+
+AuthorizedKeysFile .ssh/authorized_keys
+
+# `/var/lib/lore` is `lore:git 2770` per docs/deployment.md so both `lore` (`lored serve`)
+# and `git` (`post-receive` -> `lored ingest-hook`) can create/update SQLite WAL/SHM files.
+# Debian OpenSSH `StrictModes yes` rejects group-writable home directories; entrypoint.sh and
+# scripts/vps-sim.ts explicitly enforce `.ssh` (0700) and `authorized_keys` (0600).
+StrictModes no
+
+UsePAM yes
+PrintMotd no
+PrintLastLog no
+Banner none
+
+PermitUserEnvironment no
+AllowTcpForwarding no
+X11Forwarding no
+PermitTunnel no
+
+LogLevel INFO

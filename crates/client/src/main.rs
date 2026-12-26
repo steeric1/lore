@@ -20,11 +20,7 @@ fn startup_verbose_logs(
     resolved: &ResolvedTransport,
     detected_git: Option<&DetectedGitContext>,
 ) -> Vec<VerboseLogEntry> {
-    let config_msg = format!(
-        "config: {} -> {}",
-        resolved.source.describe(),
-        resolved.target.display_command()
-    );
+    let config_msg = resolved.describe_config_log();
     let git_msg = match detected_git {
         Some(det) => format!("git: {}", det.summary_line()),
         None => "git: none (All Repos)".to_string(),

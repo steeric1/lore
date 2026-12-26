@@ -39,19 +39,24 @@ remote_cmd = "lored" # optional; defaults to "lored"
 - `remote_cmd` is ignored by the server when your SSH key uses a forced `command="..."` entry in `authorized_keys` (see [deployment.md](./deployment.md)).
 - `lore` always invokes OpenSSH as:
   ```bash
-  ssh -T -o BatchMode=yes <host> <remote_cmd>
+  ssh -T -o BatchMode=yes [-F <path>] <host> <remote_cmd>
   ```
+  (`-F <path>` is included only when `LORE_SSH_CONFIG` is set.)
 
 ### Configuration Precedence
 
 Resolved in strict order:
 
-1. `LORE_LOCAL_CMD` — bypasses SSH and spawns a local server command (supports POSIX single/double quotes and backslash escapes).
+1. `LORE_LOCAL_CMD` — bypasses SSH and spawns a local server command (supports POSIX single/double quotes and backslash escapes). When set, `LORE_SSH_CONFIG` is ignored.
 2. `LORE_HOST` — overrides `host` from `config.toml`.
 3. Config file path:
    1. `$LORE_CONFIG`
    2. `$XDG_CONFIG_HOME/lore/config.toml`
    3. `$HOME/.config/lore/config.toml`
+
+Optional SSH modifier:
+
+- `LORE_SSH_CONFIG` — when using SSH transport, passes `-F <path>` to `ssh` before `<host>` (useful for isolated/per-project SSH configs or the local VPS simulator). Must point to an existing, readable file; empty, whitespace-only, missing, directory, or unreadable paths fail fast before spawning `ssh`. Unset `LORE_SSH_CONFIG` to use OpenSSH's default config.
 
 Editor selection (`n`, `r`, `e`, `o`, and `lore new -e`) resolves in order: `$VISUAL` → `$EDITOR` → `vi` (also supports quoted arguments, e.g. `EDITOR="code --wait"`).
 
@@ -72,7 +77,7 @@ When run inside a Git working tree, `lore` detects:
 - **`-v`, `--verbose`** — Accepted in any position across `lore`, `lore <id>`, `lore new`, `lore ls`, and `lore digest`. Emits timestamped diagnostics in the format `[YYYY-MM-DDTHH:MM:SS.mmmZ] <TAG> <message>`:
   - `-->` — outbound NDJSON request line
   - `<--` — inbound NDJSON response line with round-trip latency (`(Xms)`)
-  - `INF` — config resolution source, SSH/local command line, Git context, editor command, clipboard trace, staleness timings
+  - `INF` — config resolution source (including `LORE_SSH_CONFIG` when set), exact SSH/local command line, Git context, editor command, clipboard trace, staleness timings
   - `WRN` — non-fatal warnings (dirty working tree, preserved draft paths)
   - `ERR` — remote `stderr`, disconnects, decode/editor/clipboard failures
 - In CLI commands and piped `lore <id>`, verbose logs go strictly to `stderr` so `stdout` stays clean.

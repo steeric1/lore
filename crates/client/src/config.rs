@@ -1,13 +1,17 @@
 //! Client configuration and transport command construction.
 //!
 //! # Precedence
-//! 1. `LORE_LOCAL_CMD` (bypasses SSH and spawns the command directly for local tests/dev).
+//! 1. `LORE_LOCAL_CMD` (bypasses SSH and spawns the command directly for local tests/dev;
+//!    ignores `LORE_SSH_CONFIG`).
 //! 2. `LORE_HOST` (overrides `host` in `config.toml`).
 //! 3. Config file at `$LORE_CONFIG`, `$XDG_CONFIG_HOME/lore/config.toml`, or
 //!    `$HOME/.config/lore/config.toml`.
 //!
+//! For SSH targets, optional `LORE_SSH_CONFIG` passes `-F <path>` to `ssh` after validating that
+//! the path points to an existing, readable file.
+//!
 //! # SSH Invariant
-//! SSH targets always invoke `ssh -T -o BatchMode=yes <host> <remote_cmd>` so no PTY is
+//! SSH targets always invoke `ssh -T -o BatchMode=yes [-F <path>] <host> <remote_cmd>` so no PTY is
 //! allocated and authentication prompts fail fast instead of hanging the client.
 
 use std::path::{Path, PathBuf};
@@ -43,6 +47,28 @@ pub struct ResolvedTransport {
     pub source: TransportSource,
 }
 
+impl ResolvedTransport {
+    /// Formats the startup verbose log line describing config resolution and exact argv.
+    pub fn describe_config_log(&self) -> String {
+        match &self.target {
+            TransportTarget::Ssh {
+                ssh_config: Some(path),
+                ..
+            } => format!(
+                "config: {} + LORE_SSH_CONFIG ('{}') -> {}",
+                self.source.describe(),
+                path.display(),
+                self.target.display_command()
+            ),
+            _ => format!(
+                "config: {} -> {}",
+                self.source.describe(),
+                self.target.display_command()
+            ),
+        }
+    }
+}
+
 /// Default remote command invoked over SSH when `remote_cmd` is unset.
 pub const DEFAULT_REMOTE_CMD: &str = "lored";
 
@@ -59,6 +85,7 @@ pub enum TransportTarget {
     Ssh {
         host: String,
         remote_cmd: Option<String>,
+        ssh_config: Option<PathBuf>,
     },
     LocalCommand {
         program: String,
@@ -69,15 +96,21 @@ pub enum TransportTarget {
 impl TransportTarget {
     /// Builds the `std::process::Command` for this target.
     ///
-    /// For SSH targets, always passes `-T` and `-o BatchMode=yes`.
+    /// For SSH targets, always passes `-T`, `-o BatchMode=yes`, and optional `-F <ssh_config>`
+    /// before `<host>` and `<remote_cmd>`.
     pub fn to_command(&self) -> Command {
         match self {
-            Self::Ssh { host, remote_cmd } => {
+            Self::Ssh {
+                host,
+                remote_cmd,
+                ssh_config,
+            } => {
                 let mut cmd = Command::new("ssh");
+                cmd.args(["-T", "-o", "BatchMode=yes"]);
+                if let Some(config_path) = ssh_config {
+                    cmd.arg("-F").arg(config_path);
+                }
                 cmd.args([
-                    "-T",
-                    "-o",
-                    "BatchMode=yes",
                     host.as_str(),
                     remote_cmd.as_deref().unwrap_or(DEFAULT_REMOTE_CMD),
                 ]);
@@ -224,6 +257,44 @@ fn validate_ssh_host(raw: &str) -> Result<String, ConfigError> {
     Ok(host.to_string())
 }
 
+fn validate_ssh_config_path(raw: &str) -> Result<PathBuf, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidSshConfig {
+            path: raw.to_string(),
+            reason: "path cannot be empty (unset LORE_SSH_CONFIG to use the default SSH config)"
+                .to_string(),
+        });
+    }
+
+    let path = PathBuf::from(trimmed);
+    let meta = std::fs::metadata(&path).map_err(|err| {
+        let reason = if err.kind() == std::io::ErrorKind::NotFound {
+            "file does not exist".to_string()
+        } else {
+            err.to_string()
+        };
+        ConfigError::InvalidSshConfig {
+            path: raw.to_string(),
+            reason,
+        }
+    })?;
+
+    if meta.is_dir() {
+        return Err(ConfigError::InvalidSshConfig {
+            path: raw.to_string(),
+            reason: "path is a directory, expected a file".to_string(),
+        });
+    }
+
+    std::fs::File::open(&path).map_err(|err| ConfigError::InvalidSshConfig {
+        path: raw.to_string(),
+        reason: format!("file is not readable: {err}"),
+    })?;
+
+    Ok(path)
+}
+
 fn read_file_config(path: &Path) -> Result<FileConfig, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(contents) => toml::from_str(&contents).map_err(|source| ConfigError::InvalidToml {
@@ -243,6 +314,7 @@ pub fn resolve_transport_target_with_source(
     config_path: Option<&Path>,
     env_local_cmd: Option<&str>,
     env_host: Option<&str>,
+    env_ssh_config: Option<&str>,
 ) -> Result<ResolvedTransport, ConfigError> {
     if let Some(raw_cmd) = env_local_cmd
         && !raw_cmd.trim().is_empty()
@@ -292,9 +364,14 @@ pub fn resolve_transport_target_with_source(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let ssh_config = env_ssh_config.map(validate_ssh_config_path).transpose()?;
 
     Ok(ResolvedTransport {
-        target: TransportTarget::Ssh { host, remote_cmd },
+        target: TransportTarget::Ssh {
+            host,
+            remote_cmd,
+            ssh_config,
+        },
         source,
     })
 }
@@ -304,8 +381,10 @@ pub fn resolve_transport_target(
     config_path: Option<&Path>,
     env_local_cmd: Option<&str>,
     env_host: Option<&str>,
+    env_ssh_config: Option<&str>,
 ) -> Result<TransportTarget, ConfigError> {
-    resolve_transport_target_with_source(config_path, env_local_cmd, env_host).map(|r| r.target)
+    resolve_transport_target_with_source(config_path, env_local_cmd, env_host, env_ssh_config)
+        .map(|r| r.target)
 }
 
 /// Loads the transport target and its winning source from the current process environment.
@@ -313,10 +392,21 @@ pub fn load_transport_target_with_source() -> Result<ResolvedTransport, ConfigEr
     let config_path = default_config_path();
     let local_cmd = std::env::var("LORE_LOCAL_CMD").ok();
     let env_host = std::env::var("LORE_HOST").ok();
+    let env_ssh_config = match std::env::var("LORE_SSH_CONFIG") {
+        Ok(val) => Some(val),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            return Err(ConfigError::InvalidSshConfig {
+                path: raw.to_string_lossy().into_owned(),
+                reason: "path is not valid UTF-8".to_string(),
+            });
+        }
+    };
     resolve_transport_target_with_source(
         config_path.as_deref(),
         local_cmd.as_deref(),
         env_host.as_deref(),
+        env_ssh_config.as_deref(),
     )
 }
 
@@ -365,12 +455,13 @@ mod tests {
         .unwrap();
 
         // 1. Config file alone.
-        let target = resolve_transport_target(Some(&cfg_path), None, None).unwrap();
+        let target = resolve_transport_target(Some(&cfg_path), None, None, None).unwrap();
         assert_eq!(
             target,
             TransportTarget::Ssh {
                 host: "lore@cfg.example".to_string(),
                 remote_cmd: Some("/opt/lored --db /srv/lore.db".to_string()),
+                ssh_config: None,
             }
         );
         let cmd = target.to_command();
@@ -389,17 +480,19 @@ mod tests {
 
         // 2. LORE_HOST overrides config.toml host.
         let target =
-            resolve_transport_target(Some(&cfg_path), None, Some("alice@env.example")).unwrap();
+            resolve_transport_target(Some(&cfg_path), None, Some("alice@env.example"), None)
+                .unwrap();
         assert_eq!(
             target,
             TransportTarget::Ssh {
                 host: "alice@env.example".to_string(),
                 remote_cmd: Some("/opt/lored --db /srv/lore.db".to_string()),
+                ssh_config: None,
             }
         );
 
         // 3. Default remote_cmd when absent.
-        let target = resolve_transport_target(None, None, Some("bob@vps.example")).unwrap();
+        let target = resolve_transport_target(None, None, Some("bob@vps.example"), None).unwrap();
         let cmd = target.to_command();
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(
@@ -413,11 +506,45 @@ mod tests {
             ]
         );
 
-        // 4. LORE_LOCAL_CMD wins over both LORE_HOST and config.toml.
+        // 4. LORE_SSH_CONFIG passes -F <path> before <host> (including paths with spaces).
+        let ssh_cfg = dir.path().join("my ssh config");
+        std::fs::write(&ssh_cfg, "Host *\n").unwrap();
+        let target = resolve_transport_target(
+            Some(&cfg_path),
+            None,
+            Some("alice@env.example"),
+            Some(&ssh_cfg.to_string_lossy()),
+        )
+        .unwrap();
+        assert_eq!(
+            target,
+            TransportTarget::Ssh {
+                host: "alice@env.example".to_string(),
+                remote_cmd: Some("/opt/lored --db /srv/lore.db".to_string()),
+                ssh_config: Some(ssh_cfg.clone()),
+            }
+        );
+        let cmd = target.to_command();
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-T"),
+                OsStr::new("-o"),
+                OsStr::new("BatchMode=yes"),
+                OsStr::new("-F"),
+                ssh_cfg.as_os_str(),
+                OsStr::new("alice@env.example"),
+                OsStr::new("/opt/lored --db /srv/lore.db"),
+            ]
+        );
+
+        // 5. LORE_LOCAL_CMD wins over LORE_HOST, config.toml, and even invalid LORE_SSH_CONFIG.
         let target = resolve_transport_target(
             Some(&cfg_path),
             Some("/bin/lored --db '/tmp/test db.sqlite' --user dev"),
             Some("ignored@example"),
+            Some("/nonexistent/ignored_ssh_config"),
         )
         .unwrap();
         assert_eq!(
@@ -435,26 +562,90 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_ssh_config_paths() {
+        let dir = TempDir::new().unwrap();
+
+        for empty in ["", "   \t  "] {
+            match resolve_transport_target(None, None, Some("alice@env"), Some(empty)) {
+                Err(ConfigError::InvalidSshConfig { reason, .. }) => {
+                    assert!(reason.contains("cannot be empty"), "reason={reason:?}");
+                }
+                other => panic!("expected InvalidSshConfig for {empty:?}, got {other:?}"),
+            }
+        }
+
+        let missing = dir.path().join("does-not-exist");
+        match resolve_transport_target(
+            None,
+            None,
+            Some("alice@env"),
+            Some(&missing.to_string_lossy()),
+        ) {
+            Err(ConfigError::InvalidSshConfig { reason, .. }) => {
+                assert!(reason.contains("does not exist"), "reason={reason:?}");
+            }
+            other => panic!("expected InvalidSshConfig for missing file, got {other:?}"),
+        }
+
+        match resolve_transport_target(
+            None,
+            None,
+            Some("alice@env"),
+            Some(&dir.path().to_string_lossy()),
+        ) {
+            Err(ConfigError::InvalidSshConfig { reason, .. }) => {
+                assert!(reason.contains("directory"), "reason={reason:?}");
+            }
+            other => panic!("expected InvalidSshConfig for directory, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = dir.path().join("unreadable_ssh_config");
+            std::fs::write(&unreadable, "Host *\n").unwrap();
+            let mut perms = std::fs::metadata(&unreadable).unwrap().permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(&unreadable, perms).unwrap();
+
+            // Skip assertion only when running with privileges that can still open 0000 files.
+            if std::fs::File::open(&unreadable).is_err() {
+                match resolve_transport_target(
+                    None,
+                    None,
+                    Some("alice@env"),
+                    Some(&unreadable.to_string_lossy()),
+                ) {
+                    Err(ConfigError::InvalidSshConfig { reason, .. }) => {
+                        assert!(reason.contains("not readable"), "reason={reason:?}");
+                    }
+                    other => panic!("expected InvalidSshConfig for unreadable, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejects_missing_and_option_like_hosts() {
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("missing.toml");
         assert!(matches!(
-            resolve_transport_target(Some(&missing), None, None),
+            resolve_transport_target(Some(&missing), None, None, None),
             Err(ConfigError::MissingHost)
         ));
         assert!(matches!(
-            resolve_transport_target(None, None, Some("-oProxyCommand=id")),
+            resolve_transport_target(None, None, Some("-oProxyCommand=id"), None),
             Err(ConfigError::InvalidHost { .. })
         ));
         assert!(matches!(
-            resolve_transport_target(None, None, Some("bad host")),
+            resolve_transport_target(None, None, Some("bad host"), None),
             Err(ConfigError::InvalidHost { .. })
         ));
 
         let bad_toml = dir.path().join("bad.toml");
         std::fs::write(&bad_toml, "host = [invalid").unwrap();
         assert!(matches!(
-            resolve_transport_target(Some(&bad_toml), None, None),
+            resolve_transport_target(Some(&bad_toml), None, None, None),
             Err(ConfigError::InvalidToml { .. })
         ));
     }
@@ -465,7 +656,8 @@ mod tests {
         let cfg_path = dir.path().join("config.toml");
         std::fs::write(&cfg_path, "host = \"lore@cfg.example\"\n").unwrap();
 
-        let from_file = resolve_transport_target_with_source(Some(&cfg_path), None, None).unwrap();
+        let from_file =
+            resolve_transport_target_with_source(Some(&cfg_path), None, None, None).unwrap();
         assert_eq!(
             from_file.source,
             TransportSource::ConfigFile(cfg_path.clone())
@@ -475,17 +667,47 @@ mod tests {
             from_file.target.display_command(),
             "ssh -T -o BatchMode=yes lore@cfg.example lored"
         );
+        assert_eq!(
+            from_file.describe_config_log(),
+            format!(
+                "config: config file '{}' -> ssh -T -o BatchMode=yes lore@cfg.example lored",
+                cfg_path.display()
+            )
+        );
 
-        let from_env =
-            resolve_transport_target_with_source(Some(&cfg_path), None, Some("alice@env")).unwrap();
+        let ssh_cfg = dir.path().join("custom_ssh_config");
+        std::fs::write(&ssh_cfg, "Host *\n").unwrap();
+        let from_env = resolve_transport_target_with_source(
+            Some(&cfg_path),
+            None,
+            Some("alice@env"),
+            Some(&ssh_cfg.to_string_lossy()),
+        )
+        .unwrap();
         assert_eq!(from_env.source, TransportSource::HostEnv);
         assert_eq!(from_env.source.describe(), "LORE_HOST");
+        assert_eq!(
+            from_env.describe_config_log(),
+            format!(
+                "config: LORE_HOST + LORE_SSH_CONFIG ('{}') -> ssh -T -o BatchMode=yes -F {} alice@env lored",
+                ssh_cfg.display(),
+                ssh_cfg.display()
+            )
+        );
 
-        let from_local =
-            resolve_transport_target_with_source(Some(&cfg_path), Some("lored --user dev"), None)
-                .unwrap();
+        let from_local = resolve_transport_target_with_source(
+            Some(&cfg_path),
+            Some("lored --user dev"),
+            None,
+            Some("/missing/ignored"),
+        )
+        .unwrap();
         assert_eq!(from_local.source, TransportSource::LocalCommandEnv);
         assert_eq!(from_local.source.describe(), "LORE_LOCAL_CMD");
         assert_eq!(from_local.target.display_command(), "lored --user dev");
+        assert_eq!(
+            from_local.describe_config_log(),
+            "config: LORE_LOCAL_CMD -> lored --user dev"
+        );
     }
 }
