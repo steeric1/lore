@@ -55,7 +55,7 @@ Run all checks below and ensure zero errors and zero warnings:
 cargo nextest run --profile agent --cargo-quiet --workspace
 cargo clippy -q --workspace --all-targets -- -D warnings
 cargo fmt --check
-cargo run -p vps-sim -- --test
+cargo run -p vps-sim -- --test   # runs both single-vps and dual-vps E2E (or pass --topology single|dual)
 ```
 
 - `cargo-nextest` does not run doctests; if you added or modified doc examples, also run `cargo test --doc -q --workspace`.

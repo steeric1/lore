@@ -5,13 +5,20 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 pub const COMPOSE_PROJECT: &str = "lore-sim";
-pub const COMPOSE_PROFILE: &str = "single-vps";
-pub const SERVICE_NAME: &str = "single-vps";
+pub const COMPOSE_PROFILE_SINGLE: &str = "single-vps";
+pub const COMPOSE_PROFILE_DUAL: &str = "dual-vps";
+pub const SERVICE_SINGLE: &str = "single-vps";
+pub const SERVICE_LORE_VPS: &str = "lore-vps";
+pub const SERVICE_GIT_VPS: &str = "git-vps";
 
 pub const DEFAULT_SIM_DIR: &str = "/tmp/lore-vps-sim";
 pub const REMOTE_DB: &str = "/var/lib/lore/lore.db";
 pub const REMOTE_REPOS_DIR: &str = "/srv/git";
 pub const REMOTE_DEMO_BARE: &str = "/srv/git/demo.git";
+pub const REMOTE_LORE_HOST: &str = "lore-vps";
+pub const REMOTE_HOOK_KEY_PATH: &str = "/etc/lore-hook/id_ed25519";
+pub const REMOTE_HOOK_SSH_CONFIG_PATH: &str = "/etc/lore-hook/ssh_config";
+pub const REMOTE_GIT_KNOWN_HOSTS_PATH: &str = "/home/git/.ssh/known_hosts";
 
 #[derive(Debug, Clone)]
 pub struct SimPaths {

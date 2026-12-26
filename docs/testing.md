@@ -1,12 +1,12 @@
 # Testing & Quality Assurance
 
-Every automated `cargo nextest` test runs strictly locally and offline (no Docker required) using `tempfile::TempDir` for SQLite databases, bare Git repos, and isolated environment variables. No `cargo nextest` test invokes real `ssh`. For real OpenSSH end-to-end verification, see [Docker Single-VPS Simulator & E2E Suite](#docker-single-vps-simulator--e2e-suite).
+Every automated `cargo nextest` test runs strictly locally and offline (no Docker required) using `tempfile::TempDir` for SQLite databases, bare Git repos, and isolated environment variables. No `cargo nextest` test invokes real `ssh`. For real OpenSSH end-to-end verification, see [Docker VPS Simulator & E2E Suite](#docker-vps-simulator--e2e-suite).
 
 Back to [README.md](../README.md).
 
 ## Test Layers
 
-232 tests across 7 crates / 14 test targets:
+237 tests across 7 crates / 14 test targets:
 
 | Layer | Location | Count | What It Covers |
 | :--- | :--- | :---: | :--- |
@@ -15,7 +15,7 @@ Back to [README.md](../README.md).
 | Hook unit tests | `crates/hook/src/{cli,config,git,transport}.rs` | 9 | `clap` flag/default/numeric validation (env-isolated) + env bindings, SSH argv (`-T -o BatchMode=yes -o ConnectTimeout=... -i ... -F ...`), `LORE_HOOK_LOCAL_CMD` quoting & precedence, host/path/timeout/repo validation, commit field sanitization & UTF-8 truncation, batch splitting by count & byte budget, deterministic timeout kill, `stderr` capture, and decode errors |
 | Client unit tests | `crates/client/src/**` | 94 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata, `LORE_SSH_CONFIG` validation & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
 | Web unit tests | `crates/web/src/{format,markdown,query}.rs` | 12 | Relative time & short SHA formatting, TUI-matching timestamp labels, `syntect` fenced code & `@ref` highlighting, XSS sanitization, blockquote/table/task-list handling, `@ref` splitting, tolerant query parsing, filter URL builders, `sanitize_back_url` open-redirect defense |
-| VPS simulator unit tests | `tools/vps-sim/src/{cli,cmd,ssh_config,ssh_client}.rs` | 16 | `clap` CLI mode/flag/port validation (env-isolated) + env binding, shell quoting, `GIT_SSH_COMMAND`, `clean_env_for_lore` override stripping, Cargo JSON artifact parsing, SSH config / forced-command `authorized_keys` / `post-receive` hook rendering, `ssh-keyscan` & pubkey parsing, `ssh -T -o BatchMode=yes` command construction |
+| VPS simulator unit tests | `tools/vps-sim/src/{cli,cmd,ssh_config,ssh_client}.rs` | 21 | `clap` CLI mode/topology/flag/port/overflow/collision validation (env-isolated) + env bindings (`LORE_SIM_SSH_PORT`, `LORE_SIM_GIT_SSH_PORT`), shell quoting, `GIT_SSH_COMMAND`, `clean_env_for_lore` override stripping, Cargo JSON artifact parsing, single-VPS & dual-VPS SSH config / forced-command `authorized_keys` / hook SSH config / `post-receive` hook rendering, `ssh-keyscan` / pubkey / `known_hosts` parsing, `ssh -T -o BatchMode=yes` command construction |
 | Sandbox seeder unit tests | `tools/seed-sandbox/src/{cli,cmd,git_fixtures,github,paths}.rs` | 13 | `clap` CLI defaults/flags/validation, shell quoting, slug extraction, line normalization, Cargo JSON artifact parsing (`lore` + `lored`), sandbox env isolation, offline repo generation + `@ref` slicing/staleness via `lore-protocol`, distinctive token extraction, tag sanitization, `curl` stdin config escaping & HTTP response parsing |
 | Server stdio integration | `crates/server/tests/integration.rs` | 10 | Real `lored` child process over pipes: handshake & malformed recovery, explicit `serve`, CRUD/global IDs/sort order, `created_at == updated_at` & bump rules, FTS5 search, multi-user WAL & author-only permissions, `@ref` guardrails & bare-repo fallback, digest over NDJSON & CLI, bare-repo `git push` hook ingestion, and restricted `lored ingest-push` NDJSON session (multi-batch, replay, `version_mismatch`, `--repo` `forbidden`, rejects `lored serve` RPCs) |
 | Hook end-to-end integration | `crates/hook/tests/integration.rs` | 5 | `#![cfg(unix)]` offline bare-repo `git push` → `lore-hook` → `LORE_HOOK_LOCAL_CMD="lored ingest-push"`: `Refs`/`Fixes`/unknown `#ID` + multiline/quotes/Unicode/emoji, new branch + delete-only/zero-commit transport skip sentinel, idempotent replay keeping reopened item open, 210-commit multi-batch streaming via `git fast-import`, and graceful exit `0` on missing target / `--repo` `forbidden` / `--timeout 1` / unconfigured host |
@@ -61,7 +61,7 @@ Run before committing or finishing any change:
 cargo nextest run --profile agent --cargo-quiet --workspace
 cargo clippy -q --workspace --all-targets -- -D warnings
 cargo fmt --check
-cargo run -p vps-sim -- --test   # requires Docker
+cargo run -p vps-sim -- --test   # requires Docker (verifies both single-vps and dual-vps)
 ```
 
 `cargo-nextest` does not execute doctests; if you add or modify doc examples, also run:
@@ -150,47 +150,60 @@ cargo run -p seed-sandbox -- --reset --primary-repo BurntSushi/ripgrep --seconda
 
 ---
 
-## Docker Single-VPS Simulator & E2E Suite
+## Docker VPS Simulator & E2E Suite
 
-[docker/docker-compose.yml](../docker/docker-compose.yml) and [tools/vps-sim](../tools/vps-sim) (a Rust workspace tool depending directly on `lore-protocol` for compile-time wire safety) simulate the production single-VPS OpenSSH + `lored` + bare Git + `post-receive` hook topology locally. Pure unit tests inside `tools/vps-sim` run offline in `cargo nextest`, while Docker is only invoked when running the `vps-sim` binary itself.
+[docker/docker-compose.yml](../docker/docker-compose.yml) and [tools/vps-sim](../tools/vps-sim) (a Rust workspace tool depending directly on `lore-protocol` for compile-time wire safety) simulate both production OpenSSH topologies locally:
+
+- **`single-vps`** (`docker/single-vps/Dockerfile`): OpenSSH + `lored` + bare Git + local `lored ingest-hook` on one container (`127.0.0.1:2222`).
+- **`dual-vps`** (`docker/dual-vps/Dockerfile`): Split-host deployment over a dedicated Docker bridge network (`lore_dual_net`) with **zero shared volumes**:
+  - **`lore-vps`** (`127.0.0.1:2222`): OpenSSH + `lored` + SQLite WAL on named volume `lore_dual_data`. No `git`, no `lore-hook`, no `--repos-dir`, no outbound SSH keys.
+  - **`git-vps`** (`127.0.0.1:2223`): OpenSSH + `git` + `lore-hook` + bare repos on named volume `lore_dual_git`. No `lored`, no `sqlite3`. Forwards `post-receive` events over strict one-way SSH to `lore-vps` using a dedicated ephemeral deploy key forced to `lored ingest-push` and a dynamically pinned `known_hosts`.
+
+Pure unit tests inside `tools/vps-sim` run offline in `cargo nextest`, while Docker is only invoked when running the `vps-sim` binary itself.
 
 ### Prerequisites & Layout
 
 - **Docker** with Compose v2+ and BuildKit enabled (default in modern Docker).
-- **Binary build strategy:** `docker/single-vps/Dockerfile` compiles `lored` inside a multi-stage `rust:1-slim-bookworm` → `debian:bookworm-slim` build with BuildKit cache mounts (portable across host glibc versions and OSes). Use `--skip-build` after the first build to reuse the existing image and local `lore` binary.
-- **SQLite WAL safety:** `/var/lib/lore` (`lore:git 2770`) and `/srv/git` live on **named Docker volumes**, never host bind mounts.
-- **Future `dual-vps` readiness:** `docker/docker-compose.yml` uses Compose profiles (`single-vps` now) and shared `docker/sshd_config` so a future `dual-vps` profile (`git-vps` + `lore-vps` over a bridge network with zero shared volumes) can be added cleanly alongside it.
+- **Binary build strategy:** Multi-stage Dockerfiles (`rust:1-slim-bookworm` → `debian:bookworm-slim`) compile only the required binary per host (`lored` for `single-vps` and `lore-vps`; `lore-hook` for `git-vps`) using BuildKit cache mounts (`sharing=locked`). Use `--skip-build` after the first build to reuse existing images and the local `lore` binary.
+- **SQLite WAL safety:** `/var/lib/lore` and `/srv/git` live on independent **named Docker volumes**, never host bind mounts.
 
 ### Ephemeral State & Isolation
 
-All generated keys (`alice`, `bob`, `git` Ed25519), `known_hosts`, `ssh_config` (`lore-sim-alice`, `lore-sim-bob`, `git-sim`), empty `LORE_CONFIG`, and cloned repos live strictly under `/tmp/lore-vps-sim`. No secrets are baked into Docker images, nothing is written to the repository, and your real `$HOME`, `~/.ssh/config`, and `~/.config/lore` are never modified.
+All generated keys (`alice`, `bob`, `git`, and dual-VPS `hook` Ed25519), `known_hosts`, `ssh_config` (`lore-sim-alice`, `lore-sim-bob`, `git-sim`), empty `LORE_CONFIG`, and cloned repos live strictly under `/tmp/lore-vps-sim`. No secrets are baked into Docker images, nothing is written to the repository, and your real `$HOME`, `~/.ssh/config`, and `~/.config/lore` are never modified.
 
 ### Common Invocations
 
 ```bash
-# Run the automated fail-fast E2E suite over real OpenSSH (tears down on exit)
+# Run the automated fail-fast E2E suites for BOTH single-vps and dual-vps (tears down on exit)
 cargo run -p vps-sim -- --test
 
-# Start an interactive local VPS sandbox and print copy-pasteable shell exports
-cargo run -p vps-sim -- --up
+# Target a single topology
+cargo run -p vps-sim -- --test --topology single
+cargo run -p vps-sim -- --test --topology dual
 
-# Fast subsequent restarts reusing the built image and local lore binary
-cargo run -p vps-sim -- --up --skip-build
+# Start an interactive local sandbox and print copy-pasteable shell exports
+cargo run -p vps-sim -- --up                    # defaults to --topology single
+cargo run -p vps-sim -- --up --topology dual    # split-host git-vps + lore-vps
 
-# Build and run release binaries (both host lore and container lored)
+# Fast subsequent restarts reusing built images and the local lore binary
+cargo run -p vps-sim -- --up --topology dual --skip-build
+
+# Build and run release binaries (host lore + container lored/lore-hook)
 cargo run -p vps-sim -- --test --release
 
 # Keep containers and /tmp/lore-vps-sim alive after --test for debugging
-cargo run -p vps-sim -- --test --keep
+cargo run -p vps-sim -- --test --topology dual --keep
 
-# Override the loopback SSH port (defaults to $LORE_SIM_SSH_PORT or 2222)
-cargo run -p vps-sim -- --up --port 2223
+# Override loopback SSH ports (defaults: --port 2222 / LORE_SIM_SSH_PORT, --git-port port+1 / LORE_SIM_GIT_SSH_PORT)
+cargo run -p vps-sim -- --up --topology dual --port 2322 --git-port 2323
 
-# Tear down containers, named volumes, and /tmp/lore-vps-sim
+# Tear down both topologies, named volumes, bridge network, and /tmp/lore-vps-sim
 cargo run -p vps-sim -- --down
 ```
 
 ### Automated E2E Checks (`--test`)
+
+#### `single-vps` (7 checks)
 
 1. **SSH handshake & forced-command identity:** Verifies `LORE_SSH_CONFIG` + `-F <path>` appear in `-v` logs, client `remote_cmd` is ignored by OpenSSH forced commands, and `lore-sim-alice` / `lore-sim-bob` authenticate as `alice` / `bob`.
 2. **CLI CRUD round-trip over SSH:** `lore new --ref`, `lore ls`, `lore ls --all-repos`, and piped `lore 1` Markdown output.
@@ -199,6 +212,16 @@ cargo run -p vps-sim -- --down
 5. **Real `git push` over SSH & `post-receive` hook:** Pushes `Refs #2` (links commit, stays open), `Fixes #1` (links commit, auto-closes `#1`), and `Fixes #9999` (exits `0`).
 6. **`lore digest` over SSH & WAL-safe online backup:** Verifies `slack-mrkdwn` digest output, confirms `PRAGMA journal_mode = wal`, runs `sqlite3 .backup`, and verifies `PRAGMA integrity_check = ok`.
 7. **`BatchMode=yes` fail-fast checks:** Confirms missing `LORE_SSH_CONFIG` fails pre-spawn and a mismatched host key fails fast with `Host key verification failed`.
+
+#### `dual-vps` (7 checks)
+
+1. **Host isolation & developer SSH identity on `lore-vps`:** Verifies `git-vps` lacks `lored` and `/var/lib/lore` (and has executable `lore-hook`), `lore-vps` lacks `/srv/git`, `lore-hook`, and outbound SSH keys, and forced-command identity distinguishes `alice` vs. `bob`.
+2. **CLI CRUD, author-only permissions & split-VPS `@ref` behavior:** `alice` creates `#1` with local `--ref` and `#2`; `bob` comments/closes/reopens `#1` while `update_item`/`delete_item` return `forbidden`; unresolved `--ref` from outside a Git clone fails cleanly with `server --repos-dir is not configured`.
+3. **Cross-VPS `git push` → `lore-hook` → `lored ingest-push`:** Pushes multiline/quoted/Unicode/emoji `Refs #2` (keeps `#2` open, preserves summary), `Fixes #1` (auto-closes `#1`), and `Fixes #9999` (exits `0` without warnings).
+4. **Least-privilege boundary check:** Uses `git-vps`'s hook deploy key to try invoking `lored --user alice` with developer `Request::Hello`, `CreateItem`, and `UpdateItem` payloads; verifies every response is `HookPushResponse::Error(invalid_request)` and no items were created or modified.
+5. **Outage resilience drill & delete-only skip:** Stops `lore-vps`, pushes a commit (`Refs #2`) to `git-vps` verifying exit `0`, prompt completion (`< 12s`), and `lore-hook: warning:` on `stderr`; pushes a branch deletion while `lore-vps` is still stopped verifying exit `0` with no `lore-hook: warning:` (SSH skipped); restarts `lore-vps`, confirms host key unchanged, and verifies a recovery push links cleanly.
+6. **Operational checks on `lore-vps`:** `lore digest --since 24h --format slack-mrkdwn` over SSH and WAL-safe online `sqlite3 .backup` (executed as user `lore`) + `PRAGMA integrity_check = ok`.
+7. **`BatchMode=yes` fail-fast checks on `lore-vps`:** Confirms missing `LORE_SSH_CONFIG` fails pre-spawn and a mismatched host key fails fast with `Host key verification failed`.
 
 ---
 

@@ -187,6 +187,8 @@ echo "exit=$?"
 
 When bare Git repositories live on a separate **Git VPS** from the **Lore VPS** running `lored` and SQLite, deploy `lore-hook` on `git-vps` and keep `lored` (and bundled SQLite) strictly on `lore-vps`. No shared filesystem or reverse SSH (`lore-vps` → `git-vps`) is required.
 
+To try this exact split-host topology locally over Docker Compose with ephemeral SSH keys, run `cargo run -p vps-sim -- --up --topology dual` (see [testing.md](./testing.md#docker-vps-simulator--e2e-suite)).
+
 ### One-Way SSH Architecture & Least Privilege
 
 - SSH trust flows strictly **one way**: `git-vps` → `lore-vps`.

@@ -23,7 +23,7 @@ Back to [README.md](../README.md).
   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
   ```
 - **Optional (`curl`):** Used only by `tools/seed-sandbox` in online mode to fetch real GitHub issues (falls back automatically to synthetic offline issues if unavailable or rate-limited).
-- **Optional (`docker` with Compose v2+):** Required only for the single-VPS OpenSSH simulator (`tools/vps-sim`).
+- **Optional (`docker` with Compose v2+):** Required only for the single-VPS and dual-VPS OpenSSH simulator (`tools/vps-sim`).
 
 ---
 
@@ -36,7 +36,7 @@ Back to [README.md](../README.md).
 | `crates/hook` | `lore-hook` | `lore-hook` | Lightweight remote `post-receive` hook forwarder for split-VPS Git hosts (`lore-protocol`, `clap`, `thiserror` only — zero `rusqlite`, `lore-server`, or `tokio`). Walks bare-repo commits, skips empty pushes, and streams bounded `HookPushRequest` NDJSON over one-way SSH (or `LORE_HOOK_LOCAL_CMD`). |
 | `crates/client` | `lore-client` | `lore` | `clap` CLI (with global `-v`/`--verbose`), config & `SshClient` transport, `verbose` logging, local Git context & `@ref` resolution, `$EDITOR` frontmatter & `DraftFile` guard, OSC 52 + native clipboard, Ratatui TUI (`state`, `render`, `highlight`, `search`, `worker`). |
 | `crates/web` | `lore-web` | `lore-web` | Optional strictly read-only (`GET`/`HEAD`), mobile-first zero-JS HTTP companion (`axum`, `tokio`, `maud`, `pulldown-cmark`, `ammonia`, `syntect`), embedded CSS matching [DESIGN.md](../DESIGN.md). Reuses `lore-server`'s `ReadOnlyStore` and `check_code_refs_staleness_bare`. |
-| `tools/vps-sim` | `vps-sim` | `vps-sim` | Internal Docker single-VPS OpenSSH simulator & 7-step E2E runner using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies. |
+| `tools/vps-sim` | `vps-sim` | `vps-sim` | Internal Docker OpenSSH simulator (`single-vps` and split-host `dual-vps` topologies) & E2E runner using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies. |
 | `tools/seed-sandbox` | `seed-sandbox` | `seed-sandbox` | Internal visual stress-test sandbox seeder using `lore-protocol` directly (`publish = false`, excluded from `default-members`). Zero new external dependencies (optional `curl` in online mode). |
 
 Dev-only dependencies stay strictly under `[dev-dependencies]` so release binaries stay clean (`assert_cmd`, `predicates`, `termlens` on `lore-client`; `tempfile`, `rusqlite`, `tower`, `http-body-util` on `lore-web`). `tokio` is used exclusively by `lore-web`—never by `lore` or `lored`.
@@ -102,17 +102,18 @@ cargo run -p seed-sandbox -- --offline --release   # optimized release binaries
 
 See [testing.md](./testing.md#visual-stress-test-sandbox) for all CLI flags, fixture details, and FTS5 search tokens.
 
-### Docker Single-VPS OpenSSH Simulator
+### Docker VPS OpenSSH Simulator (`single-vps` & `dual-vps`)
 
-To test `lore` against real OpenSSH forced commands, bare-repo `post-receive` hooks, `--repos-dir` fallback, and WAL-safe `sqlite3` backups without touching any real VPS or `~/.ssh/config`, use `tools/vps-sim`:
+To test `lore` against real OpenSSH forced commands, bare-repo `post-receive` hooks, `lore-hook` → `lored ingest-push` cross-host forwarding, `--repos-dir` fallback, and WAL-safe `sqlite3` backups without touching any real VPS or `~/.ssh/config`, use `tools/vps-sim`:
 
 ```bash
-cargo run -p vps-sim -- --up      # start single-vps, provision ephemeral keys & demo.git, print exports
-cargo run -p vps-sim -- --test    # run automated E2E suite over real OpenSSH
-cargo run -p vps-sim -- --down    # tear down containers, volumes, and /tmp/lore-vps-sim
+cargo run -p vps-sim -- --up                    # start single-vps (default), provision keys & demo.git, print exports
+cargo run -p vps-sim -- --up --topology dual    # start split-host git-vps + lore-vps, print exports
+cargo run -p vps-sim -- --test                  # run automated E2E suites for both single-vps and dual-vps
+cargo run -p vps-sim -- --down                  # tear down both topologies, volumes, network, and /tmp/lore-vps-sim
 ```
 
-See [testing.md](./testing.md#docker-single-vps-simulator--e2e-suite) for full details and flags.
+See [testing.md](./testing.md#docker-vps-simulator--e2e-suite) for full details and flags.
 
 ### Testing `lored` Directly Over NDJSON `stdin`
 
