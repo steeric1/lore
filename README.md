@@ -1,32 +1,33 @@
-# `lore`
+# lore
 
-Lightweight, terminal-native issue and discussion tracker for small engineering teams running bare Git repositories on a VPS.
+An issue and discussion tracker for small teams hosting bare Git repositories over SSH.
 
-- **`lore` (`crates/client`):** Local Rust binary providing a CLI and an interactive Ratatui TUI. Auto-detects the current Git repo/branch/commit and delegates long-form writing to `$EDITOR`.
-- **`lored` (`crates/server`):** Single Rust binary on the VPS backed by statically bundled SQLite (WAL + FTS5). Speaks compact NDJSON over `stdin`/`stdout` via OpenSSH—no HTTP server, no open ports, and no background daemon required for core use.
-- **`lore-hook` (`crates/hook`):** Optional lightweight `post-receive` hook forwarder for split-VPS deployments (zero SQLite, `lore-server`, or `tokio`) that streams new commits over one-way SSH to `lored ingest-push`.
-- **`lore-web` (`crates/web`):** Optional, strictly read-only, mobile-first HTTP companion (zero JavaScript, zero external requests; see [DESIGN.md](DESIGN.md)) reading the same SQLite WAL database.
+If you push to bare repos on a VPS and don't want to maintain a full web forge just to track bugs and design notes, `lore` gives you a CLI and TUI backed by a single SQLite file. Everything runs over the SSH setup you already have: no open HTTP ports, no custom user accounts, and no background daemon to keep alive.
 
-Why it fits bare Git repos:
+## What it does
 
-- **Global `#ID` sequence:** Every issue and discussion gets one unique integer ID across all repositories (`#42`), so `lore 42` and commit hooks work unambiguously from anywhere.
-- **Immutable `@ref` snapshots:** Referenced code lines are resolved and stored on write (up to 60 lines), so rebases, squashes, or deleted files never break historical threads.
-- **Zero-friction capture & hooks:** File items from the CLI or `$EDITOR`, link/close them automatically from bare-repo `post-receive` hooks, and send daily Slack/text digests via `cron`.
+- Create, search, tag, and reply to issues and discussions from the CLI or an interactive TUI, opening `$EDITOR` for anything longer than a one-liner.
+- Uses one global `#ID` sequence across all repositories (`#42`), so `lore 42` and commit messages never need a repo prefix.
+- Snapshots referenced code (`@ref src/sync.rs:10-25`) on write, so rebases, squashes, or deleted files never break older threads.
+- Links commits automatically from a bare-repo `post-receive` hook (`Refs #42` adds a link, `Fixes #42` closes the item).
+- Includes activity digests for `cron`/Slack (`lored digest`) and an optional read-only web UI (`lore-web`) for reading threads on a phone.
 
-## 60-Second Quickstart
+## Binaries
 
-### Prebuilt Release Binaries
+Each machine only needs the binary for its role:
 
-Static Linux (`x86_64` and `aarch64`, `musl`) binaries for `lore`, `lored`, `lore-hook`, and `lore-web`, plus Windows (`x86_64`) `lore.exe`, are published on [GitHub Releases](https://github.com/steeric1/lore/releases) with a `SHA256SUMS.txt` file:
+- `lore` — CLI and TUI for developer workstations (Linux, Windows).
+- `lored` — Server binary for the VPS. Bundles SQLite and runs via OpenSSH forced commands.
+- `lore-hook` *(optional)* — Lightweight `post-receive` forwarder for split-VPS setups where Git repos live on a separate host.
+- `lore-web` *(optional)* — Read-only HTTP viewer for the same SQLite database.
 
-- `lore` client (Linux & Windows): [docs/user-guide.md](docs/user-guide.md#install-lore)
-- `lored` server (single-VPS & `lore-vps`): [docs/deployment.md](docs/deployment.md#step-1--install-lored)
-- `lore-hook` forwarder (split-VPS `git-vps`): [docs/split-vps.md](docs/split-vps.md#installing-lore-hook)
-- `lore-web` read-only web UI: [docs/operations.md](docs/operations.md#install)
+Prebuilt static Linux (`x86_64`, `aarch64`) binaries and Windows (`x86_64`) `lore.exe` are published on [GitHub Releases](https://github.com/steeric1/lore/releases) with `SHA256SUMS.txt`.
 
-### Try It Locally (No VPS Required)
+## Quickstart
 
-Requires Rust 1.85+ (Edition 2024) and `git`.
+### Try it locally (no VPS needed)
+
+Requires Rust 1.85+ and `git`:
 
 ```bash
 cargo build --workspace
@@ -35,22 +36,25 @@ export LORE_LOCAL_CMD="$PWD/target/debug/lored --db /tmp/lore-demo.db --user $US
 
 ./target/debug/lore new --repo demo -t bug "Retry loop drops backoff"
 ./target/debug/lore ls --all-repos
-./target/debug/lore 1 | cat                          # piped stdout prints Markdown
-./target/debug/lore                                  # launches interactive TUI
-./target/debug/lore-web --db /tmp/lore-demo.db       # optional read-only web UI at http://127.0.0.1:8080
+./target/debug/lore 1 | cat          # piped output prints Markdown
+./target/debug/lore                  # opens the TUI
 ```
 
-> For a pre-populated multi-repo sandbox (with `@ref` cards, commit links, and UI edge cases), run `cargo run -p seed-sandbox -- --offline` — see [docs/testing.md](docs/testing.md#visual-stress-test-sandbox).
+To try a pre-populated sandbox with sample repos, `@ref` cards, and commit links:
 
-### Connect to a VPS
+```bash
+cargo run -p seed-sandbox -- --offline
+```
 
-Once `lored` is deployed with OpenSSH forced commands (see [docs/deployment.md](docs/deployment.md)), create `~/.config/lore/config.toml`:
+### Connect to a server
+
+Once `lored` is installed on your VPS (see [docs/deployment.md](docs/deployment.md)), create `~/.config/lore/config.toml`:
 
 ```toml
 host = "lore@vps.example.com"
 ```
 
-Then run from inside any Git clone:
+Then run `lore` from inside any Git repo:
 
 ```bash
 lore new --ref src/lib.rs:10-25 -t bug "Fix retry backoff"
@@ -60,14 +64,12 @@ lore
 
 ## Documentation
 
-| Document                                           | Contents                                                                                                                                                                                   |
-| :------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [docs/user-guide.md](docs/user-guide.md)           | Client install & config, CLI reference (including `-v`/`--verbose`), TUI walkthrough, keybindings & mouse wheel, `$EDITOR` workflow, `@ref` snapshots, Git commit linking, `lore-web` companion                                          |
-| [docs/deployment.md](docs/deployment.md)           | Single-VPS happy-path deployment powered by `lored key`, `lored hook`, and `lored doctor` (with `--dry-run`, atomic writes, and surgical rollback) |
-| [docs/split-vps.md](docs/split-vps.md)             | Split-VPS (`git-vps` + `lore-vps`) guide with `lore-hook` + `lored` helpers across Scenarios 1, 2, 3a (shared `$HOME`), and 3b (separate `$HOME`s), plus V1 trade-offs |
-| [docs/operations.md](docs/operations.md)           | Day-2 operations: routine `doctor` checks, WAL-safe SQLite backups & restore, Slack cron digest, optional `lore-web` deployment, and atomic upgrades |
-| [docs/development.md](docs/development.md)         | Toolchain & optional `mold`/`cargo-nextest`, workspace crate map (`crates/` + `tools/vps-sim` + `tools/seed-sandbox`), architectural invariants, local `LORE_LOCAL_CMD` / `LORE_HOOK_LOCAL_CMD`, `--verbose`, `lore-web`, & NDJSON debugging |
-| [docs/testing.md](docs/testing.md)                 | Unit, stdio integration, `TestBackend`, `assert_cmd` smoke, `termlens` PTY, `lore-hook`, `lore-web` HTTP integration, `vps-sim`, and `seed-sandbox` unit test layers; fast vs. full commands; Docker VPS E2E (`tools/vps-sim`); visual sandbox (`tools/seed-sandbox`); manual QA checklist |
-| [docs/architecture.md](docs/architecture.md)       | Component flow, 4-thread TUI model, `lore-web` HTTP/security pipeline, NDJSON wire protocols (`PROTOCOL_VERSION` & `HOOK_PROTOCOL_VERSION`), SQLite + FTS5 + `ReadOnlyStore` schema, V1 non-goals |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Runbook for `-v`/`--verbose` diagnostics, SSH `BatchMode=yes`, shell banners breaking stdout, `version_mismatch`, SQLite locks, single- & split-VPS hooks, draft recovery, `@ref`, clipboard, and `lore-web` |
-| [DESIGN.md](DESIGN.md)                             | `lore-web` mobile-first design system, dark/light color tokens, typography, and layout specification                                                                                                                                      |
+- [User guide](docs/user-guide.md) — Installing `lore` ([Linux & Windows](docs/user-guide.md#install-lore)), CLI/TUI usage, `@ref` syntax, and commit linking
+- [Single-VPS deployment](docs/deployment.md) — Installing [`lored`](docs/deployment.md#step-1--install-lored), SSH keys, and bare-repo hooks
+- [Split-VPS deployment](docs/split-vps.md) — Running [`lore-hook`](docs/split-vps.md#installing-lore-hook) on a separate Git host (including no-`sudo` and shared-home setups)
+- [Operations & add-ons](docs/operations.md) — Backups, Slack cron digests, upgrades, and installing [`lore-web`](docs/operations.md#install)
+- [Troubleshooting](docs/troubleshooting.md) — `doctor` diagnostics and fixes for common SSH, SQLite, and hook errors
+- [Architecture](docs/architecture.md) — Wire protocol, SQLite schema, and design boundaries
+- [Development](docs/development.md) — Workspace layout, local workflow, and cutting releases
+- [Testing](docs/testing.md) — Test suite, [visual sandbox](docs/testing.md#visual-stress-test-sandbox), and Docker VPS simulator
+- [Web design spec](DESIGN.md) — Layout and styling for `lore-web`
