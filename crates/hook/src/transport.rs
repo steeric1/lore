@@ -94,10 +94,33 @@ fn wait_for_exit(child: &mut Child, deadline: Instant) -> Option<i32> {
 /// Streams all `batches` over a single child process (`ssh` or `LORE_HOOK_LOCAL_CMD`),
 /// enforcing an end-to-end wall-clock `timeout` and capturing bounded `stderr` diagnostics.
 pub fn send_push_batches(
-    mut cmd: Command,
+    cmd: Command,
     batches: &[HookPushRequest],
     timeout: Duration,
 ) -> Result<HookIngestStats, HookTransportError> {
+    let (_server_version, stats) = send_batches_with_version(cmd, batches, timeout)?;
+    Ok(stats)
+}
+
+/// Sends a single non-mutating `HookPushRequest` probe over `cmd` and returns the
+/// server's reported `HOOK_PROTOCOL_VERSION`.
+pub fn probe_ingest_push(
+    cmd: Command,
+    req: &HookPushRequest,
+    timeout: Duration,
+) -> Result<u32, HookTransportError> {
+    let (server_version, _stats) =
+        send_batches_with_version(cmd, std::slice::from_ref(req), timeout)?;
+    server_version.ok_or_else(|| HookTransportError::Disconnected {
+        stderr: String::new(),
+    })
+}
+
+fn send_batches_with_version(
+    mut cmd: Command,
+    batches: &[HookPushRequest],
+    timeout: Duration,
+) -> Result<(Option<u32>, HookIngestStats), HookTransportError> {
     let timeout_secs = timeout.as_secs().max(1);
     let deadline = Instant::now() + timeout;
 
@@ -126,11 +149,12 @@ pub fn send_push_batches(
     let stderr_thread = thread::spawn(move || drain_stderr(stderr, stderr_buf_clone));
 
     let batches_owned = batches.to_vec();
-    let (tx, rx) = mpsc::channel::<Result<HookIngestStats, HookTransportError>>();
+    let (tx, rx) = mpsc::channel::<Result<(Option<u32>, HookIngestStats), HookTransportError>>();
     let io_thread = thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line_buf = Vec::new();
         let mut total = HookIngestStats::default();
+        let mut last_server_version = None;
 
         for batch in &batches_owned {
             let encoded = match encode_ndjson_line(batch) {
@@ -193,7 +217,13 @@ pub fn send_push_batches(
             };
 
             match resp {
-                HookPushResponse::IngestOk { stats, .. } => total.add_assign(&stats),
+                HookPushResponse::IngestOk {
+                    server_version,
+                    stats,
+                } => {
+                    last_server_version = Some(server_version);
+                    total.add_assign(&stats);
+                }
                 HookPushResponse::Error { code, message } => {
                     let _ = tx.send(Err(HookTransportError::ServerError { code, message }));
                     return;
@@ -203,7 +233,7 @@ pub fn send_push_batches(
 
         // Drop stdin to signal EOF so the remote command exits cleanly.
         drop(stdin);
-        let _ = tx.send(Ok(total));
+        let _ = tx.send(Ok((last_server_version, total)));
     });
 
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -227,8 +257,8 @@ pub fn send_push_batches(
     let stderr_text = captured_stderr(&stderr_buf);
 
     match io_result {
-        Ok(stats) => match exit_code {
-            Some(0) | None => Ok(stats),
+        Ok(outcome) => match exit_code {
+            Some(0) | None => Ok(outcome),
             Some(status) => Err(HookTransportError::NonZeroExit {
                 status,
                 stderr: stderr_text,
@@ -243,7 +273,7 @@ pub fn send_push_batches(
 
 #[cfg(test)]
 mod tests {
-    use lore_protocol::{HOOK_PROTOCOL_VERSION, HookCommit};
+    use lore_protocol::{ErrorCode, HOOK_PROTOCOL_VERSION, HookCommit};
 
     use super::*;
 
@@ -291,5 +321,39 @@ mod tests {
         let err = send_push_batches(bad_json_cmd, &[sample_batch()], Duration::from_secs(5))
             .expect_err("expected decode error");
         assert!(matches!(err, HookTransportError::Decode(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_ingest_push_returns_version_and_surfaces_mismatch() {
+        let probe_req = HookPushRequest {
+            protocol_version: HOOK_PROTOCOL_VERSION,
+            repo: "billing".to_string(),
+            commits: vec![],
+        };
+
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args([
+            "-c",
+            r#"read -r _ && printf '{"type":"ingest_ok","server_version":1,"stats":{"inserted_links":0,"duplicate_links":0,"closed_items":0,"skipped_missing_items":0}}\n'"#,
+        ]);
+        let version = probe_ingest_push(ok_cmd, &probe_req, Duration::from_secs(5))
+            .expect("expected ingest_ok version");
+        assert_eq!(version, 1);
+
+        let mut mismatch_cmd = Command::new("sh");
+        mismatch_cmd.args([
+            "-c",
+            r#"read -r _ && printf '{"type":"error","code":"version_mismatch","message":"client=1, server=2"}\n'"#,
+        ]);
+        let err = probe_ingest_push(mismatch_cmd, &probe_req, Duration::from_secs(5))
+            .expect_err("expected version mismatch error");
+        assert!(matches!(
+            err,
+            HookTransportError::ServerError {
+                code: ErrorCode::VersionMismatch,
+                ..
+            }
+        ));
     }
 }

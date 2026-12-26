@@ -347,6 +347,7 @@ mod tests {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
             timeout: DEFAULT_TIMEOUT_SECS,
             max_commits: DEFAULT_MAX_COMMITS,
+            command: None,
         }
     }
 
