@@ -86,6 +86,8 @@ RUN rm -f /etc/motd /etc/update-motd.d/* && \
     sed -i '/pam_motd\.so/s/^/# /' /etc/pam.d/sshd
 
 COPY docker/sshd_config /etc/ssh/sshd_config
+RUN sed -i 's/^AllowUsers lore git$/AllowUsers git dev1 dev2/' /etc/ssh/sshd_config && \
+    grep -q '^AllowUsers git dev1 dev2$' /etc/ssh/sshd_config
 COPY docker/dual-vps/git-entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 

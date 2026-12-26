@@ -1,4 +1,4 @@
-//! Fail-fast 7-step E2E suite for the split-host `dual-vps` (`git-vps` + `lore-vps`) topology.
+//! Fail-fast 8-step E2E suite for the split-host `dual-vps` (`git-vps` + `lore-vps`) topology.
 
 use std::fs;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use crate::e2e::common::{
     assert_contains, assert_true, check_batch_mode_fail_fast, check_developer_ssh_identity,
     check_digest_and_wal_backup, check_multi_user_permissions,
 };
+use crate::e2e::dual_multiuser::check_shared_home_multiuser;
 use crate::paths::{
     COMPOSE_PROFILE_DUAL, REMOTE_DB, REMOTE_HOOK_KEY_PATH, REMOTE_HOOK_SSH_CONFIG_PATH,
     REMOTE_LORE_HOST, SERVICE_GIT_VPS, SERVICE_LORE_VPS, SimContext,
@@ -31,7 +32,7 @@ pub fn run_suite(ctx: &SimContext, opts: &SimOptions) -> Result<()> {
 
     let mut step = |name: &str, f: &mut dyn FnMut() -> Result<()>| -> Result<()> {
         let t0 = Instant::now();
-        println!("\n[{}/7] {name}", passed + 1);
+        println!("\n[{}/8] {name}", passed + 1);
         f()?;
         passed += 1;
         println!("  PASS ({}ms)", t0.elapsed().as_millis());
@@ -784,6 +785,12 @@ pub fn run_suite(ctx: &SimContext, opts: &SimOptions) -> Result<()> {
     step(
         "BatchMode=yes fail-fast (missing LORE_SSH_CONFIG & bad host key)",
         &mut || check_batch_mode_fail_fast(ctx, opts, &lore_bin_str),
+    )?;
+
+    // 8. Multi-user shared-$HOME no-sudo layout (Scenario 3a).
+    step(
+        "Multi-user shared-$HOME no-sudo layout (safe.directory, sticky keys, --ssh-config /dev/null)",
+        &mut || check_shared_home_multiuser(ctx, opts, &lore_bin_str, &ssh_config_str),
     )?;
 
     println!(

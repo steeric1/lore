@@ -343,8 +343,10 @@ OpenSSH refuses group-readable private keys (`UNPROTECTED PRIVATE KEY FILE`), an
    Git (`>= 2.35.2`) refuses to operate inside a bare repository owned by another UID (`fatal: detected dubious ownership in repository`), which affects both pushes and `lore-hook`'s internal `git log` / `git for-each-ref` calls. Mark the repository (or parent directory wildcard) as safe:
 
    ```bash
+   # Works on all Git >= 2.35.2:
    git config --global --add safe.directory /path/to/repos/billing.git
-   # or all bare repos under a shared directory:
+   # Directory prefix wildcards require Git >= 2.46 (on Debian 12 / Ubuntu 24.04,
+   # list each repo path explicitly or use '*' if all repos on the host are trusted):
    git config --global --add safe.directory '/path/to/repos/*'
    ```
 
