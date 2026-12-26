@@ -1,6 +1,6 @@
 # Deployment & VPS Administration
 
-This guide covers building release binaries, configuring `lored` on a VPS with OpenSSH forced commands, installing bare-repo `post-receive` hooks, scheduling Slack digests, taking WAL-safe backups, and performing safe upgrades.
+This guide covers building release binaries, configuring `lored` on a VPS with OpenSSH forced commands, installing bare-repo `post-receive` hooks, scheduling Slack digests, optionally deploying the read-only `lore-web` companion, taking WAL-safe backups, and performing safe upgrades.
 
 Back to [README.md](../README.md).
 
@@ -22,13 +22,20 @@ cargo build --release -p lore-server
 
 # Developer client binary
 cargo build --release -p lore-client
+
+# Optional read-only web companion binary
+cargo build --release -p lore-web
 ```
 
-Install `lored` on the VPS atomically:
+Install `lored` (and optionally `lore-web`) on the VPS atomically:
 
 ```bash
 sudo install -m 0755 target/release/lored /usr/local/bin/lored
 /usr/local/bin/lored --version
+
+# Optional:
+sudo install -m 0755 target/release/lore-web /usr/local/bin/lore-web
+/usr/local/bin/lore-web --version
 ```
 
 ---
@@ -66,7 +73,7 @@ sqlite3 "$BACKUP" "PRAGMA integrity_check;"
 
 ### Restore Procedure
 
-1. Temporarily block SSH access to `lored` (e.g., move `/home/lore/.ssh/authorized_keys` aside or pause the hook).
+1. Temporarily block SSH access to `lored` (e.g., move `/var/lib/lore/.ssh/authorized_keys` aside or pause the hook).
 2. Remove stale WAL/SHM files alongside the target database:
    ```bash
    sudo rm -f /var/lib/lore/lore.db-wal /var/lib/lore/lore.db-shm
@@ -189,17 +196,45 @@ MSG="$(/usr/local/bin/lored digest \
 
 curl -fsS -X POST \
   -H 'Content-type: application/json' \
-  --data "$(jq -Rs '{text: .}' <<< "$MSG")" \
+  --data "$(printf '%s' "$MSG" | jq -Rs '{text: .}')" \
   "$SLACK_WEBHOOK_URL"
 ```
-
-Note: use `bash` (or `printf '%s' "$MSG" | jq -Rs '{text: .}'` under POSIX `/bin/sh`) for the `jq` pipe.
 
 Example crontab entry (weekdays at 09:00 UTC):
 
 ```cron
 SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
 0 9 * * 1-5 /usr/local/bin/lore-slack-digest.sh
+```
+
+---
+
+## Optional Read-Only Web Companion (`lore-web`)
+
+`lore-web` serves a strictly read-only (`GET`/`HEAD`) view of the same SQLite WAL database for phones and digest links.
+
+### CLI Flags & Environment Variables
+
+| Flag | Env Var | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--db <PATH>` | `LORE_DB` | `lore.db` | Path to SQLite database (opened strictly read-only) |
+| `--bind <ADDR>` | `LORE_WEB_BIND` | `127.0.0.1:8080` | Socket address to bind (loopback by default) |
+| `--repos-dir <DIR>` | `LORE_REPOS_DIR` | none | Optional directory containing `<repo>.git` bare repos for `@ref` staleness badges |
+
+### Security, Initialization & Operations
+
+- **Loopback default & reverse proxy:** `lore-web` has **no built-in authentication** and binds `127.0.0.1:8080` by default. Always expose it only through an authenticated TLS reverse proxy (e.g., Caddy, Nginx, or Tailscale).
+- **Initialize the database first:** `lore-web` opens SQLite with `SQLITE_OPEN_READ_ONLY` + `query_only = ON` and never runs migrations. Run `lored` once first so the schema (`user_version = 1`) exists, or `lore-web` will fail fast on startup.
+- **Permissions:** Run `lore-web` as the `lore` user (or a member of the shared `git` group) with access to `/var/lib/lore` (for `lore.db`, `-wal`, and `-shm`) and read access to `/srv/git` if `--repos-dir` is enabled.
+- **Health check & shutdown:** `GET /healthz` runs a read-only `SELECT 1` probe (`200 ok` / `503 unavailable`). `lore-web` handles `SIGINT` and `SIGTERM` for graceful shutdown.
+
+Example run command:
+
+```bash
+/usr/local/bin/lore-web \
+  --db /var/lib/lore/lore.db \
+  --bind 127.0.0.1:8080 \
+  --repos-dir /srv/git
 ```
 
 ---
@@ -221,4 +256,5 @@ Upgrade steps:
    ```
    Already-open sessions finish on the old inode; new SSH connections start the new binary and run any pending schema migration inside an `IMMEDIATE` transaction.
 3. **If `PROTOCOL_VERSION` changed:** upgrade developer `lore` binaries at the same time. Mismatched clients fail cleanly at the `hello` handshake with `version_mismatch` without touching the database.
-4. **Verify:** Run `lore ls --all-repos` from a developer machine and confirm `lored digest --since 1h` exits `0`.
+4. **If `SCHEMA_VERSION` changed (and running `lore-web`):** upgrade `lore-web` atomically alongside `lored`, since `ReadOnlyStore` rejects databases newer than its compiled `SCHEMA_VERSION`.
+5. **Verify:** Run `lore ls --all-repos` from a developer machine, confirm `lored digest --since 1h` exits `0`, and (if running `lore-web`) check `GET /healthz` returns `200 ok`.

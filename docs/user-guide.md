@@ -67,6 +67,17 @@ When run inside a Git working tree, `lore` detects:
 
 ## CLI Reference
 
+### Global Flags
+
+- **`-v`, `--verbose`** — Accepted in any position across `lore`, `lore <id>`, `lore new`, `lore ls`, and `lore digest`. Emits timestamped diagnostics in the format `[YYYY-MM-DDTHH:MM:SS.mmmZ] <TAG> <message>`:
+  - `-->` — outbound NDJSON request line
+  - `<--` — inbound NDJSON response line with round-trip latency (`(Xms)`)
+  - `INF` — config resolution source, SSH/local command line, Git context, editor command, clipboard trace, staleness timings
+  - `WRN` — non-fatal warnings (dirty working tree, preserved draft paths)
+  - `ERR` — remote `stderr`, disconnects, decode/editor/clipboard failures
+- In CLI commands and piped `lore <id>`, verbose logs go strictly to `stderr` so `stdout` stays clean.
+- In the interactive TUI, `-v`/`--verbose` enables the **`L` Verbose Log modal** (1000-entry ring buffer). When `stderr` is redirected/piped, entries mirror live to `stderr`; when `stderr` is a TTY, buffered entries are dumped to `stderr` on exit.
+
 ### `lore`
 
 Launches the interactive TUI scoped to the current Git repo (or `All Repos` outside Git). Requires an interactive TTY on both `stdin` and `stdout`; exits non-zero with an error when piped.
@@ -145,8 +156,9 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 ### Views & Layout
 
 - **List View (default):** Header shows active scope (`repo: <name>` or `ALL REPOS`), filters (`open`/`closed`/`all status`, `all kinds`/`issues`/`discussions`, optional `tag:<tag>`, optional `/<query>`), item count, and connection indicator (`● <user>`, `◌ connecting…`, or `✕ disconnected`). Pinned items are prefixed with `*`.
-- **Responsive split pane:** On terminals `>= 120` columns wide, List View splits into the list (`40%`) on the left and a live Thread Preview (`60%`) on the right (preview fetches are debounced by `100ms`). Narrower terminals render a single pane.
-- **Thread View:** Metadata header (`#ID`, kind, status, pinned marker, repo, author, relative updated time, branch, short SHA, tags) above a scrollable feed containing Markdown, bordered `syntect`-highlighted `@ref` snippet cards, comments, and commit-link events.
+- **Responsive split pane:** On terminals `>= 120` columns wide, List View splits into the list (`40%`) on the left and a live Thread Preview (`60%`) on the right. The first `2` rapid selection changes within `250ms` fetch immediately; subsequent rapid changes engage a `100ms` debounce (and superseded preview fetches are skipped by the worker). Narrower terminals render a single pane.
+- **Thread View:** Header bar displays a breadcrumb (`repo: <name> > #<id>`) above the metadata block (`#ID`, title, kind/status badges, pinned marker, repo, author, branch, short SHA, tags). Timestamps always show `created <relative>`, adding `· updated <relative>` only when `updated_at > created_at` and the relative label differs from `created` (placed inline on wide, on its own line on medium, or stacked on narrow viewports; never search-highlighted). The scrollable feed renders the body and replies inside rounded bordered cards (`╭ ... ╮`, `╭ N replies ───╮`) with full-width comment dividers, `syntect`-highlighted fenced Markdown code blocks (```` ```lang ```` / `~~~lang`) alongside bordered `@ref` snippet cards, comments, and commit-link events.
+- **Dynamic footer & transient status notices:** Footer key hints adapt dynamically to context (`p:pin`/`p:unpin`, `x:close`/`x:reopen`, `[/]:refs` and `o:open ref` only when `@ref`s exist, `n/N:match` when search is active, and `L:logs` under `--verbose`). Transient status notices auto-expire (`3s` for info, `5s` for errors); in-flight notices like `Refreshing…` persist until completion or error.
 - **Disconnected banner:** If SSH drops, UI state is preserved and a red banner displays `Disconnected — press R to reconnect`.
 
 ### Keybindings
@@ -159,6 +171,7 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 | `Ctrl+c` | Quit immediately from any view or modal |
 | `?` | Toggle help overlay |
 | `R` | Refresh current view from server, or reconnect when disconnected |
+| `L` | Toggle verbose log modal (when launched with `-v` / `--verbose`) |
 
 #### List View
 
@@ -198,6 +211,16 @@ lore digest --since 7d --repo billing --format slack-mrkdwn
 - **Inline input (`/` search / thread find, `t` tag filter/edit):** `Enter` submits, `Esc` cancels (restoring the previous search query), `Left`/`Right`/`Home`/`End` move cursor, `Backspace`/`Delete` edit, `Ctrl+u` clears the buffer.
 - **Edit Picker modal (`e` with multiple own targets):** `j`/`k`/`Down`/`Up` select, `Enter` opens in `$EDITOR`, `Esc`/`q` cancel.
 - **Draft Preserved modal (failed `$EDITOR` submit):** `Enter`/`e` re-opens the draft in `$EDITOR` with `<!-- LORE ERROR: ... -->` at the top; `Esc`/`q` dismisses while keeping the draft file on disk.
+- **Verbose Log modal (`L`, requires `-v`/`--verbose`):** `j`/`k`/`Down`/`Up` scroll line by line, `PgDn`/`PgUp` scroll by viewport height minus 2 lines, `g`/`Home` jump to top, `G`/`End` jump to bottom and re-enable auto-follow, `c` clears the buffer, and `L`/`Esc`/`q` close. Retains up to `1000` entries and indicates `+N older dropped` when older entries rotate out.
+
+#### Mouse Wheel Support
+
+Mouse capture is enabled in the TUI so scrolling the wheel acts on the hovered pane:
+
+- **List View:** scrolling over the list moves selection up/down; scrolling over the wide Preview pane scrolls the preview feed.
+- **Thread View:** scrolling over the thread feed scrolls line groups (`3` lines per notch).
+- **Verbose Log modal:** scrolling inside the modal scrolls logs (`3` lines per notch; scrolling down to the bottom re-enables auto-follow, scrolling up pauses it).
+- Rapid same-pane, same-direction wheel bursts within `25ms` are coalesced so terminals with scroll multipliers (e.g., Zed or Alacritty) feel consistent.
 
 > **Note:** Deleting items or comments (`delete_item`/`delete_comment`) exists on the server and wire protocol (restricted to the original author), but V1 does not expose a delete CLI command or TUI keybinding.
 
@@ -282,3 +305,13 @@ When pushed to a bare repo configured with `lored ingest-hook` (see [deployment.
 | `fixes` | `fix #42`, `fixes #42`, `fixed #42`, `close #42`, `closes #42`, `closed #42`, `resolve #42`, `resolves #42`, `resolved #42` | Adds a commit link event, sets item status to `closed`, and bumps `updated_at` |
 
 If the same commit references the same `#ID` with both `refs` and `fixes`, `fixes` takes precedence. Duplicate deliveries on the same `(item_id, repo, commit_sha)` are ignored.
+
+---
+
+## Read-Only Web Companion (`lore-web`)
+
+`lore-web` is an optional, strictly read-only, mobile-first web UI backed by the same SQLite database (zero JavaScript, zero external assets, automatic dark/light theme via `prefers-color-scheme`). See [DESIGN.md](../DESIGN.md) for the visual specification and [deployment.md](./deployment.md#optional-read-only-web-companion-lore-web) for hosting behind a reverse proxy.
+
+- **List View (`/`):** Supports plain `GET` query filters and full-text search: `repo`, `status` (`open`, `closed`, `all`), `kind` (`all`, `issue`, `discussion`), `tag`, `q` (FTS5), and `page` (`25` items per page). Active filters are preserved across pagination and thread links.
+- **Thread View (`/items/{id}`):** Preserves the originating list filters in `← Back to list` (`?back=...`), renders sanitized Markdown with `syntect`-highlighted fenced code blocks and bordered `@ref` cards (plus optional staleness badges when `--repos-dir` is configured), commit links, comments, and `created`/conditional `updated` timestamps matching TUI rules.
+- **Read-only by design:** No write endpoints, comment forms, login screens, or client-side scripts exist—all mutations stay in `lore` (CLI/TUI over SSH).

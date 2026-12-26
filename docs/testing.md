@@ -6,18 +6,20 @@ Back to [README.md](../README.md).
 
 ## Test Layers
 
-74 tests across the workspace:
+173 tests across 4 crates / 10 test targets:
 
 | Layer | Location | Count | What It Covers |
 | :--- | :--- | :---: | :--- |
 | Protocol unit tests | `crates/protocol/src/lib.rs` | 12 | All `Request`/`Response` NDJSON round-trips, CRLF/default handling, enum parsing, tag/repo/path validation, `@ref` spec parsing & slicing (including 60-line cap), duration parsing, text & Slack digest formatting |
-| Server unit tests | `crates/server/src/{db,hook}.rs` | 8 | SQLite pragmas & `user_version`, 6-thread concurrent WAL open, FTS5 query sanitization, `commit_links` constraints & cascade, digest windows/grouping, `post-receive` line parsing, commit directive regex & precedence, SHA-1/SHA-256 zero OIDs |
-| Client unit tests | `crates/client/src/**` | 34 | `clap` CLI parsing, config precedence & SSH argv, OSC 52/base64/native clipboard, `$EDITOR` templates/frontmatter/draft guards, table & Markdown formatters, Git context detection, `@ref` extraction/dirty warnings/staleness, TUI highlight wrapping & pure state machine |
-| Server stdio integration | `crates/server/tests/integration.rs` | 8 | Real `lored` child process over pipes: handshake & malformed recovery, explicit `serve`, CRUD/global IDs/sort order, FTS5 search, multi-user WAL & author-only permissions, `@ref` guardrails & bare-repo fallback, digest over NDJSON & CLI, bare-repo `git push` hook ingestion |
-| Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | 3 | `SshClient` handshake/version mismatch/EOF stderr/CRUD, CLI `new`/`ls`/`<id>`/`digest` + dirty-file warning + bare-repo fallback, `lore new -e` draft cleanup & preservation on `@ref` or server errors |
-| Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | 5 | Narrow and wide (`>= 120` col) layouts, disconnected banner, Thread View Markdown & `@ref` focus, overlays (help, edit picker, draft recovery, staleness badge), background `TuiWorker` round-trip & reconnect |
+| Server unit tests | `crates/server/src/{db,git_ref,hook}.rs` | 11 | SQLite pragmas & `user_version`, 6-thread concurrent WAL open, `ReadOnlyStore` concurrent reads / write rejection / uninitialized DB rejection, FTS5 query sanitization, `commit_links` constraints & cascade, digest windows/grouping, bare-repo staleness detection, `post-receive` line parsing, commit directive regex & precedence, SHA-1/SHA-256 zero OIDs |
+| Client unit tests | `crates/client/src/**` | 92 | `clap` CLI parsing (incl. `-v`/`--verbose` positions), config precedence/source metadata & SSH argv, verbose log formatting/laziness, OSC 52/base64/native clipboard traces, `$EDITOR` templates/frontmatter/draft guards, table/Markdown/timestamp label formatters, Git context detection, `@ref` extraction/dirty warnings/staleness/verbose logs, TUI `highlight` (cards, fenced code blocks, async worker, snippet cache), `search` (Unicode/emoji/wrapping/skip-prefix), `render` (timestamps, dynamic footer hints, verbose `L` hint), and pure `state` machine (mouse coalescing, preview burst, search, verbose log modal, status TTLs) |
+| Web unit tests | `crates/web/src/{format,markdown,query}.rs` | 12 | Relative time & short SHA formatting, TUI-matching timestamp labels, `syntect` fenced code & `@ref` highlighting, XSS sanitization, blockquote/table/task-list handling, `@ref` splitting, tolerant query parsing, filter URL builders, `sanitize_back_url` open-redirect defense |
+| Server stdio integration | `crates/server/tests/integration.rs` | 9 | Real `lored` child process over pipes: handshake & malformed recovery, explicit `serve`, CRUD/global IDs/sort order, `created_at == updated_at` & bump rules, FTS5 search, multi-user WAL & author-only permissions, `@ref` guardrails & bare-repo fallback, digest over NDJSON & CLI, bare-repo `git push` hook ingestion |
+| Client CLI & transport integration | `crates/client/tests/cli_integration.rs` | 5 | `SshClient` handshake/version mismatch/EOF stderr/CRUD + verbose sink latency/stderr/EOF capture, CLI `new`/`ls`/`<id>`/`digest` + dirty-file warning + bare-repo fallback, CLI `-v` logging to `stderr` without polluting `stdout`, `lore new -e` draft cleanup & preservation on `@ref` or server errors |
+| Ratatui `TestBackend` & worker | `crates/client/tests/tui_render.rs` | 22 | Narrow and wide (`>= 120` col) layouts, rounded borders & focus highlighting, thread header breadcrumb, body/reply cards & comment dividers, fenced code highlighting alongside `@ref` cards, mouse wheel scrolling, search highlighting/wrapped quoted phrases/auto-jump, `created`/`updated` timestamps, dynamic footer hints & notice expiration, verbose footer hint/help/log modal, overlays (help, edit picker, draft recovery, staleness badge), background `TuiWorker` round-trip, reconnect, verbose events, wake callback & superseded preview coalescing |
 | End-to-end CLI & hook smoke | `crates/client/tests/cli_and_hook_smoke.rs` | 1 | `assert_cmd` + `predicates` (`#![cfg(unix)]`): `lore new --ref` → `lore ls` / `--all-repos` → piped `lore 1` → real `git commit` + `git push` closing `#1` via `post-receive` → `Fixes #9999` exits `0` → `lore digest --format slack-mrkdwn` |
-| Interactive PTY smoke | `crates/client/tests/tui_pty_smoke.rs` | 3 | `termlens` PTY + fake `$EDITOR` scripts (`#![cfg(unix)]`, explicit 10s timeouts, zero `thread::sleep`): create/`@ref`/reply/close/quit (`100×30`), wide split-pane + FTS5 search (`130×30`), draft preservation on invalid `@ref` (`100×30`) |
+| Interactive PTY smoke | `crates/client/tests/tui_pty_smoke.rs` | 5 | `termlens` PTY + fake `$EDITOR` scripts (`#![cfg(unix)]`, explicit 10s timeouts, zero `thread::sleep`): create/`@ref`/reply/close/quit (`100×30`), wide split-pane + FTS5 search (`130×30`), wide preview update after reply & return, verbose footer hint & `L` log modal, draft preservation on invalid `@ref` (`100×30`) |
+| Web HTTP integration | `crates/web/tests/web_integration.rs` | 4 | Axum `oneshot` router against real SQLite WAL DBs: List View filtering/search/malformed FTS/pagination, Thread View timestamps/`@ref`s/bare-repo staleness/commit links/comments/`404`, HTTP methods/`style.css`/`healthz`/security headers/concurrent WAL writer, end-to-end XSS sanitization & escaping |
 
 ---
 
@@ -30,6 +32,7 @@ Use the `agent` profile defined in [.config/nextest.toml](../.config/nextest.tom
 ```bash
 # One crate
 cargo nextest run --profile agent --cargo-quiet -p lore-client
+cargo nextest run --profile agent --cargo-quiet -p lore-web
 
 # Filtered by test name
 cargo nextest run --profile agent --cargo-quiet -p lore-server -- multi_user_wal
@@ -152,3 +155,6 @@ Automated tests use `LORE_LOCAL_CMD`, `TestBackend`, and fake shell `$EDITOR` sc
 - [ ] **Clipboard copy & paste (`y`):** verify `Refs #<id>` lands in the OS clipboard both locally (`wl-copy`/`xclip`/`xsel`/`pbcopy`) and via OSC 52 over SSH / `tmux`.
 - [ ] **Live window resizing:** drag a terminal across the 120-column threshold and verify smooth toggle between single-pane and split-pane List View without garbled borders.
 - [ ] **Real SSH disconnect & reconnect:** kill the network or remote `lored` mid-session, confirm the red `Disconnected — press R to reconnect` banner appears without losing list/thread state, and confirm `R` reconnects cleanly.
+- [ ] **Mouse wheel scrolling:** verify wheel scrolling moves list selection, scrolls the wide Preview pane, Thread View feed, and `L` Verbose Log modal without over-scrolling on scroll-multiplier terminals (e.g., Zed, Alacritty).
+- [ ] **Verbose diagnostics (`-v` / `L`):** run `lore -v` and confirm the `L` log modal opens, follows live entries, scrolls cleanly, and dumps buffered logs to `stderr` on exit.
+- [ ] **`lore-web` mobile & theming:** check `/` and `/items/{id}` at `375px` viewport width (no horizontal page scroll, horizontally scrollable code/tables, `>= 44px` tap targets) and verify both dark and light `prefers-color-scheme` modes.

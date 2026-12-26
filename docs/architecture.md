@@ -1,6 +1,6 @@
 # Architecture & Wire Protocol
 
-This document describes how `lore`, `lored`, OpenSSH, SQLite, and bare Git repositories fit together, along with the complete NDJSON wire protocol and V1 design boundaries.
+This document describes how `lore`, `lored`, `lore-web`, OpenSSH, SQLite, and bare Git repositories fit together, along with the complete NDJSON wire protocol and V1 design boundaries.
 
 Back to [README.md](../README.md).
 
@@ -12,20 +12,48 @@ Back to [README.md](../README.md).
 | OpenSSH transport | VPS `authorized_keys` | Authenticates the developer's key and invokes forced `command="lored --db ... --user <name> --repos-dir ..."` |
 | `lored serve` | VPS (per SSH session) | Reads compact NDJSON from `stdin`, enforces author-only edit/delete checks, runs SQLite queries, writes responses to `stdout`, logs diagnostics to `stderr` |
 | SQLite database | `/var/lib/lore/lore.db` | Single-file persistence in `WAL` mode with `FTS5` full-text index |
-| Bare Git repos | `/srv/git/<repo>.git` | Serve fallback `@ref` reads via `--repos-dir` and invoke `lored ingest-hook` from `hooks/post-receive` |
+| Bare Git repos | `/srv/git/<repo>.git` | Serve fallback `@ref` reads (and `lore-web` staleness checks) via `--repos-dir` and invoke `lored ingest-hook` from `hooks/post-receive` |
+| `lore-web` (optional) | VPS or local host | Strictly read-only (`GET`/`HEAD`), mobile-first zero-JS HTTP companion (`axum` + `maud`) reading SQLite via `ReadOnlyStore` and optional bare repos via `--repos-dir` |
 
 ### Request Paths
 
 1. **Interactive / CLI path:** `lore` → `SshClient` (`stdin`/`stdout` pipes) → `ssh -T -o BatchMode=yes` → `lored serve` → SQLite (`WAL`).
 2. **Hook ingestion path:** `git push` → bare repo `hooks/post-receive` → `lored ingest-hook --db ... --repo ... --git-dir ...` → SQLite (`WAL`).
 3. **Digest path:** `cron` → `lored digest --db ... --since 24h --format slack-mrkdwn` (or remotely via `lore digest`).
+4. **Read-only web path:** Browser (behind TLS/auth reverse proxy) → `lore-web` (`GET`/`HEAD` only, `axum` + `maud`) → `ReadOnlyStore` (`SQLITE_OPEN_READ_ONLY`, `query_only = ON`) + optional `check_code_refs_staleness_bare`.
 
 ### TUI Threading Model
 
-`lore` uses synchronous OS threads rather than `tokio`:
+`lore` and `lored` use synchronous OS threads rather than `tokio` (`tokio` is isolated strictly to `lore-web`). The interactive TUI coordinates **4 cooperating threads**:
 
-- **UI thread (`crates/client/src/tui/mod.rs`):** Runs `ratatui`, polls Crossterm events every `50ms`, drains non-blocking worker events, renders from cached `RenderedThread` lines, and temporarily suspends raw mode / alternate screen for `$EDITOR`.
-- **Worker thread (`crates/client/src/tui/worker.rs`):** Owns `Option<SshClient>`, receives `WorkerRequest` messages over `std::sync::mpsc`, executes all transport RPCs and local Git staleness checks, and emits `WorkerEvent` values back to the UI. Stale responses are suppressed using monotonic `seq: u64` counters.
+- **UI thread (`crates/client/src/tui/mod.rs`):** Runs an event-driven `std::sync::mpsc` `LoopEvent` loop (`recv_timeout` up to `250ms` idle fallback or next state deadline), woken immediately by background callbacks. Drains up to `64` batched events per frame, renders `ratatui` from cached `RenderedThread` lines (`ThreadRenderCache`), and cleanly suspends raw mode, mouse capture, and alternate screen for `$EDITOR`.
+- **Input reader thread (`InputReader` in `crates/client/src/tui/mod.rs`):** Polls Crossterm events every `20ms` and forwards `LoopEvent::Terminal(Event)` to the UI loop. Stopped before `$EDITOR` suspend so the editor owns `stdin`, then respawned on resume.
+- **Transport worker thread (`TuiWorker` in `crates/client/src/tui/worker.rs`):** Owns `Option<SshClient>`, receives `WorkerRequest` messages over `std::sync::mpsc`, skips/coalesces superseded `PreviewPane` fetches in its backlog, executes all transport RPCs and local Git staleness checks, emits `WorkerEvent` values (stale responses suppressed via monotonic `seq: u64` counters), and invokes the UI wake callback.
+- **Syntax-highlight worker (`HighlightWorker` in `crates/client/src/tui/highlight.rs`):** Asynchronously highlights `@ref` snippet cards and fenced Markdown code blocks with `syntect` (256-entry FIFO cache). Uncached blocks render plain text immediately and wake the UI thread to upgrade in place when highlighting completes.
+
+---
+
+## Read-Only Web Companion (`lore-web`)
+
+Implemented in [crates/web](../crates/web) (`axum` + `tokio` + `maud` + `pulldown-cmark` + `ammonia` + `syntect`). See [DESIGN.md](../DESIGN.md) for layout, color tokens, and mobile ergonomics.
+
+### Routes & Response Headers
+
+- **`GET`/`HEAD` only:**
+  - `/` — Filterable, searchable, paginated List View (`25` items/page via `ItemPage`).
+  - `/items/{id}` — Thread View with `?back=...` navigation validated by `sanitize_back_url` (allows only `/` or `/?...` with no CR/LF).
+  - `/style.css` — Single embedded stylesheet (`include_str!("../static/style.css")`).
+  - `/healthz` — Read-only SQLite probe (`200 ok` / `503 unavailable`).
+  - Fallback — Styled `404` page.
+- **Security headers** applied to every response:
+  - `X-Content-Type-Options: nosniff`
+  - `Referrer-Policy: no-referrer`
+  - `Content-Security-Policy: default-src 'none'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`
+
+### Safe Markdown & Blocking Isolation
+
+- **Sanitization order (`crates/web/src/markdown.rs`):** `pulldown-cmark` extracts fenced code blocks to `syntect`-escaped HTML behind collision-free sentinels, `ammonia` sanitizes all remaining Markdown HTML (stripping `<img>`, `<script>`, `javascript:`, `on*` handlers, and inline styles), tables are wrapped in `.table-scroll`, and only then are the `syntect`-escaped blocks spliced back in.
+- **Blocking isolation:** All SQLite reads (`ReadOnlyStore`), optional bare-repo staleness checks (`check_code_refs_staleness_bare`), and startup `syntect` asset pre-warming run on `tokio::task::spawn_blocking`.
 
 ---
 
@@ -113,6 +141,8 @@ Implemented in [crates/server/src/db.rs](../crates/server/src/db.rs) using `rusq
 - `foreign_keys = ON`
 - `PRAGMA user_version = 1` (`SCHEMA_VERSION = 1`), migrated inside `BEGIN IMMEDIATE`
 - All write transactions use `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`) so concurrent writers wait on `busy_timeout` instead of failing on deferred read-to-write lock upgrades.
+- **`ReadOnlyStore` (for companion readers like `lore-web`):** Opens with `OpenFlags::SQLITE_OPEN_READ_ONLY`, `busy_timeout = 5000`, `foreign_keys = ON`, and `PRAGMA query_only = ON`. Never runs migrations or changes `journal_mode`; rejects uninitialized (`user_version == 0`) or newer (`user_version > SCHEMA_VERSION`) databases. Exposes `check_health`, `list_repos`, `list_items_page` (returning `ItemPage`), and `get_item`.
+- **Bare-repo staleness check:** `check_code_refs_staleness_bare` in [crates/server/src/git_ref.rs](../crates/server/src/git_ref.rs) compares stored `@ref` snapshots against `HEAD` in `<repos-dir>/<repo>.git` for `lore-web` (non-fatal; returns empty map if the bare repo is absent or unreadable).
 
 ### Tables
 
@@ -132,15 +162,17 @@ Implemented in [crates/server/src/db.rs](../crates/server/src/db.rs) using `rusq
 - Balanced double-quoted phrases match literally (`"exact phrase"`).
 - Unquoted tokens become prefix queries (`"token"*`).
 - Tokens without alphanumeric characters are dropped so punctuation never causes FTS5 syntax errors.
+- `is_fts5_syntax_error` provides a defensive fallback in `ReadOnlyStore::list_items_page` so any unexpected FTS5 syntax error returns an empty `ItemPage` instead of a `500` error.
 
 ---
 
 ## Explicit V1 Non-Goals
 
-Intentionally excluded to keep `lore` minimal:
+Core write workflows remain strictly CLI/TUI over SSH (`lore-web` is an optional read-only viewer). Intentionally excluded to keep `lore` minimal:
 
 - Assignees, milestones, sprints, due dates, or priority levels.
 - File or image uploads (plain text and Markdown only).
 - Complex RBAC or per-repo permissions (all authenticated SSH users can create, reply, tag, pin, and close/reopen; editing/deleting is restricted to the original author).
+- Web-based authentication, comment forms, or write UI.
 - Real-time push / WebSocket-style live updates (manual `R` refresh + auto-refresh on mutations).
 - Embedded multi-line rich text editor inside the TUI (bodies and replies use `$EDITOR`).

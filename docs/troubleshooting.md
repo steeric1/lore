@@ -1,8 +1,21 @@
 # Troubleshooting & Runbook
 
-Common failures, root causes, and concrete fixes grounded in `lore` / `lored` behavior.
+Common failures, root causes, and concrete fixes grounded in `lore`, `lored`, and `lore-web` behavior.
 
 Back to [README.md](../README.md).
+
+## Using `-v` / `--verbose` for Diagnostics
+
+Start here whenever diagnosing config, SSH, protocol, clipboard, `@ref`, or staleness issues:
+
+```bash
+lore -v ls --all-repos
+lore -v                  # press L in the TUI to open the Verbose Log modal
+```
+
+Verbose output logs the winning config source (`LORE_LOCAL_CMD`, `LORE_HOST`, or `config.toml`), exact `ssh` argv, detected Git context, raw NDJSON requests/responses with round-trip latency, remote `stderr`, editor invocations, clipboard attempts, `@ref` resolution, and staleness timings. In CLI mode, logs go strictly to `stderr` so `stdout` stays clean.
+
+---
 
 ## SSH `BatchMode=yes` / `ssh-agent` Failures
 
@@ -135,3 +148,15 @@ Drafts are stored under `$TMPDIR` (default `/tmp`) as `lore-draft-<pid>-<nanos>-
     ```
   - On Linux desktops without OSC 52 support, install `wl-clipboard` (`wl-copy`) on Wayland or `xclip`/`xsel` on X11.
 - **No split pane in List View:** Terminals narrower than `120` columns collapse to single-pane mode by design. Widen the terminal to `>= 120` columns for List + Preview.
+
+---
+
+## `lore-web` Read-Only Web Companion Issues
+
+| Symptom | Cause & Fix |
+| :--- | :--- |
+| `database is not initialized (run lored first)` | `lore-web` opens SQLite strictly read-only and never creates or migrates the schema. Run `lored` once against `--db` first. |
+| `database schema version X is newer than supported version Y` | `lore-web` was built against an older `SCHEMA_VERSION` than `lored`. Upgrade `lore-web` alongside `lored`. |
+| `GET /healthz` returns `503 unavailable` | Check that `--db` exists and that the `lore-web` user can read the DB file and access its parent directory for WAL/SHM files. |
+| No `@ref` staleness badges shown | Set `--repos-dir` (or `LORE_REPOS_DIR`) to the directory containing `<repo>.git` bare repos and verify read permissions; missing/unreadable repos fail silently. |
+| Unreachable from another host | `lore-web` defaults to `--bind 127.0.0.1:8080` (loopback only) because it has no built-in auth. Put it behind an authenticated TLS reverse proxy (Caddy/Nginx/Tailscale), or explicitly override `--bind` / `LORE_WEB_BIND` only on a trusted private interface. |
