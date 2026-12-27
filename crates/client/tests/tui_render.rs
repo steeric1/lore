@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -28,13 +30,6 @@ fn fixed_now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
         .unwrap()
         .with_timezone(&Utc)
-}
-
-fn lored_bin() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_lore"))
-        .parent()
-        .expect("lore parent dir")
-        .join(format!("lored{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn sample_git_ctx() -> GitContext {
@@ -136,18 +131,28 @@ fn sample_thread_detail() -> ThreadDetail {
     }
 }
 
+fn render_to_buffer_and_cursor(
+    app: &mut App,
+    cache: &mut ThreadRenderCache,
+    width: u16,
+    height: u16,
+) -> (Buffer, ratatui::layout::Position) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
+    terminal
+        .draw(|frame| draw(frame, app, cache, fixed_now()))
+        .expect("draw frame");
+    let cursor = terminal.get_cursor_position().expect("cursor position");
+    (terminal.backend().buffer().clone(), cursor)
+}
+
 fn render_to_buffer(
     app: &mut App,
     cache: &mut ThreadRenderCache,
     width: u16,
     height: u16,
 ) -> Buffer {
-    let backend = TestBackend::new(width, height);
-    let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
-    terminal
-        .draw(|frame| draw(frame, app, cache, fixed_now()))
-        .expect("draw frame");
-    terminal.backend().buffer().clone()
+    render_to_buffer_and_cursor(app, cache, width, height).0
 }
 
 fn buffer_text(buf: &Buffer) -> String {
@@ -322,15 +327,15 @@ fn thread_view_markdown_code_ref_focus_and_overlays() {
 fn worker_round_trips_against_local_lored_and_reconnects() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("lore.db");
-    let lored = lored_bin();
+    let lored = common::lored_bin();
     assert!(
         lored.exists(),
-        "lored binary not found at '{}' (run `cargo build --bin lored` first)",
+        "lored binary not found at '{}'",
         lored.display()
     );
 
     // Seed one issue via SshClient.
-    let mut seed_cmd = Command::new(&lored);
+    let mut seed_cmd = Command::new(lored);
     seed_cmd.arg("--db").arg(&db_path).args(["--user", "alice"]);
     let mut seeder = SshClient::connect_with_command(seed_cmd).expect("seed connect");
     let created = seeder
@@ -628,7 +633,7 @@ fn worker_slice4_create_update_comments_and_staleness() {
     run_git(&["add", "lib.rs"]);
     run_git(&["commit", "-m", "v2"]);
 
-    let lored = lored_bin();
+    let lored = common::lored_bin();
     let target = TransportTarget::LocalCommand {
         program: lored.to_string_lossy().into_owned(),
         args: vec![
@@ -2932,7 +2937,7 @@ fn verbose_footer_hint_help_overlay_and_modal_rendering() {
 fn worker_emits_verbose_events_only_when_enabled() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("lore.db");
-    let lored = lored_bin();
+    let lored = common::lored_bin();
     assert!(lored.exists(), "lored binary missing");
 
     let target = TransportTarget::LocalCommand {
@@ -3408,4 +3413,746 @@ exec sleep 30"#
         "queued stale read must not emit a duplicate Disconnected event"
     );
     worker.shutdown();
+}
+
+#[test]
+fn thread_view_renders_markdown_tables_alerts_tasks_strikethrough_and_long_urls() {
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let mut cache = ThreadRenderCache::default();
+    let mut detail = sample_thread_detail();
+    detail.code_refs.clear();
+    let long_url = format!(
+        "https://example.invalid/long/unbroken/path/{}",
+        "segment-".repeat(20)
+    );
+    detail.item.body = format!(
+        "\
+| Mode | Writers | p99 |
+| :--- | ---: | ---: |
+| Passive | 4 | 6.4 |
+| Restart | 8 | 41.2 |
+
+> [!NOTE]
+> Heads up note.
+
+- [x] Done item
+- [ ] Open item
+
+Old ~~deprecated~~ path.
+
+> Outer
+>> Inner
+
+{long_url}"
+    );
+    detail.commit_links = vec![CommitLink {
+        id: 21,
+        item_id: 42,
+        repo: "billing".to_string(),
+        commit_sha: "cafe1234567890ab".to_string(),
+        author: "dave".to_string(),
+        summary: "Refs #42".to_string(),
+        action: CommitAction::Refs,
+        created_at: "2026-12-25T11:25:00Z".to_string(),
+    }];
+
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail,
+    });
+
+    for (w, h) in [(80u16, 40u16), (140u16, 40u16)] {
+        let buf = render_to_buffer(&mut app, &mut cache, w, h);
+        let text = buffer_text(&buf);
+        for needle in [
+            "Mode",
+            "Writers",
+            "Passive",
+            "41.2",
+            "Heads up note.",
+            "[x] Done item",
+            "[ ] Open item",
+            "Inner",
+            "cafe123",
+            "(refs)",
+        ] {
+            assert!(
+                text.contains(needle),
+                "missing {needle:?} at {w}x{h}:\n{text}"
+            );
+        }
+
+        // Strikethrough modifier on "deprecated".
+        let dep_row = (0..h)
+            .find(|&y| row_text(&buf, y).contains("deprecated"))
+            .expect("deprecated row");
+        let dep_line = row_text(&buf, dep_row);
+        let dep_col = u16::try_from(
+            dep_line[..dep_line.find("deprecated").unwrap()]
+                .chars()
+                .count(),
+        )
+        .unwrap();
+        assert!(
+            buf[(dep_col, dep_row)]
+                .modifier
+                .contains(Modifier::CROSSED_OUT),
+            "expected CROSSED_OUT on 'deprecated' at {w}x{h}"
+        );
+
+        // Long URL wraps onto multiple lines.
+        let url_rows = (0..h)
+            .filter(|&y| {
+                let r = row_text(&buf, y);
+                r.contains("https://example.invalid") || r.contains("segment-")
+            })
+            .count();
+        assert!(
+            url_rows >= 2,
+            "expected wrapped URL across >= 2 rows at {w}x{h}, got {url_rows}:\n{text}"
+        );
+
+        // Refs commit link uses Cyan prefix.
+        let refs_row = (0..h)
+            .find(|&y| row_text(&buf, y).contains("(refs)"))
+            .expect("refs row");
+        assert_substr_style(
+            &buf,
+            refs_row,
+            "● commit ",
+            Color::Cyan,
+            false,
+            &format!("refs commit link {w}x{h}"),
+        );
+
+        // Right-edge card borders remain intact inside feed rows (x = w - 2 if scrollbar else w - 1).
+        let thread = app.thread.as_ref().expect("thread state");
+        let card_right = if thread.total_lines > thread.viewport_height {
+            w - 2
+        } else {
+            w - 1
+        };
+        let feed_area = thread.feed_area.expect("feed_area");
+        let last_card_row = feed_area
+            .y
+            .saturating_add(thread.total_lines.min(feed_area.height))
+            .min(h - 1);
+        for y in feed_area.y..last_card_row {
+            let sym = buf[(card_right, y)].symbol();
+            assert!(
+                matches!(sym, "╭" | "╮" | "╰" | "╯" | "│"),
+                "damaged right card border at ({card_right},{y}) in {w}x{h} (total={}, vp={}): {sym:?} row={:?}",
+                thread.total_lines,
+                thread.viewport_height,
+                row_text(&buf, y)
+            );
+        }
+    }
+}
+
+#[test]
+fn thread_view_loading_and_not_loaded_placeholders() {
+    let mut cache = ThreadRenderCache::default();
+    let mut app = App::new(Some(sample_git_ctx()), Some(99));
+
+    let loading_text = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 24));
+    assert!(
+        loading_text.contains("Loading thread #99…"),
+        "{loading_text}"
+    );
+
+    let reqs = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let thread_seq = reqs
+        .iter()
+        .find_map(|r| match r {
+            WorkerRequest::GetItem {
+                seq,
+                target: LoadTarget::ThreadView,
+                ..
+            } => Some(*seq),
+            _ => None,
+        })
+        .expect("thread fetch");
+    let _ = app.handle_worker_event(WorkerEvent::RequestError {
+        seq: thread_seq,
+        message: "not found".into(),
+    });
+    let err_text = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 24));
+    assert!(err_text.contains("Thread #99 not loaded."), "{err_text}");
+
+    let mut disc_app = App::new(Some(sample_git_ctx()), Some(99));
+    let _ = disc_app.handle_worker_event(WorkerEvent::Disconnected {
+        message: "refused".into(),
+        timed_out: false,
+        source: DisconnectSource::Connect,
+    });
+    let disc_text = buffer_text(&render_to_buffer(&mut disc_app, &mut cache, 80, 24));
+    assert!(disc_text.contains("Thread #99 not loaded."), "{disc_text}");
+}
+
+#[test]
+fn thread_view_multi_ref_cycling_scrolls_body_and_comment_refs() {
+    let mut app = App::new(Some(sample_git_ctx()), Some(42));
+    let mut cache = ThreadRenderCache::default();
+    let mut detail = sample_thread_detail();
+    let filler = (1..=22)
+        .map(|i| format!("Filler line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    detail.item.body = format!("Top note\n\n@ref src/sync.rs:11\n\n{filler}");
+    detail.comments[0].comment.body = "Reply ref:\n\n@ref src/worker.rs:20".to_string();
+    detail.comments[0].code_refs = vec![CodeRef {
+        id: 2,
+        item_id: 42,
+        comment_id: Some(10),
+        ref_key: "src/worker.rs:20".to_string(),
+        commit_sha: "abcdef1234567890".to_string(),
+        path: "src/worker.rs".to_string(),
+        start_line: 19,
+        end_line: 22,
+        highlight_line: Some(20),
+        content: "fn work() {\n    tick();\n    wait();\n}".to_string(),
+    }];
+
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail,
+    });
+
+    // Initially at top: comment @ref is off-screen.
+    let initial_buf = render_to_buffer(&mut app, &mut cache, 90, 22);
+    let initial_text = buffer_text(&initial_buf);
+    assert!(initial_text.contains("src/sync.rs:10-13"));
+    assert!(
+        !initial_text.contains("src/worker.rs:19-22"),
+        "comment @ref should start below the viewport"
+    );
+
+    // First `]` focuses body @ref.
+    let _ = app.handle_key(key(KeyCode::Char(']')));
+    let body_buf = render_to_buffer(&mut app, &mut cache, 90, 22);
+    assert!(buffer_text(&body_buf).contains("▶ src/sync.rs:10-13"));
+
+    // Second `]` auto-scrolls down to comment @ref with yellow border and `▶ `.
+    let _ = app.handle_key(key(KeyCode::Char(']')));
+    let comment_buf = render_to_buffer(&mut app, &mut cache, 90, 22);
+    let comment_text = buffer_text(&comment_buf);
+    assert!(
+        comment_text.contains("▶ src/worker.rs:19-22"),
+        "expected focused comment @ref scrolled into view:\n{comment_text}"
+    );
+    let has_yellow_corner = (0..comment_buf.area.height).any(|y| {
+        (0..comment_buf.area.width)
+            .any(|x| comment_buf[(x, y)].symbol() == "┌" && comment_buf[(x, y)].fg == Color::Yellow)
+    });
+    assert!(
+        has_yellow_corner,
+        "comment @ref card should have yellow border"
+    );
+    assert!(app.thread.as_ref().unwrap().scroll > 0);
+
+    // `[` wraps back to body @ref and scrolls back up.
+    let _ = app.handle_key(key(KeyCode::Char('[')));
+    let back_buf = render_to_buffer(&mut app, &mut cache, 90, 22);
+    assert!(buffer_text(&back_buf).contains("▶ src/sync.rs:10-13"));
+}
+
+#[test]
+fn list_view_responsive_columns_all_repos_filters_and_closed_styling() {
+    use lore_client::tui::state::RepoScope;
+
+    let mut app = App::new(None, None);
+    let mut cache = ThreadRenderCache::default();
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let items = vec![
+        ItemSummary {
+            id: 42,
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            status: ItemStatus::Open,
+            pinned: true,
+            title: "Retry loop drops backoff".to_string(),
+            author: "alice".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec!["bug".to_string(), "ops".to_string()],
+            comment_count: 2,
+            created_at: "2026-12-25T10:00:00Z".to_string(),
+            updated_at: "2026-12-25T11:30:00Z".to_string(),
+        },
+        ItemSummary {
+            id: 17,
+            repo: "platform".to_string(),
+            kind: ItemKind::Discussion,
+            status: ItemStatus::Closed,
+            pinned: false,
+            title: "Archive old queues".to_string(),
+            author: "bob".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec!["rfc".to_string()],
+            comment_count: 0,
+            created_at: "2026-12-25T09:00:00Z".to_string(),
+            updated_at: "2026-12-25T10:00:00Z".to_string(),
+        },
+    ];
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: 1,
+        items: items.clone(),
+    });
+    assert_eq!(app.filter.scope, RepoScope::AllRepos);
+
+    // 96 cols (row_width = 92 >= 78): all columns visible + exact badge/status/selection colors.
+    let buf96 = render_to_buffer(&mut app, &mut cache, 96, 24);
+    let text96 = buffer_text(&buf96);
+    for needle in [
+        "ALL REPOS",
+        "billing",
+        "platform",
+        "open",
+        "closed",
+        "alice",
+        "bob",
+        "#bug",
+        "#rfc",
+    ] {
+        assert!(
+            text96.contains(needle),
+            "missing {needle:?} at 96:\n{text96}"
+        );
+    }
+    let row_open = (0..24u16)
+        .find(|&y| row_text(&buf96, y).contains("#42"))
+        .expect("open row");
+    assert_substr_style(&buf96, row_open, "ISS", Color::LightRed, true, "ISS badge");
+    let open_line = row_text(&buf96, row_open);
+    let ptr_col =
+        u16::try_from(open_line[..open_line.find("▸ ").unwrap()].chars().count()).unwrap();
+    assert_eq!(buf96[(ptr_col, row_open)].bg, Color::Rgb(45, 52, 68));
+
+    let row_closed = (0..24u16)
+        .find(|&y| row_text(&buf96, y).contains("#17"))
+        .expect("closed row");
+    assert_substr_style(
+        &buf96,
+        row_closed,
+        "DISC",
+        Color::LightBlue,
+        true,
+        "DISC badge",
+    );
+    assert_substr_style(
+        &buf96,
+        row_closed,
+        "closed",
+        Color::DarkGray,
+        false,
+        "closed status",
+    );
+
+    // 78 cols (row_width = 74): author hidden, status + repo visible.
+    let row78 = row_text(&render_to_buffer(&mut app, &mut cache, 78, 24), row_open);
+    assert!(
+        !row78.contains("alice"),
+        "author should hide at 78: {row78:?}"
+    );
+    assert!(
+        row78.contains("open"),
+        "status should show at 78: {row78:?}"
+    );
+    assert!(
+        row78.contains("billing"),
+        "repo should show at 78: {row78:?}"
+    );
+
+    // 74 cols (row_width = 70): status hidden, repo visible.
+    let row74 = row_text(&render_to_buffer(&mut app, &mut cache, 74, 24), row_open);
+    assert!(
+        !row74.contains("open"),
+        "status should hide at 74: {row74:?}"
+    );
+    assert!(
+        row74.contains("billing"),
+        "repo should show at 74: {row74:?}"
+    );
+
+    // 66 cols (row_width = 62): repo hidden.
+    let row66 = row_text(&render_to_buffer(&mut app, &mut cache, 66, 24), row_open);
+    assert!(
+        !row66.contains("billing"),
+        "repo should hide at 66: {row66:?}"
+    );
+
+    // 46 cols (row_width = 42, middle_budget < 24): tags hidden.
+    let row46 = row_text(&render_to_buffer(&mut app, &mut cache, 46, 24), row_open);
+    assert!(!row46.contains("#bug"), "tags should hide at 46: {row46:?}");
+
+    // Verify all filter badges in header.
+    let _ = app.handle_key(key(KeyCode::Char('s'))); // closed
+    let _ = app.handle_key(key(KeyCode::Tab)); // issues
+    app.filter.tag = Some("ops".to_string());
+    let h1 = row_text(&render_to_buffer(&mut app, &mut cache, 100, 24), 0);
+    assert!(h1.contains("ALL REPOS"), "h1={h1:?}");
+    assert!(h1.contains("closed"), "h1={h1:?}");
+    assert!(h1.contains("issues"), "h1={h1:?}");
+    assert!(h1.contains("tag:ops"), "h1={h1:?}");
+
+    let _ = app.handle_key(key(KeyCode::Char('s'))); // all status
+    let _ = app.handle_key(key(KeyCode::Tab)); // discussions
+    let h2 = row_text(&render_to_buffer(&mut app, &mut cache, 100, 24), 0);
+    assert!(h2.contains("all status"), "h2={h2:?}");
+    assert!(h2.contains("discussions"), "h2={h2:?}");
+}
+
+#[test]
+fn list_view_unicode_emojis_long_title_and_many_tags_preserve_alignment() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let long_title = format!(
+        "🐛 🚀 🦀 🇫🇮 ÅÄÖ åäö extremely long regression title checking unicode truncation alignment {}",
+        "overflow-word ".repeat(8)
+    );
+    assert!(long_title.chars().count() >= 140);
+    let item = ItemSummary {
+        id: 3,
+        repo: "billing".to_string(),
+        kind: ItemKind::Issue,
+        status: ItemStatus::Open,
+        pinned: false,
+        title: long_title,
+        author: "matti".to_string(),
+        branch: None,
+        commit_sha: None,
+        tags: vec![
+            "unicode".into(),
+            "emoji".into(),
+            "layout".into(),
+            "trunc".into(),
+            "narrow".into(),
+            "wide".into(),
+        ],
+        comment_count: 0,
+        created_at: "2026-12-25T10:00:00Z".to_string(),
+        updated_at: "2026-12-25T11:30:00Z".to_string(),
+    };
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded {
+        seq: 1,
+        items: vec![item],
+    });
+
+    for (w, h) in [(80u16, 24u16), (100u16, 24u16), (140u16, 30u16)] {
+        let buf = render_to_buffer(&mut app, &mut cache, w, h);
+        let list_rect = app.list_area.expect("list_area populated");
+        let row_y = (list_rect.y + 1..list_rect.y + list_rect.height - 1)
+            .find(|&y| {
+                row_slice(&buf, y, list_rect.x, list_rect.x + list_rect.width).contains("#3")
+            })
+            .expect("item #3 row");
+        let slice = row_slice(&buf, row_y, list_rect.x, list_rect.x + list_rect.width);
+        assert!(
+            slice.contains('…'),
+            "expected ellipsis at {w}x{h}: {slice:?}"
+        );
+        assert!(
+            slice.contains("0r"),
+            "missing reply count at {w}x{h}: {slice:?}"
+        );
+        assert!(
+            slice.contains("30m ago"),
+            "missing relative time at {w}x{h}: {slice:?}"
+        );
+        let right_x = list_rect.x + list_rect.width - 1;
+        for y in (list_rect.y + 1)..(list_rect.y + list_rect.height - 1) {
+            assert_eq!(
+                buf[(right_x, y)].symbol(),
+                "│",
+                "right border broken at ({right_x},{y}) in {w}x{h}"
+            );
+        }
+    }
+}
+
+#[test]
+fn list_view_vertical_scroll_on_overflowing_item_list() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let items: Vec<ItemSummary> = (1..=35)
+        .map(|id| ItemSummary {
+            id,
+            repo: "billing".to_string(),
+            kind: ItemKind::Issue,
+            status: ItemStatus::Open,
+            pinned: false,
+            title: format!("Overflow item {id:02}"),
+            author: "alice".to_string(),
+            branch: None,
+            commit_sha: None,
+            tags: vec![],
+            comment_count: 0,
+            created_at: "2026-12-25T10:00:00Z".to_string(),
+            updated_at: "2026-12-25T11:30:00Z".to_string(),
+        })
+        .collect();
+    let _ = app.handle_worker_event(WorkerEvent::ItemsLoaded { seq: 1, items });
+
+    // 80x16 -> 12 visible rows inside list borders.
+    let top = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 16));
+    assert!(
+        top.contains("▸   #1 ") && top.contains("Overflow item 12"),
+        "{top}"
+    );
+    assert!(!top.contains("Overflow item 35"), "{top}");
+
+    let _ = app.handle_key(key(KeyCode::End));
+    let end = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 16));
+    assert!(end.contains("▸   #35"), "{end}");
+    assert!(!end.contains("Overflow item 01"), "{end}");
+
+    let _ = app.handle_key(key(KeyCode::Home));
+    let back = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 16));
+    assert!(back.contains("▸   #1 "), "{back}");
+
+    for _ in 0..15 {
+        let _ = app.handle_key(key(KeyCode::Char('j')));
+    }
+    let mid = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 16));
+    assert!(mid.contains("▸   #16"), "{mid}");
+}
+
+#[test]
+fn input_bars_render_prompts_errors_and_utf8_cursor_position() {
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+
+    // Search prompt with ASCII + 1-col UTF-8 ('é') + 2-col emoji ('🦀') cursor math.
+    let _ = app.handle_key(key(KeyCode::Char('/')));
+    for ch in ['é', '🦀', 'a'] {
+        let _ = app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let (buf, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    // Ratatui stores a trailing placeholder cell after a 2-column emoji in Buffer.
+    assert!(row_text(&buf, 22).starts_with("Search: é🦀"));
+    assert_eq!(buf[(11, 22)].symbol(), "a");
+    // "Search: " (8) + 'é' (1) + '🦀' (2) + 'a' (1) = 12
+    assert_eq!((cur.x, cur.y), (12, 22));
+
+    let _ = app.handle_key(key(KeyCode::Left));
+    let (_, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert_eq!((cur.x, cur.y), (11, 22));
+
+    let _ = app.handle_key(key(KeyCode::Left));
+    let (_, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert_eq!((cur.x, cur.y), (9, 22));
+
+    let _ = app.handle_key(key(KeyCode::Home));
+    let (_, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert_eq!((cur.x, cur.y), (8, 22));
+
+    let _ = app.handle_key(key(KeyCode::End));
+    let (_, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert_eq!((cur.x, cur.y), (12, 22));
+
+    let _ = app.handle_key(key(KeyCode::Backspace));
+    let (buf, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert_eq!((cur.x, cur.y), (11, 22));
+    assert!(row_text(&buf, 22).starts_with("Search: é🦀 "));
+
+    let _ = app.handle_key(key(KeyCode::Home));
+    let _ = app.handle_key(key(KeyCode::Delete));
+    let (buf, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert_eq!((cur.x, cur.y), (8, 22));
+    assert!(row_text(&buf, 22).starts_with("Search: 🦀 "));
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    let (buf, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert_eq!((cur.x, cur.y), (8, 22));
+    assert_eq!(row_text(&buf, 22).trim_end(), "Search:");
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // Tag filter prompt: invalid tag stays open and displays red error in footer.
+    let _ = app.handle_key(key(KeyCode::Char('t')));
+    for ch in "bad tag!".chars() {
+        let _ = app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let (buf, cur) = render_to_buffer_and_cursor(&mut app, &mut cache, 80, 24);
+    assert!(row_text(&buf, 22).contains("Filter tag: bad tag!"));
+    assert_eq!((cur.x, cur.y), ("Filter tag: bad tag!".len() as u16, 22));
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    let err_footer = row_text(&buf, 23);
+    let first_non_space = err_footer.chars().position(|c| c != ' ').unwrap() as u16;
+    assert_eq!(buf[(first_non_space, 23)].fg, Color::LightRed);
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // Thread View Find: and Edit tags (comma-separated): prompts.
+    let mut thread_app = App::new(Some(sample_git_ctx()), Some(42));
+    let _ = thread_app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = thread_app.handle_worker_event(WorkerEvent::ItemLoaded {
+        seq: 1,
+        target: LoadTarget::ThreadView,
+        detail: sample_thread_detail(),
+    });
+    let _ = thread_app.handle_key(key(KeyCode::Char('/')));
+    let (find_buf, find_cur) = render_to_buffer_and_cursor(&mut thread_app, &mut cache, 80, 24);
+    assert!(row_text(&find_buf, 22).starts_with("Find:"));
+    assert_eq!((find_cur.x, find_cur.y), ("Find: ".len() as u16, 22));
+    let _ = thread_app.handle_key(key(KeyCode::Esc));
+
+    let _ = thread_app.handle_key(key(KeyCode::Char('t')));
+    let _ = thread_app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for ch in "bad tag!".chars() {
+        let _ = thread_app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let _ = thread_app.handle_key(key(KeyCode::Enter));
+    let (edit_buf, edit_cur) = render_to_buffer_and_cursor(&mut thread_app, &mut cache, 80, 24);
+    assert!(row_text(&edit_buf, 22).contains("Edit tags (comma-separated): bad tag!"));
+    assert_eq!(
+        (edit_cur.x, edit_cur.y),
+        ("Edit tags (comma-separated): bad tag!".len() as u16, 22)
+    );
+    assert!(thread_app.status.as_ref().is_some_and(|s| s.is_error));
+}
+
+#[test]
+fn help_overlay_scrolls_on_80x24_and_fits_without_scrollbar_on_tall_terminal() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use std::time::Instant;
+
+    let mut app = App::new(Some(sample_git_ctx()), None);
+    let mut cache = ThreadRenderCache::default();
+    let _ = app.handle_worker_event(WorkerEvent::Connected {
+        user: "alice".into(),
+        server_version: 1,
+    });
+    let _ = app.handle_key(key(KeyCode::Char('?')));
+
+    // 80x24: overflows, shows scrollbar and j/k:scroll hint; bottom bindings revealed on End.
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 24);
+    let text = buffer_text(&buf);
+    assert!(text.contains("Global") && text.contains("List View"));
+    assert!(
+        !text.contains("Open focused @ref"),
+        "bottom help line should be clipped before scrolling on 80x24"
+    );
+    assert!(row_text(&buf, 23).contains("j/k:scroll"));
+    assert!(row_text(&buf, 23).contains("?/Esc:close"));
+
+    let help_rect = app.help_area.expect("help_area populated");
+    let sb_x = help_rect.x + help_rect.width - 2;
+    let has_scrollbar = (help_rect.y + 1..help_rect.y + help_rect.height - 1).any(|y| {
+        let sym = buf[(sb_x, y)].symbol();
+        sym == "█" || sym == "│" || sym == "║"
+    });
+    assert!(has_scrollbar, "expected scrollbar in 80x24 help overlay");
+
+    let _ = app.handle_key(key(KeyCode::End));
+    let bottom_text = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 24));
+    assert!(bottom_text.contains("Open focused @ref"));
+    assert!(bottom_text.contains("] / ["));
+    let scroll_at_end = app.help_scroll;
+    assert!(scroll_at_end > 0);
+
+    // Wheel up inside help_area scrolls back up.
+    let _ = app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: help_rect.x + 2,
+            row: help_rect.y + 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        Instant::now(),
+    );
+    assert!(app.help_scroll < scroll_at_end);
+
+    // Closing resets scroll to 0.
+    let _ = app.handle_key(key(KeyCode::Esc));
+    assert!(!app.show_help);
+    assert_eq!(app.help_scroll, 0);
+
+    // 80x32: all lines fit immediately with no scrollbar and no j/k:scroll hint.
+    let _ = app.handle_key(key(KeyCode::Char('?')));
+    let tall_buf = render_to_buffer(&mut app, &mut cache, 80, 32);
+    let tall_text = buffer_text(&tall_buf);
+    assert!(tall_text.contains("Global"));
+    assert!(tall_text.contains("Open focused @ref"));
+    assert!(row_text(&tall_buf, 31).contains("?/Esc:close"));
+    assert!(!row_text(&tall_buf, 31).contains("j/k:scroll"));
+    let tall_rect = app.help_area.expect("tall help_area populated");
+    let tall_sb_x = tall_rect.x + tall_rect.width - 2;
+    let tall_has_sb = (tall_rect.y + 1..tall_rect.y + tall_rect.height - 1).any(|y| {
+        let sym = tall_buf[(tall_sb_x, y)].symbol();
+        sym == "█" || sym == "│" || sym == "║"
+    });
+    assert!(
+        !tall_has_sb,
+        "did not expect scrollbar in 80x32 help overlay"
+    );
+}
+
+#[test]
+fn verbose_log_modal_renders_dropped_count_scrollbar_and_clear() {
+    use lore_client::tui::state::MAX_VERBOSE_LOG_ENTRIES;
+    use lore_client::verbose::{LogKind, VerboseLogEntry};
+
+    let mut cache = ThreadRenderCache::default();
+    let mut app = App::new(Some(sample_git_ctx()), None).with_verbose(true);
+    let entries: Vec<_> = (0..(MAX_VERBOSE_LOG_ENTRIES + 7))
+        .map(|i| VerboseLogEntry::now(LogKind::Info, format!("verbose line {i}")))
+        .collect();
+    app.seed_verbose_logs(entries);
+    let _ = app.handle_key(key(KeyCode::Char('L')));
+
+    let buf = render_to_buffer(&mut app, &mut cache, 80, 16);
+    let text = buffer_text(&buf);
+    assert!(text.contains("+7 older dropped"), "{text}");
+    assert!(text.contains("following"), "{text}");
+    let modal_rect = app.verbose_log.area.expect("verbose_log.area populated");
+    let sb_x = modal_rect.x + modal_rect.width - 2;
+    let has_scrollbar = (modal_rect.y + 1..modal_rect.y + modal_rect.height - 1).any(|y| {
+        let sym = buf[(sb_x, y)].symbol();
+        sym == "█" || sym == "│" || sym == "║"
+    });
+    assert!(
+        has_scrollbar,
+        "expected scrollbar in overflowing verbose log modal"
+    );
+
+    let _ = app.handle_key(key(KeyCode::Char('c')));
+    let cleared = buffer_text(&render_to_buffer(&mut app, &mut cache, 80, 16));
+    assert!(cleared.contains("Verbose Log (0 entries)"), "{cleared}");
+    assert!(
+        cleared.contains("No verbose output recorded yet."),
+        "{cleared}"
+    );
 }

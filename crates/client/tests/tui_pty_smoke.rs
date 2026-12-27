@@ -1062,3 +1062,546 @@ fn tui_five_failed_retries_enter_manual_only_then_single_r_recovers() -> termlen
     assert!(status.success(), "unexpected exit status: {status:?}");
     Ok(())
 }
+
+#[test]
+fn tui_draft_recovery_reopen_prepend_error_fix_and_submit() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    let draft_record = env.tmp_dir.join("recovered_draft_path.txt");
+    let saw_banner = env.tmp_dir.join("saw_error_banner.txt");
+    let draft_record_arg = quote_shell_arg(&draft_record.to_string_lossy());
+    let saw_banner_arg = quote_shell_arg(&saw_banner.to_string_lossy());
+
+    let fake_editor = env.write_executable_script(
+        "fake-editor-recover.sh",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             if grep -q '<!-- LORE ERROR:' \"$1\"; then\n\
+               printf 'OK' > {saw_banner_arg}\n\
+               cat > \"$1\" <<'EOF'\n\
+---\n\
+title: \"Recovered PTY Issue\"\n\
+kind: issue\n\
+tags: [recovered]\n\
+repo: billing\n\
+---\n\
+\n\
+Fixed ref body.\n\
+\n\
+@ref src/lib.rs:2-4\n\
+EOF\n\
+             else\n\
+               printf '%s' \"$1\" > {draft_record_arg}\n\
+               cat > \"$1\" <<'EOF'\n\
+---\n\
+title: \"Recovered PTY Issue\"\n\
+kind: issue\n\
+tags: [recovered]\n\
+repo: billing\n\
+---\n\
+\n\
+Initial broken draft.\n\
+\n\
+@ref nonexistent/file.rs:1-2\n\
+EOF\n\
+             fi\n"
+        ),
+    );
+
+    let mut t = spawn_lore_pty(&env, 100, 30, Some(&fake_editor))?;
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("● smoke"))?;
+
+    t.send(Key::Char('n'))?;
+    t.wait_until(|s| s.contains("Draft Preserved") && s.contains("nonexistent/file.rs"))?;
+
+    let recorded = std::fs::read_to_string(&draft_record).expect("read recorded draft path");
+    let draft_path = Path::new(recorded.trim());
+    assert!(draft_path.is_file(), "draft should exist before reopen");
+
+    // Reopen draft with Enter, verify error banner was prepended, fix @ref, and submit.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("repo: billing > #1")
+            && s.contains("Recovered PTY Issue")
+            && s.contains("step_2")
+            && s.contains("step_3")
+            && s.contains("step_4")
+    })?;
+
+    assert_eq!(
+        std::fs::read_to_string(&saw_banner).expect("saw_error_banner written"),
+        "OK"
+    );
+    assert!(
+        !draft_path.exists(),
+        "draft file should be cleaned up after successful recovery submit: '{}'",
+        draft_path.display()
+    );
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_aborted_editor_flows_and_nonzero_exit() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    let mode_file = env.tmp_dir.join("editor_mode.txt");
+    let last_draft = env.tmp_dir.join("last_draft.txt");
+    let mode_arg = quote_shell_arg(&mode_file.to_string_lossy());
+    let last_draft_arg = quote_shell_arg(&last_draft.to_string_lossy());
+
+    let fake_editor = env.write_executable_script(
+        "fake-editor-abort-modes.sh",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s' \"$1\" > {last_draft_arg}\n\
+             MODE=\"$(cat {mode_arg})\"\n\
+             case \"$MODE\" in\n\
+               empty_new|empty_reply|noop_edit)\n\
+                 exit 0\n\
+                 ;;\n\
+               empty_title_with_body)\n\
+                 printf '\\nNotes without title\\n' >> \"$1\"\n\
+                 exit 0\n\
+                 ;;\n\
+               nonzero_exit)\n\
+                 printf '\\nSurvives nonzero exit\\n' >> \"$1\"\n\
+                 exit 1\n\
+                 ;;\n\
+               *)\n\
+                 exit 99\n\
+                 ;;\n\
+             esac\n"
+        ),
+    );
+
+    let mut t = spawn_lore_pty(&env, 100, 30, Some(&fake_editor))?;
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("● smoke"))?;
+
+    // 1. Empty new item -> aborted and draft cleaned up.
+    std::fs::write(&mode_file, "empty_new").expect("write mode");
+    let _ = std::fs::remove_file(&last_draft);
+    t.send(Key::Char('n'))?;
+    t.wait_until(|s| s.contains("Aborted new item (empty title)"))?;
+    let p1 = std::fs::read_to_string(&last_draft).expect("read draft 1");
+    assert!(
+        !Path::new(p1.trim()).exists(),
+        "empty new draft should be deleted"
+    );
+
+    // 2. Empty title with non-empty body -> Draft Preserved modal, kept after Esc.
+    std::fs::write(&mode_file, "empty_title_with_body").expect("write mode");
+    let _ = std::fs::remove_file(&last_draft);
+    t.send(Key::Char('n'))?;
+    t.wait_until(|s| s.contains("Draft Preserved") && s.contains("Title is empty"))?;
+    let p2 = std::fs::read_to_string(&last_draft).expect("read draft 2");
+    assert!(
+        Path::new(p2.trim()).is_file(),
+        "body draft must be preserved"
+    );
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Draft Preserved") && s.contains("Draft preserved at"))?;
+    assert!(
+        Path::new(p2.trim()).is_file(),
+        "body draft must stay on disk after Esc"
+    );
+
+    // Seed #1, refresh, and open it.
+    env.lore_cmd()
+        .args(["new", "Abort flow target"])
+        .assert()
+        .success();
+    t.send(Key::Char('R'))?;
+    t.wait_until(|s| s.contains("Abort flow target"))?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("r:reply") && s.contains("Abort flow target"))?;
+
+    // 3. Empty reply -> aborted and draft cleaned up.
+    std::fs::write(&mode_file, "empty_reply").expect("write mode");
+    let _ = std::fs::remove_file(&last_draft);
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| s.contains("Aborted reply (empty body)"))?;
+    let p3 = std::fs::read_to_string(&last_draft).expect("read draft 3");
+    assert!(
+        !Path::new(p3.trim()).exists(),
+        "empty reply draft should be deleted"
+    );
+
+    // 4. Unchanged edit -> "No changes made" and draft cleaned up.
+    std::fs::write(&mode_file, "noop_edit").expect("write mode");
+    let _ = std::fs::remove_file(&last_draft);
+    t.send(Key::Char('e'))?;
+    t.wait_until(|s| s.contains("No changes made"))?;
+    let p4 = std::fs::read_to_string(&last_draft).expect("read draft 4");
+    assert!(
+        !Path::new(p4.trim()).exists(),
+        "noop edit draft should be deleted"
+    );
+
+    // 5. Non-zero editor exit -> Draft Preserved modal and file kept on disk.
+    std::fs::write(&mode_file, "nonzero_exit").expect("write mode");
+    let _ = std::fs::remove_file(&last_draft);
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| s.contains("Draft Preserved"))?;
+    let p5 = std::fs::read_to_string(&last_draft).expect("read draft 5");
+    assert!(Path::new(p5.trim()).is_file(), "nonzero draft must survive");
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Draft Preserved") && s.contains("Draft preserved at"))?;
+    assert!(
+        Path::new(p5.trim()).is_file(),
+        "nonzero draft must stay on disk after Esc"
+    );
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_edit_comment_via_picker_and_non_author_rejection() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    // Seed #1 owned by `alice`, not `smoke`.
+    let alice_local_cmd = [
+        quote_shell_arg(&common::lored_bin().to_string_lossy()),
+        "--db".to_string(),
+        quote_shell_arg(&env.db_path.to_string_lossy()),
+        "--user".to_string(),
+        quote_shell_arg("alice"),
+        "--repos-dir".to_string(),
+        quote_shell_arg(&env.repos_dir.to_string_lossy()),
+    ]
+    .join(" ");
+    env.lore_cmd()
+        .env("LORE_LOCAL_CMD", alice_local_cmd)
+        .args(["new", "Alice owned item"])
+        .assert()
+        .success();
+
+    let count_file = env.tmp_dir.join("reply_count.txt");
+    let count_arg = quote_shell_arg(&count_file.to_string_lossy());
+    let fake_editor = env.write_executable_script(
+        "fake-editor-edit-comment.sh",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             if grep -q 'SMOKE_REPLY_TWO' \"$1\"; then\n\
+               printf 'SMOKE_REPLY_TWO_EDITED\\n' > \"$1\"\n\
+             else\n\
+               if [ -f {count_arg} ]; then\n\
+                 printf '2' > {count_arg}\n\
+                 printf '\\nSMOKE_REPLY_TWO\\n' >> \"$1\"\n\
+               else\n\
+                 printf '1' > {count_arg}\n\
+                 printf '\\nSMOKE_REPLY_ONE\\n' >> \"$1\"\n\
+               fi\n\
+             fi\n"
+        ),
+    );
+
+    let mut t = spawn_lore_pty(&env, 100, 30, Some(&fake_editor))?;
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("Alice owned item"))?;
+
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("r:reply") && s.contains("Alice owned item"))?;
+
+    // Non-author with 0 own targets gets rejection notice.
+    t.send(Key::Char('e'))?;
+    t.wait_until(|s| s.contains("Nothing editable (only the original author may edit)"))?;
+
+    // Post two replies as `smoke`.
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| s.contains("SMOKE_REPLY_ONE") && s.contains("1 reply"))?;
+
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| s.contains("SMOKE_REPLY_TWO") && s.contains("2 replies"))?;
+
+    // Open Edit Picker, select second comment with `j`, edit it, confirm first reply intact.
+    t.send(Key::Char('e'))?;
+    t.wait_until(|s| s.contains("Select target to edit") && s.contains("SMOKE_REPLY_TWO"))?;
+    t.send(Key::Char('j'))?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("SMOKE_REPLY_TWO_EDITED") && s.contains("SMOKE_REPLY_ONE"))?;
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_list_filters_tag_edit_direct_open_and_cursor_position() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    env.lore_cmd()
+        .args(["new", "-t", "alpha", "Filter alpha issue"])
+        .assert()
+        .success();
+    env.lore_cmd()
+        .args(["new", "-d", "-t", "beta", "Filter beta discussion"])
+        .assert()
+        .success();
+    env.lore_cmd()
+        .args(["new", "--repo", "ops", "Cross repo ops issue"])
+        .assert()
+        .success();
+
+    let mut t = spawn_lore_pty_with_args(&env, 100, 24, None, &["--verbose"])?;
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions")
+            && s.contains("Filter alpha issue")
+            && s.contains("Filter beta discussion")
+            && !s.contains("Cross repo ops issue")
+    })?;
+
+    // Kind filter cycling with Tab.
+    t.send(Key::Tab)?;
+    t.wait_until(|s| {
+        s.contains("issues")
+            && s.contains("Filter alpha issue")
+            && !s.contains("Filter beta discussion")
+    })?;
+    t.send(Key::Tab)?;
+    t.wait_until(|s| {
+        s.contains("discussions")
+            && s.contains("Filter beta discussion")
+            && !s.contains("Filter alpha issue")
+    })?;
+    t.send(Key::Tab)?;
+    t.wait_until(|s| {
+        s.contains("all kinds")
+            && s.contains("Filter alpha issue")
+            && s.contains("Filter beta discussion")
+    })?;
+
+    // Repo scope toggle with `a`.
+    t.send(Key::Char('a'))?;
+    t.wait_until(|s| s.contains("ALL REPOS") && s.contains("Cross repo ops issue"))?;
+    t.send(Key::Char('a'))?;
+    t.wait_until(|s| s.contains("repo: billing") && !s.contains("Cross repo ops issue"))?;
+
+    // Pin toggle with `p` in List View (newest item #2 is selected initially).
+    t.send(Key::Char('p'))?;
+    t.wait_until(|s| s.contains("* #2"))?;
+    t.send(Key::Char('p'))?;
+    t.wait_until(|s| !s.contains("* #2") && s.contains("Unpinned #2"))?;
+
+    // Tag filter (`t`): invalid tag rejected & kept open, valid tag filters, empty clears.
+    t.send(Key::Char('t'))?;
+    t.wait_until(|s| s.contains("Filter tag:"))?;
+    t.send_str("bad tag!")?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("Filter tag: bad tag!") && !s.row_text(23).contains("Enter:apply tag")
+    })?;
+    t.send(Key::Ctrl('u'))?;
+    t.send_str("beta")?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("tag:beta")
+            && s.contains("Filter beta discussion")
+            && !s.contains("Filter alpha issue")
+    })?;
+    t.send(Key::Char('t'))?;
+    t.wait_until(|s| s.contains("Filter tag: beta"))?;
+    t.send(Key::Ctrl('u'))?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| !s.contains("tag:beta") && s.contains("Filter alpha issue"))?;
+
+    // UTF-8 cursor movement inside `/` search prompt.
+    t.send(Key::Char('/'))?;
+    t.wait_until(|s| s.contains("Search:"))?;
+    t.send_str("éa")?;
+    t.wait_until(|s| s.contains("Search: éa"))?;
+    let (r1, c1, vis1) = t.screen().cursor();
+    assert!(vis1, "cursor should be visible in search prompt");
+    t.send(Key::Left)?;
+    t.wait_until(|s| s.cursor() == (r1, c1 - 1, true))?;
+    t.send(Key::Char('b'))?;
+    t.wait_until(|s| s.contains("Search: éba"))?;
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Search: éba") && s.contains("Issues & Discussions"))?;
+
+    // Select #1 (bottom item in billing) and open Thread View.
+    t.send(Key::End)?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("repo: billing > #1") && s.contains("Filter alpha issue"))?;
+
+    // Edit tags (`t`) in Thread View: invalid rejected, valid saved.
+    t.send(Key::Char('t'))?;
+    t.wait_until(|s| s.contains("Edit tags (comma-separated):"))?;
+    t.send(Key::Ctrl('u'))?;
+    t.send_str("bad tag!")?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("Edit tags (comma-separated): bad tag!")
+            && !s.row_text(23).contains("Enter:save tags")
+    })?;
+    t.send(Key::Ctrl('u'))?;
+    t.send_str("ops, core")?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("tags: core, ops"))?;
+
+    // Close #1 and cycle status filter (`s`) in List View.
+    t.send(Key::Char('x'))?;
+    t.wait_until(|s| s.contains("[closed]"))?;
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| {
+        s.contains("Issues & Discussions")
+            && !s.contains("Filter alpha issue")
+            && s.contains("Filter beta discussion")
+    })?;
+    t.send(Key::Char('s'))?;
+    t.wait_until(|s| {
+        s.contains("closed")
+            && s.contains("Filter alpha issue")
+            && !s.contains("Filter beta discussion")
+    })?;
+    t.send(Key::Char('s'))?;
+    t.wait_until(|s| {
+        s.contains("all status")
+            && s.contains("Filter alpha issue")
+            && s.contains("Filter beta discussion")
+    })?;
+    t.send(Key::Char('s'))?;
+    t.wait_until(|s| s.row_text(0).contains("open"))?;
+
+    // Scrollable Help overlay on 100x24.
+    t.send(Key::Char('?'))?;
+    t.wait_until(|s| {
+        s.contains("Keybindings") && s.contains("j/k:scroll") && !s.contains("Open focused @ref")
+    })?;
+    t.send(Key::Char('G'))?;
+    t.wait_until(|s| s.contains("Open focused @ref") && s.contains("] / ["))?;
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Keybindings") && s.contains("Issues & Discussions"))?;
+
+    // Clear Verbose Log modal with `c`.
+    t.send(Key::Char('L'))?;
+    t.wait_until(|s| s.contains("Verbose Log") && !s.contains("0 entries"))?;
+    t.send(Key::Char('c'))?;
+    t.wait_until(|s| {
+        s.contains("Verbose Log (0 entries)") && s.contains("No verbose output recorded yet.")
+    })?;
+    t.send(Key::Esc)?;
+    t.wait_until(|s| !s.contains("Verbose Log") && s.contains("Issues & Discussions"))?;
+
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+
+    // Direct `lore 1` launch opens directly into Thread View.
+    let mut direct = spawn_lore_pty_with_args(&env, 100, 24, None, &["1"])?;
+    direct.wait_until(|s| {
+        s.contains("repo: billing > #1")
+            && s.contains("Filter alpha issue")
+            && s.contains("r:reply")
+    })?;
+    direct.send(Key::Char('q'))?;
+    direct.wait_until(|s| s.contains("Issues & Discussions"))?;
+    direct.send(Key::Char('q'))?;
+    let status2 = direct.wait_exit()?;
+    assert!(status2.success(), "unexpected exit status: {status2:?}");
+    assert_eq!(status2.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn tui_multi_ref_cycling_scrolls_and_opens_comment_ref() -> termlens::Result<()> {
+    let env = SmokeEnv::new("billing");
+    env.init_bare_and_clone(false);
+
+    let mut body = String::from("Body intro\n\n@ref src/lib.rs:2\n\n");
+    for i in 1..=30 {
+        body.push_str(&format!("FILLER_{i:02}\n\n"));
+    }
+    seed_item_with_body(&env, "Multi ref thread", &body);
+
+    let open_args_log = env.tmp_dir.join("open_ref_args.log");
+    let open_args_arg = quote_shell_arg(&open_args_log.to_string_lossy());
+    let fake_editor = env.write_executable_script(
+        "fake-editor-multi-ref.sh",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             case \"$1\" in\n\
+               +*)\n\
+                 printf '%s\\n' \"$*\" >> {open_args_arg}\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             printf '\\nReply with ref:\\n\\n@ref src/lib.rs:10\\n' >> \"$1\"\n"
+        ),
+    );
+
+    let mut t = spawn_lore_pty(&env, 100, 24, Some(&fake_editor))?;
+    t.wait_until(|s| s.contains("Issues & Discussions") && s.contains("Multi ref thread"))?;
+
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("repo: billing > #1") && s.contains("src/lib.rs:1-5"))?;
+
+    // Reply with @ref src/lib.rs:10 (below the 30 filler lines, so wait on footer notice).
+    t.send(Key::Char('r'))?;
+    t.wait_until(|s| s.contains("Posted reply on #1"))?;
+
+    // Scroll to top so comment @ref is off-screen, then cycle `]` twice.
+    t.send(Key::Home)?;
+    t.wait_until(|s| s.contains("src/lib.rs:1-5") && !s.contains("src/lib.rs:7-12"))?;
+
+    t.send(Key::Char(']'))?;
+    t.wait_until(|s| s.contains("▶ src/lib.rs:1-5"))?;
+
+    t.send(Key::Char(']'))?;
+    t.wait_until(|s| s.contains("▶ src/lib.rs:7-12") && s.contains("1 reply"))?;
+
+    // Open focused comment @ref via `o` and assert editor got +10 <work_repo>/src/lib.rs.
+    t.send(Key::Char('o'))?;
+    let expected_path = env.work_repo.join("src/lib.rs");
+    let deadline = std::time::Instant::now() + PTY_TIMEOUT;
+    let recorded = loop {
+        if let Ok(content) = std::fs::read_to_string(&open_args_log)
+            && !content.trim().is_empty()
+        {
+            break content;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for open_ref_args.log"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    t.wait_until(|s| s.alternate_screen() && s.contains("▶ src/lib.rs:7-12"))?;
+    assert!(
+        recorded.contains("+10") && recorded.contains(&expected_path.to_string_lossy().to_string()),
+        "expected editor args to contain +10 {}, got: {recorded:?}",
+        expected_path.display()
+    );
+
+    t.send(Key::Char('q'))?;
+    t.wait_until(|s| s.contains("Issues & Discussions"))?;
+    t.send(Key::Char('q'))?;
+    let status = t.wait_exit()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
