@@ -86,11 +86,13 @@ If `lore` fails before spawning `ssh` with `invalid LORE_SSH_CONFIG '...'`:
 
 ### `ControlMaster` Half-Open Socket Caveat
 
-Killing `lore`'s child `ssh` process unsticks the TUI immediately. **However**, if you enable OpenSSH `ControlMaster` **without** `ServerAliveInterval` and the shared master connection goes half-open (for example after laptop sleep or a silent Wi-Fi drop), every reconnect attempt will keep attaching to the wedged master socket and timing out until either `ServerAliveInterval` reaps it or you close it manually:
+On timeout, `lore` kills its own child `ssh` process so the hung request aborts cleanly, but that does not close a background `ControlMaster` connection. If the shared master connection goes half-open (for example, after laptop sleep or a silent Wi-Fi drop), every reconnect attempt will keep attaching to that dead master socket and timing out until it is closed—either automatically by `ServerAliveInterval` (if configured) or manually:
 
 ```bash
 ssh -O exit lore-vps
 ```
+
+Without `ServerAliveInterval`, a dead master can stay open until the OS TCP timeout expires or you run `ssh -O exit` yourself.
 
 Add client keepalives to `~/.ssh/config` so OpenSSH detects dead TCP connections automatically (note that **Windows OpenSSH does not support `ControlMaster`**):
 

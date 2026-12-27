@@ -160,7 +160,7 @@ Host lore-vps
 
 *(Create `~/.ssh/sockets` with `mkdir -p ~/.ssh/sockets && chmod 700 ~/.ssh/sockets` on Unix.)*
 
-- **`ControlMaster` half-open socket caveat:** Killing `lore`'s child `ssh` process on timeout unsticks the TUI immediately. However, if you use `ControlMaster` **without** `ServerAliveInterval` and the master socket goes half-open (e.g., after laptop sleep or a Wi-Fi drop), reconnect attempts will keep attaching to the wedged master and timing out until `ServerAliveInterval` reaps it—or until you manually run `ssh -O exit <host>`.
+- **`ControlMaster` half-open socket caveat:** On timeout, `lore` kills its own child `ssh` process, not the background `ControlMaster` process. If the shared master connection goes half-open (e.g., after laptop sleep or a Wi-Fi drop), reconnect attempts will keep attaching to that dead master socket and timing out until it is closed—automatically by `ServerAliveInterval` if configured, or manually with `ssh -O exit <host>`. Without `ServerAliveInterval`, a dead master can linger until the OS TCP timeout expires or you close it yourself.
 - **VPS `sshd_config` & `ufw limit`:** On the server, set `ClientAliveInterval 60` and `ClientAliveCountMax 3` so orphaned `lored` processes are reaped promptly on silent drops, and be aware that `ufw limit` can trigger `Connection refused` when opening/closing `lore` rapidly without `ControlMaster`. See [troubleshooting.md](./troubleshooting.md#timeouts-stalled-connections--firewall-rate-limits-ufw-limit).
 
 ### Configuration Precedence
