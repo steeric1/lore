@@ -109,6 +109,7 @@ enum MouseScrollTarget {
     Preview,
     Thread,
     VerboseLog,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,6 +709,10 @@ pub struct App {
     pub pending_ui_action: Option<UiAction>,
     pub status: Option<StatusMessage>,
     pub show_help: bool,
+    pub help_scroll: u16,
+    pub help_total_lines: u16,
+    pub help_viewport_height: u16,
+    pub help_area: Option<Rect>,
     pub verbose: bool,
     pub verbose_log: VerboseLogState,
     pub should_quit: bool,
@@ -772,6 +777,10 @@ impl App {
             pending_ui_action: None,
             status: None,
             show_help: false,
+            help_scroll: 0,
+            help_total_lines: 0,
+            help_viewport_height: 0,
+            help_area: None,
             verbose: false,
             verbose_log: VerboseLogState::default(),
             should_quit: false,
@@ -1368,6 +1377,15 @@ impl App {
         vec![self.request_preview(id)]
     }
 
+    pub fn help_max_scroll(&self) -> u16 {
+        self.help_total_lines
+            .saturating_sub(self.help_viewport_height)
+    }
+
+    pub fn clamp_help_scroll(&mut self) {
+        self.help_scroll = self.help_scroll.min(self.help_max_scroll());
+    }
+
     /// Handles a single Crossterm key event and returns any worker requests to dispatch.
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<WorkerRequest> {
         self.handle_key_at(key, Instant::now())
@@ -1386,11 +1404,34 @@ impl App {
         }
 
         if self.show_help {
-            if matches!(
-                key.code,
-                KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q')
-            ) {
-                self.show_help = false;
+            match key.code {
+                KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                    self.show_help = false;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                    self.clamp_help_scroll();
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    let step = self.help_viewport_height.saturating_sub(2).max(1);
+                    self.help_scroll = self.help_scroll.saturating_add(step);
+                    self.clamp_help_scroll();
+                }
+                KeyCode::PageUp => {
+                    let step = self.help_viewport_height.saturating_sub(2).max(1);
+                    self.help_scroll = self.help_scroll.saturating_sub(step);
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.help_scroll = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.help_scroll = self.help_max_scroll();
+                }
+                _ => {}
             }
             return Vec::new();
         }
@@ -1418,6 +1459,7 @@ impl App {
         match key.code {
             KeyCode::Char('?') => {
                 self.show_help = true;
+                self.help_scroll = 0;
                 return Vec::new();
             }
             KeyCode::Char('L') if self.verbose => {
@@ -1458,7 +1500,7 @@ impl App {
     /// Coalesces rapid same-pane, same-direction wheel bursts within [`MOUSE_SCROLL_COALESCE`]
     /// so terminals with wheel multipliers (e.g. Zed / Alacritty) match single-event terminals.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, now: Instant) -> Vec<WorkerRequest> {
-        if self.show_help || self.draft_recovery.is_some() || self.edit_picker.is_some() {
+        if self.draft_recovery.is_some() || self.edit_picker.is_some() {
             return Vec::new();
         }
         let dir = match mouse.kind {
@@ -1467,6 +1509,20 @@ impl App {
             _ => return Vec::new(),
         };
         let pos = Position::new(mouse.column, mouse.row);
+
+        if self.show_help {
+            if self.help_area.is_some_and(|r| r.contains(pos))
+                && self.accept_mouse_scroll(MouseScrollTarget::Help, dir, now)
+            {
+                if dir == MouseScrollDir::Down {
+                    self.help_scroll = self.help_scroll.saturating_add(MOUSE_SCROLL_LINES);
+                    self.clamp_help_scroll();
+                } else {
+                    self.help_scroll = self.help_scroll.saturating_sub(MOUSE_SCROLL_LINES);
+                }
+            }
+            return Vec::new();
+        }
 
         if self.verbose_log.open {
             if self.verbose_log.area.is_some_and(|r| r.contains(pos))
@@ -5773,5 +5829,82 @@ mod tests {
             )),
             "reconnect must never auto-replay writes: {after_conn:?}"
         );
+    }
+
+    #[test]
+    fn help_overlay_keyboard_and_mouse_scrolling_and_reset() {
+        let mut app = App::new(Some(sample_git_ctx("billing")), None);
+        let _ = app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.show_help);
+        assert_eq!(app.help_scroll, 0);
+
+        app.help_area = Some(Rect::new(3, 1, 74, 22));
+        app.help_viewport_height = 20;
+        app.help_total_lines = 30;
+        assert_eq!(app.help_max_scroll(), 10);
+
+        // Line-by-line scrolling via j/Down and k/Up with clamping.
+        let _ = app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.help_scroll, 1);
+        let _ = app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.help_scroll, 2);
+        let _ = app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.help_scroll, 1);
+        let _ = app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.help_scroll, 0);
+        let _ = app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.help_scroll, 0);
+
+        // End/G jump to bottom, Home/g jump to top.
+        let _ = app.handle_key(key(KeyCode::End));
+        assert_eq!(app.help_scroll, 10);
+        let _ = app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.help_scroll, 10);
+        let _ = app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.help_scroll, 0);
+        let _ = app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.help_scroll, 10);
+        let _ = app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.help_scroll, 0);
+
+        // PageDown / PageUp advance by viewport_height - 2 = 18, clamped at max_scroll.
+        let _ = app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.help_scroll, 10);
+        let _ = app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.help_scroll, 0);
+
+        // Mouse wheel scrolls inside help_area (coalescing rapid bursts) and ignores outside.
+        let mut now = Instant::now();
+        app.preview.area = Some(Rect::new(0, 0, 80, 24));
+        app.preview.detail = Some(sample_detail(1, ItemStatus::Open, false, vec![]));
+        app.preview.total_lines = 40;
+        app.preview.viewport_height = 10;
+
+        for ms in [0, 0, 1] {
+            let _ = app.handle_mouse(
+                mouse_scroll(MouseEventKind::ScrollDown, 10, 5),
+                now + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(app.help_scroll, MOUSE_SCROLL_LINES);
+        assert_eq!(app.preview.scroll, 0);
+
+        // Wheel outside help_area does not scroll help OR background preview.
+        now += MOUSE_SCROLL_COALESCE;
+        let _ = app.handle_mouse(mouse_scroll(MouseEventKind::ScrollDown, 0, 0), now);
+        assert_eq!(app.help_scroll, MOUSE_SCROLL_LINES);
+        assert_eq!(app.preview.scroll, 0);
+
+        // Wheel up inside help_area scrolls back to 0.
+        now += MOUSE_SCROLL_COALESCE;
+        let _ = app.handle_mouse(mouse_scroll(MouseEventKind::ScrollUp, 10, 5), now);
+        assert_eq!(app.help_scroll, 0);
+
+        // Scroll down then close -> help_scroll resets to 0.
+        let _ = app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.help_scroll, 10);
+        let _ = app.handle_key(key(KeyCode::Esc));
+        assert!(!app.show_help);
+        assert_eq!(app.help_scroll, 0);
     }
 }

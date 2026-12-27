@@ -24,7 +24,7 @@ use tui_markdown::pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, CowStr, Event, Options as ParseOptions, Parser, Tag, TagEnd,
 };
 use tui_markdown::{AlertKind, DefaultStyleSheet, Options as MarkdownOptions, StyleSheet};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use crate::format::format_relative_time;
 use crate::tui::search::SearchHighlighter;
@@ -538,20 +538,24 @@ fn owned_line(line: Line<'_>) -> Line<'static> {
 }
 
 fn display_width_str(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+    UnicodeWidthStr::width(s)
 }
 
 fn truncate_to_width(s: &str, max_width: usize) -> (String, usize) {
+    let full_w = UnicodeWidthStr::width(s);
+    if full_w <= max_width {
+        return (s.to_string(), full_w);
+    }
     let mut out = String::new();
-    let mut used = 0;
     for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if used + cw > max_width {
+        let prev_len = out.len();
+        out.push(ch);
+        if UnicodeWidthStr::width(out.as_str()) > max_width {
+            out.truncate(prev_len);
             break;
         }
-        out.push(ch);
-        used += cw;
     }
+    let used = UnicodeWidthStr::width(out.as_str());
     (out, used)
 }
 
@@ -606,20 +610,21 @@ pub fn wrap_styled_line(line: Line<'static>, max_width: usize) -> Vec<Line<'stat
     let mut idx = 0;
 
     while idx < styled_chars.len() {
-        let mut width = 0;
+        let mut chunk_str = String::new();
         let mut end = idx;
         let mut last_space: Option<usize> = None;
 
         while end < styled_chars.len() {
             let (ch, _) = styled_chars[end];
-            let cw = ch.width().unwrap_or(0);
-            if width + cw > max_width {
+            let prev_len = chunk_str.len();
+            chunk_str.push(ch);
+            if UnicodeWidthStr::width(chunk_str.as_str()) > max_width {
+                chunk_str.truncate(prev_len);
                 break;
             }
             if ch.is_whitespace() {
                 last_space = Some(end);
             }
-            width += cw;
             end += 1;
         }
 
@@ -2762,5 +2767,457 @@ explicit plain text
                 .iter()
                 .all(|s| s.style.bg.is_none())
         );
+    }
+
+    #[test]
+    fn markdown_tables_render_within_card_width_narrow_and_wide() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let body = "\
+### Observed Latency
+
+| Mode | Writers | p50 (ms) | p95 (ms) | p99 (ms) | Busy Retries |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Passive | 4 | 1.8 | 4.9 | 6.4 | 0 |
+| Full | 8 | 5.1 | 14.3 | 22.8 | 3 |
+| Restart | 8 | 9.6 | 24.0 | 41.2 | 7 |";
+        let detail = ThreadDetail {
+            item: Item {
+                id: 10,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Table test".into(),
+                body: body.into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![],
+        };
+
+        for width in [80u16, 140u16] {
+            let rendered = build_rendered_thread_with_snippets(
+                &detail,
+                width,
+                None,
+                &HashMap::new(),
+                now,
+                None,
+                None,
+                None,
+                ThreadLayout::Cards,
+            );
+            let texts: Vec<String> = rendered.lines.iter().map(ToString::to_string).collect();
+            let joined = texts.join("\n");
+            for needle in ["Mode", "Writers", "Passive", "Full", "Restart", "41.2"] {
+                assert!(
+                    joined.contains(needle),
+                    "missing table cell {needle:?} at width {width}:\n{joined}"
+                );
+            }
+            for line in &rendered.lines {
+                assert_eq!(
+                    line.width(),
+                    usize::from(width),
+                    "width {width} mismatch for line={:?}",
+                    line.to_string()
+                );
+                let s = line.to_string();
+                if !s.starts_with('╭') && !s.starts_with('╰') {
+                    assert!(
+                        s.starts_with("│ ") && s.ends_with(" │"),
+                        "card border damaged at width {width}: {s:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_gfm_alerts_render_all_five_kinds() {
+        let cases = [
+            ("NOTE", "Note body", Color::Blue),
+            ("TIP", "Tip body", Color::Green),
+            ("IMPORTANT", "Important body", Color::Magenta),
+            ("WARNING", "Warning body", Color::Yellow),
+            ("CAUTION", "Caution body", Color::Red),
+        ];
+
+        for (tag, body, expected_fg) in cases {
+            let md = format!("> [!{tag}]\n> {body}");
+            let lines = render_markdown_lines(&md, 80, None);
+            let joined: String = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains(body),
+                "missing alert body {body:?} for {tag}:\n{joined}"
+            );
+            let body_line = lines
+                .iter()
+                .find(|l| l.to_string().contains(body))
+                .expect("alert body line");
+            assert!(
+                body_line.spans.iter().any(|s| {
+                    s.content.contains('>')
+                        && body_line.style.patch(s.style).fg == Some(expected_fg)
+                }),
+                "expected {tag} quote prefix fg {expected_fg:?}, got: {body_line:?}"
+            );
+        }
+
+        // Fenced code block inside a WARNING alert retains yellow quote prefix and RGB code colors.
+        let alert_code = "> [!WARNING]\n> Check this:\n>\n> ```rust\n> let x = 42;\n> ```";
+        let lines = render_markdown_lines(alert_code, 80, None);
+        let code_line = lines
+            .iter()
+            .find(|l| l.to_string().contains("let x = 42;"))
+            .expect("fenced code line inside warning alert");
+        assert!(
+            code_line
+                .spans
+                .iter()
+                .any(|s| s.content.as_ref() == ">" && s.style.fg == Some(Color::Yellow)),
+            "expected yellow '>' prefix on fenced code line inside warning alert: {code_line:?}"
+        );
+        assert!(
+            has_rgb_fg(code_line),
+            "expected RGB syntax highlighting inside warning alert: {code_line:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_task_lists_strikethrough_nested_blockquotes_and_long_urls() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let long_url = format!(
+            "https://example.invalid/very/long/path/{}",
+            "segment-".repeat(12)
+        );
+        assert!(long_url.len() >= 120);
+        let body = format!(
+            "\
+- [x] Done task
+- [ ] Pending task
+
+Some ~~removed~~ text.
+
+> Outer quote
+>> Inner quote
+
+{long_url}"
+        );
+        let detail = ThreadDetail {
+            item: Item {
+                id: 11,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Markdown extras".into(),
+                body,
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![],
+        };
+
+        let rendered = build_rendered_thread_with_snippets(
+            &detail,
+            56,
+            None,
+            &HashMap::new(),
+            now,
+            None,
+            None,
+            None,
+            ThreadLayout::Cards,
+        );
+        let texts: Vec<String> = rendered.lines.iter().map(ToString::to_string).collect();
+        let joined = texts.join("\n");
+
+        assert!(
+            joined.contains("[x] Done task"),
+            "missing checked task:\n{joined}"
+        );
+        assert!(
+            joined.contains("[ ] Pending task"),
+            "missing unchecked task:\n{joined}"
+        );
+        assert!(joined.contains("Outer quote"));
+        assert!(joined.contains("Inner quote"));
+        let nested_line = rendered
+            .lines
+            .iter()
+            .find(|l| l.to_string().contains("Inner quote"))
+            .expect("nested blockquote line");
+        assert!(
+            nested_line.to_string().matches('>').count() >= 2,
+            "expected nested '>' markers: {nested_line:?}"
+        );
+
+        let strike_line = rendered
+            .lines
+            .iter()
+            .find(|l| l.to_string().contains("removed"))
+            .expect("strikethrough line");
+        assert!(
+            strike_line
+                .spans
+                .iter()
+                .any(|s| s.content.contains("removed")
+                    && s.style.add_modifier.contains(Modifier::CROSSED_OUT)),
+            "expected CROSSED_OUT modifier on 'removed': {strike_line:?}"
+        );
+
+        let url_rows: Vec<&Line<'_>> = rendered
+            .lines
+            .iter()
+            .filter(|l| {
+                let s = l.to_string();
+                s.contains("https://example.invalid") || s.contains("segment-")
+            })
+            .collect();
+        assert!(
+            url_rows.len() >= 2,
+            "expected long URL to wrap across multiple rows: {url_rows:?}"
+        );
+
+        for line in &rendered.lines {
+            assert_eq!(line.width(), 56, "line={:?}", line.to_string());
+            let s = line.to_string();
+            if !s.starts_with('╭') && !s.starts_with('╰') {
+                assert!(
+                    s.starts_with("│ ") && s.ends_with(" │"),
+                    "card border damaged: {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn commit_links_render_refs_cyan_and_fixes_green() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let detail = ThreadDetail {
+            item: Item {
+                id: 12,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Commit actions".into(),
+                body: "Body".into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![
+                CommitLink {
+                    id: 1,
+                    item_id: 12,
+                    repo: "billing".into(),
+                    commit_sha: "1111111aaaaaaaa".into(),
+                    author: "bob".into(),
+                    summary: "Refs #12".into(),
+                    action: CommitAction::Refs,
+                    created_at: "2026-12-25T10:30:00Z".into(),
+                },
+                CommitLink {
+                    id: 2,
+                    item_id: 12,
+                    repo: "billing".into(),
+                    commit_sha: "2222222bbbbbbbb".into(),
+                    author: "carol".into(),
+                    summary: "Fixes #12".into(),
+                    action: CommitAction::Fixes,
+                    created_at: "2026-12-25T10:45:00Z".into(),
+                },
+            ],
+        };
+
+        let rendered = build_rendered_thread_with_snippets(
+            &detail,
+            80,
+            None,
+            &HashMap::new(),
+            now,
+            None,
+            None,
+            None,
+            ThreadLayout::Cards,
+        );
+        let refs_line = rendered
+            .lines
+            .iter()
+            .find(|l| l.to_string().contains("(refs)"))
+            .expect("refs commit link line");
+        assert!(
+            refs_line
+                .spans
+                .iter()
+                .any(|s| s.content == "● commit " && s.style.fg == Some(Color::Cyan)),
+            "expected cyan '● commit ' prefix for Refs: {refs_line:?}"
+        );
+        let fixes_line = rendered
+            .lines
+            .iter()
+            .find(|l| l.to_string().contains("(fixes)"))
+            .expect("fixes commit link line");
+        assert!(
+            fixes_line
+                .spans
+                .iter()
+                .any(|s| s.content == "● commit " && s.style.fg == Some(Color::Green)),
+            "expected green '● commit ' prefix for Fixes: {fixes_line:?}"
+        );
+    }
+
+    #[test]
+    fn unreferenced_code_refs_append_as_cards_with_spans() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut comment_ref = sample_ref("src/comment.rs:10-12", "src/comment.rs", None);
+        comment_ref.id = 2;
+        comment_ref.comment_id = Some(1);
+        let detail = ThreadDetail {
+            item: Item {
+                id: 13,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "Unreferenced refs".into(),
+                body: "No inline directive here.".into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![sample_ref("src/body.rs:10-12", "src/body.rs", None)],
+            comments: vec![CommentDetail {
+                comment: Comment {
+                    id: 1,
+                    item_id: 13,
+                    author: "bob".into(),
+                    body: "Reply without inline directive.".into(),
+                    created_at: "2026-12-25T10:30:00Z".into(),
+                    updated_at: "2026-12-25T10:30:00Z".into(),
+                },
+                code_refs: vec![comment_ref],
+            }],
+            commit_links: vec![],
+        };
+
+        let rendered = build_rendered_thread_with_snippets(
+            &detail,
+            72,
+            None,
+            &HashMap::new(),
+            now,
+            None,
+            None,
+            None,
+            ThreadLayout::Cards,
+        );
+        assert_eq!(rendered.ref_spans.len(), 2);
+        let texts: Vec<String> = rendered.lines.iter().map(ToString::to_string).collect();
+        for (idx, (start, end)) in rendered.ref_spans.iter().enumerate() {
+            assert!(
+                texts[usize::from(*start)].contains("┌─"),
+                "ref {idx} start row missing '┌─': {:?}",
+                texts[usize::from(*start)]
+            );
+            assert!(
+                texts[usize::from(*end)].contains("└─"),
+                "ref {idx} end row missing '└─': {:?}",
+                texts[usize::from(*end)]
+            );
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("src/body.rs:10-12"));
+        assert!(joined.contains("src/comment.rs:10-12"));
+    }
+
+    #[test]
+    fn cards_layout_preserves_right_border_with_vs16_alert_icons() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let body = "> [!NOTE]\n> Heads up note.\n\n> [!WARNING]\n> Watch out for VS16.";
+        let detail = ThreadDetail {
+            item: Item {
+                id: 14,
+                repo: "billing".into(),
+                kind: ItemKind::Issue,
+                status: ItemStatus::Open,
+                pinned: false,
+                title: "VS16 alert borders".into(),
+                body: body.into(),
+                author: "alice".into(),
+                branch: None,
+                commit_sha: None,
+                created_at: "2026-12-25T10:00:00Z".into(),
+                updated_at: "2026-12-25T10:00:00Z".into(),
+            },
+            tags: vec![],
+            code_refs: vec![],
+            comments: vec![],
+            commit_links: vec![],
+        };
+
+        let card_w = 64u16;
+        let rendered = build_rendered_thread_with_snippets(
+            &detail,
+            card_w,
+            None,
+            &HashMap::new(),
+            now,
+            None,
+            None,
+            None,
+            ThreadLayout::Cards,
+        );
+        for line in &rendered.lines {
+            assert_eq!(
+                line.width(),
+                usize::from(card_w),
+                "width mismatch for VS16 alert line={:?}",
+                line.to_string()
+            );
+            let s = line.to_string();
+            if !s.starts_with('╭') && !s.starts_with('╰') {
+                assert!(
+                    s.starts_with("│ ") && s.ends_with(" │"),
+                    "card border broken on VS16 alert line: {s:?}"
+                );
+            }
+        }
     }
 }

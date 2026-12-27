@@ -12,7 +12,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState, Wrap,
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use crate::format::{format_relative_time, item_timestamp_labels};
 use crate::tui::highlight::{ThreadRenderCache, wrap_styled_line};
@@ -69,7 +69,7 @@ fn modal_block<'a>(title: impl Into<Line<'a>>, border_color: Color) -> Block<'a>
 }
 
 fn str_width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+    UnicodeWidthStr::width(s)
 }
 
 fn truncate_ellipsis(s: &str, max_width: usize) -> String {
@@ -83,14 +83,13 @@ fn truncate_ellipsis(s: &str, max_width: usize) -> String {
         return "…".to_string();
     }
     let mut out = String::new();
-    let mut used = 0;
     for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if used + cw + 1 > max_width {
+        let prev_len = out.len();
+        out.push(ch);
+        if UnicodeWidthStr::width(out.as_str()) + 1 > max_width {
+            out.truncate(prev_len);
             break;
         }
-        out.push(ch);
-        used += cw;
     }
     out.push('…');
     out
@@ -134,6 +133,7 @@ pub fn draw_at(
     app.list_area = None;
     app.preview.area = None;
     app.verbose_log.area = None;
+    app.help_area = None;
     if let Some(thread) = &mut app.thread {
         thread.feed_area = None;
     }
@@ -166,10 +166,22 @@ pub fn draw_at(
     if input_height > 0 {
         draw_input_bar(frame, app, input_area);
     }
+
+    let help_overlay = app.show_help.then(|| {
+        let help_rect = help_overlay_rect(app.verbose, area);
+        let help_lines = help_overlay_lines(app.verbose);
+        let inner = Block::default().borders(Borders::ALL).inner(help_rect);
+        app.help_area = Some(help_rect);
+        app.help_viewport_height = inner.height;
+        app.help_total_lines = u16::try_from(help_lines.len()).unwrap_or(u16::MAX);
+        app.clamp_help_scroll();
+        (help_rect, help_lines)
+    });
+
     draw_footer(frame, app, footer_area, monotonic_now);
 
-    if app.show_help {
-        draw_help_overlay(frame, app.verbose, area);
+    if let Some((help_rect, help_lines)) = help_overlay {
+        draw_help_overlay(frame, app, help_rect, help_lines);
     } else if let Some(pending) = &app.draft_recovery {
         draw_draft_recovery_overlay(frame, pending, area);
     } else if let Some(picker) = &app.edit_picker {
@@ -975,11 +987,8 @@ fn draw_input_bar(frame: &mut Frame<'_>, app: &App, area: Rect) {
     ]);
     frame.render_widget(Paragraph::new(line).style(style), area);
 
-    let prefix_w: usize = buffer
-        .chars()
-        .take(cursor)
-        .map(|c| c.width().unwrap_or(0))
-        .sum();
+    let prefix: String = buffer.chars().take(cursor).collect();
+    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
     let cx = area
         .x
         .saturating_add(u16::try_from(str_width(prompt) + prefix_w).unwrap_or(u16::MAX))
@@ -993,6 +1002,9 @@ fn thread_has_code_refs(detail: &ThreadDetail) -> bool {
 
 fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.show_help {
+        if app.help_total_lines > app.help_viewport_height {
+            return vec![("j/k", "scroll"), ("?/Esc", "close")];
+        }
         return vec![("?/Esc", "close")];
     }
     if app.draft_recovery.is_some() {
@@ -1253,7 +1265,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect, monotonic_now: Inst
     );
 }
 
-fn draw_help_overlay(frame: &mut Frame<'_>, verbose: bool, area: Rect) {
+fn help_overlay_rect(verbose: bool, area: Rect) -> Rect {
     let modal_w = area.width.saturating_sub(4).clamp(40, 74).min(area.width);
     let max_h = if verbose { 29 } else { 28 };
     let modal_h = area
@@ -1263,8 +1275,10 @@ fn draw_help_overlay(frame: &mut Frame<'_>, verbose: bool, area: Rect) {
         .min(area.height);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
-    let rect = Rect::new(x, y, modal_w, modal_h);
+    Rect::new(x, y, modal_w, modal_h)
+}
 
+fn help_overlay_lines(verbose: bool) -> Vec<Line<'static>> {
     let key_style = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
@@ -1363,10 +1377,43 @@ fn draw_help_overlay(frame: &mut Frame<'_>, verbose: bool, area: Rect) {
             Span::raw("Open focused @ref in $EDITOR +<line>"),
         ]),
     ]);
+    lines
+}
 
+fn draw_help_overlay(frame: &mut Frame<'_>, app: &App, rect: Rect, lines: Vec<Line<'static>>) {
     frame.render_widget(Clear, rect);
     let block = modal_block(" Keybindings (press ? or Esc to close) ", ACCENT_COLOR);
-    frame.render_widget(Paragraph::new(lines).block(block), rect);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let overflows = app.help_total_lines > inner.height;
+    let text_area = Rect {
+        width: if overflows {
+            inner.width.saturating_sub(1)
+        } else {
+            inner.width
+        },
+        ..inner
+    };
+    frame.render_widget(
+        Paragraph::new(lines).scroll((app.help_scroll, 0)),
+        text_area,
+    );
+
+    if overflows {
+        let mut sb_state = ScrollbarState::new(usize::from(
+            app.help_total_lines.saturating_sub(inner.height),
+        ))
+        .position(usize::from(app.help_scroll));
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None);
+        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
 }
 
 fn draw_verbose_log_overlay(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
@@ -1887,5 +1934,23 @@ mod tests {
                 ("L/Esc", "close"),
             ]
         );
+    }
+
+    #[test]
+    fn footer_hints_help_overlay_scroll_when_overflowing() {
+        let mut app = connected_app(None);
+        app.show_help = true;
+        app.help_total_lines = 24;
+        app.help_viewport_height = 20;
+        assert_eq!(
+            footer_hints(&app),
+            vec![("j/k", "scroll"), ("?/Esc", "close")]
+        );
+
+        app.help_viewport_height = 24;
+        assert_eq!(footer_hints(&app), vec![("?/Esc", "close")]);
+
+        app.help_viewport_height = 28;
+        assert_eq!(footer_hints(&app), vec![("?/Esc", "close")]);
     }
 }
