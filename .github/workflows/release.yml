@@ -120,6 +120,9 @@ jobs:
       - name: Run lore-client unit tests
         run: cargo nextest run --profile agent --cargo-quiet -p lore-client --lib --bins
 
+      - name: Run lore-client TUI render and worker tests
+        run: cargo nextest run --profile agent --cargo-quiet -p lore-client --test tui_render
+
   build-linux:
     name: Build (${{ matrix.target }})
     needs: [verify-linux, verify-windows]
