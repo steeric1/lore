@@ -110,4 +110,12 @@ cargo run -p vps-sim -- --test   # runs both single-vps and dual-vps E2E (or pas
 
 - Push the feature branch **once** (`git push -u origin <branch>`) and open a PR against `main` via `gh pr create`.
 - In the PR body (and completion summary), include: what changed, trade-offs or assumptions, checks executed, and any interactive TUI behaviors (e.g., `$EDITOR` suspend/resume, clipboard copying) requiring manual human verification.
-- **Addressing GitHub PR review comments:** Always commit fixes to the **same branch** (never open a new PR). Batch all accepted fixes locally, verify with Section 6 checks, and `git push` **once** so CodeRabbit runs a single incremental review.
+- **Trigger the GitHub CodeRabbit review explicitly:** Because automatic reviews are disabled on repositories with fewer than 10 stars, immediately post a standalone PR comment after opening the PR (do **not** put the command inside the PR description or a code block):
+    ```bash
+    gh pr comment --body "@coderabbitai review"
+    ```
+- **Addressing GitHub PR review comments:** Always commit fixes to the **same branch** (never open a new PR and never enable CodeRabbit's cloud Autofix). Batch all accepted fixes locally, verify with Section 6 checks, push **once**, and trigger a single incremental re-review:
+    ```bash
+    git push
+    gh pr comment --body "@coderabbitai review"
+    ```
