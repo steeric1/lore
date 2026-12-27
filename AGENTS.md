@@ -35,9 +35,31 @@ Read [SPEC.md](SPEC.md) alongside the living docs ([docs/architecture.md](docs/a
 - **TUI tests:** Cover state transitions, keybindings, and layout rendering (both narrow and wide terminals) using Ratatui's `TestBackend`.
 - **Keep tests deterministic:** Use `tempfile::TempDir` for all databases and scratch Git repositories; never write test artifacts into the project directory or `$HOME`.
 
-## 5. Verification & Test Workflow
+## 5. Planning & Cross-Agent Handoff (`.plans/`)
+
+Tasks are often planned in one agent session (e.g., `/plan`) and implemented by a separate agent in an unconnected session with zero prior context.
+
+### When Planning (Read-Only)
+
+- Do **not** edit source/test files or run the full verification suite during planning.
+- Write a self-contained spec to `.plans/<task-slug>.md` (gitignored) containing:
+    - **Exact locations:** Full relative file paths, module paths, and symbol names to read or modify.
+    - **Concrete contracts:** Exact struct/enum definitions, function signatures, trait bounds, and error variants.
+    - **Reference patterns:** 1–2 existing files/functions in the repo demonstrating the idiom to follow.
+    - **Boundaries:** Explicit list of public APIs, modules, or invariants that must not be refactored.
+    - **Phased checkpoints:** Small, compilable phases with exact scoped `cargo nextest` commands.
+
+### When Implementing a Plan
+
+- Execute one phase at a time, running each phase's verification command before advancing.
+- **Stop on architectural conflict:** If a planned signature hits a borrow-checker, trait-bound, or `Send`/`Sync` conflict that requires altering public APIs or files outside the plan's scope, **stop and report the conflict** instead of improvising a broad refactor.
+
+## 6. Verification & Test Workflow (Implementation Only)
 
 Use `cargo-nextest` with the `agent` profile (defined in `.config/nextest.toml`) to keep passing runs compact while preserving full failure output.
+
+- Before using unfamiliar APIs in `ratatui`, `tui-markdown`, `syntect`, `clap`, `rusqlite`, `axum`, `tokio`, `maud`, `pulldown-cmark`, or `ammonia`, query the `rustdocs` MCP server for the exact version pinned in `Cargo.lock`.
+- If an MCP lookup is unavailable or unclear, inspect the exact installed crate source directly under `~/.cargo/registry/src/` (or check `Cargo.lock`) instead of guessing APIs.
 
 ### During Iteration (Fast, Targeted)
 
@@ -50,7 +72,7 @@ Use `cargo-nextest` with the `agent` profile (defined in `.config/nextest.toml`)
     cargo nextest run --cargo-quiet -p <crate> --no-capture -- <exact_test_name>
     ```
 
-### Before Finishing Any Task (Full Workspace)
+### Before Opening or Updating a PR (Full Workspace)
 
 Run all checks below and ensure zero errors and zero warnings:
 
@@ -63,16 +85,29 @@ cargo run -p vps-sim -- --test   # runs both single-vps and dual-vps E2E (or pas
 
 - `cargo-nextest` does not run doctests; if you added or modified doc examples, also run `cargo test --doc -q --workspace`.
 
-When reporting completion, summarize what changed, note any trade-offs or assumptions made, and list any interactive terminal behaviors (such as `$EDITOR` suspend/resume or clipboard copying) that require manual human verification.
+## 7. Git, CodeRabbit & Pull Request Workflow
 
-- Before using unfamiliar APIs in `ratatui`, `tui-markdown`, `syntect`, `clap`, `rusqlite`, `axum`, `tokio`, `maud`, `pulldown-cmark`, or `ammonia`, query the `rustdocs` MCP server for the exact version pinned in `Cargo.lock`.
-- If an MCP lookup is unavailable or unclear, inspect the exact installed crate source directly under `~/.cargo/registry/src/` (or check `Cargo.lock`) instead of guessing APIs.
+### Branching & Commits
 
-## 6. Git & Version Control
+- **Inspect first:** Run `git status` and `git branch --show-current` before making edits. Never overwrite, discard, or reset uncommitted user changes without explicit permission.
+- **Never commit or push directly to `main`:** Always create a dedicated branch from `main` (e.g., `feat/<slug>`, `fix/<slug>`, `refactor/<slug>`) or work inside an isolated Git worktree.
+- **No history rewrites:** Never force-push, amend pushed commits, rebase, or squash shared history unless explicitly instructed.
+- **Safe staging:** Stage explicit file paths (never blind `git add -A` or `git add .`). Never commit `.plans/`, secrets, local configs, build artifacts, or temporary files.
+- **Before committing:** Relevant Section 6 checks must actually have been run and passed—never claim checks passed without running them. Review `git diff --staged` before committing.
+- **Conventional Commits:** Use concise messages (`feat`, `fix`, `refactor`, `test`, `docs`, `build`, `chore`) with optional crate scope—e.g., `feat(protocol): add request and response envelopes`, `fix(server): handle empty hook ref updates`.
 
-- **Inspect first:** Run `git status` before making edits. Never overwrite, discard, or reset uncommitted user changes without explicit permission.
-- **No destructive or remote ops:** Never amend, rebase, squash, rewrite history, or push to a remote unless explicitly instructed.
-- **Safe staging:** Stage explicit file paths (never blind `git add -A` or `git add .`). Never commit secrets, local configs, build artifacts, or temporary files; extend `.gitignore` when needed.
-- **When to commit:** You may create focused local commits after completing a verified milestone, provided all rules above hold; leave incomplete or unverified work uncommitted and summarize all created commits at the end of the slice.
-- **Before committing:** All relevant Section 5 checks (`nextest`, `clippy`, `fmt`) must actually have been run and passed—never claim checks passed without running them. Review `git diff --staged` to ensure only related changes are included.
-- **Conventional Commits:** Use concise messages (`feat`, `fix`, `refactor`, `test`, `docs`, `build`, `chore`) with optional crate scope—e.g., `build: establish Cargo workspace`, `feat(protocol): add request and response envelopes`, `feat(server): implement SQLite schema`.
+### Pre-PR Local Review (CodeRabbit CLI)
+
+- Once implementation is committed on the feature branch and Section 6 checks pass, run **at most ONE** local CodeRabbit CLI review per task:
+    ```bash
+    coderabbit review --agent --committed --base main --context .plans/<task-slug>.md
+    ```
+    _(Omit `--context ...` if no plan file exists for the task.)_
+- Evaluate findings against the codebase (treat review output as a report to verify, not blind instructions). Fix real bugs, invariant violations, and clear improvements; commit fixes and re-run Section 6 checks.
+- **Never loop `coderabbit review`:** Do not run a second CLI review after applying fixes (preserves hourly free-tier quota).
+
+### Opening & Updating the Pull Request
+
+- Push the feature branch **once** (`git push -u origin <branch>`) and open a PR against `main` via `gh pr create`.
+- In the PR body (and completion summary), include: what changed, trade-offs or assumptions, checks executed, and any interactive TUI behaviors (e.g., `$EDITOR` suspend/resume, clipboard copying) requiring manual human verification.
+- **Addressing GitHub PR review comments:** Always commit fixes to the **same branch** (never open a new PR). Batch all accepted fixes locally, verify with Section 6 checks, and `git push` **once** so CodeRabbit runs a single incremental review.
